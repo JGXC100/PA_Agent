@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QFont
 
-from pa_agent.config.settings import Settings, save_settings
+from pa_agent.config.settings import Settings, save_settings, validate_provider_fields
 from pa_agent.config.paths import SETTINGS_JSON_PATH
 
 _API_KEY_HELP_URL = "https://my.feishu.cn/wiki/CUV1wUKWxiQGhekQdRvcZQQ2ncf"
@@ -307,28 +307,6 @@ class SettingsDialog(QDialog):
             int(getattr(g, "decision_flow_default_zoom_pct", 600))
         )
 
-    @staticmethod
-    def _validate_provider_fields(model: str, base_url: str) -> str | None:
-        """Return user-facing error text, or None if fields look consistent."""
-        if model.startswith(("http://", "https://")) and not base_url.startswith(
-            ("http://", "https://")
-        ):
-            return (
-                "「模型」与「Base URL」似乎填反了：\n"
-                "• 模型应填模型名，如 deepseek-v4-pro 或 claude-sonnet-4-6\n"
-                "• Base URL 应填接口地址，如 https://api.deepseek.com"
-            )
-        if base_url.startswith(("http://", "https://")):
-            return None
-        if not base_url:
-            return "请填写 Base URL（API 接口地址）。"
-        return (
-            f"Base URL 不是有效网址（当前：{base_url}）。\n"
-            "DeepSeek 示例：https://api.deepseek.com\n"
-            "PackyAPI 示例：https://www.packyapi.com/v1\n"
-            "MiMo 示例：https://api.xiaomimimo.com/v1"
-        )
-
     def _on_save(self) -> None:
         p = self._settings.provider
         g = self._settings.general
@@ -337,7 +315,7 @@ class SettingsDialog(QDialog):
         base_url = self._base_url_edit.text().strip()
         api_key = self._api_key_edit.text().strip()
 
-        field_err = self._validate_provider_fields(model, base_url)
+        field_err = validate_provider_fields(model, base_url)
         if field_err:
             QMessageBox.warning(self, "AI 提供商配置有误", field_err)
             return
