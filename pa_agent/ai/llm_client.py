@@ -10,8 +10,6 @@ if TYPE_CHECKING:
     from pa_agent.util.threading import CancelToken
 
 from pa_agent.config.settings import AIProviderSettings
-from pa_agent.ai.rate_limit import call_with_rate_limit_backoff, is_rate_limit_error
-from pa_agent.ai.spare_lane import is_spare_lane_eligible
 from pa_agent.util.mask_secret import mask_secret
 from pa_agent.ai.mimo_compat import (
     ReasoningCache,
@@ -542,6 +540,20 @@ class LLMClient:
         """Replace in-memory provider settings (e.g. after QClaw auto-fallback)."""
         self._settings = settings
 
+    def _new_sdk_client(self) -> Any:
+        """OpenAI SDK client that sends exactly one HTTP request per call.
+
+        ``max_retries=0`` disables the SDK's built-in retry/backoff on 429, 5xx
+        and connection errors: failures go straight back to the caller.
+        """
+        if _OpenAI is None:
+            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
+        return _OpenAI(
+            base_url=self._settings.base_url,
+            api_key=self._settings.api_key,
+            max_retries=0,
+        )
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -586,19 +598,7 @@ class LLMClient:
             len(api_messages),
         )
 
-        if _OpenAI is None:
-            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
-
-        _openai_kwargs: dict[str, Any] = {
-            "base_url": self._settings.base_url,
-            "api_key": self._settings.api_key,
-        }
-        # 备用通道 free-fallback path: fail fast on 429/transient SDK retries
-        # so the orchestrator can rotate free candidates without long waits.
-        _sensenova_fast_fail = is_spare_lane_eligible(self._settings.base_url)
-        if _sensenova_fast_fail:
-            _openai_kwargs["max_retries"] = 0
-        client = _OpenAI(**_openai_kwargs)
+        client = self._new_sdk_client()
 
         t0 = time.monotonic()
         create_kwargs: dict[str, Any] = {
@@ -617,21 +617,11 @@ class LLMClient:
         # 主网关部分模型（如 模型-K3.1-Pro）只接受 temperature=1，因此不发送该参数。
         if not _thinking_on and not _is_ark(self._settings.base_url):
             create_kwargs["temperature"] = 0
-        _rl_kwargs: dict[str, Any] = {
-            "log": self._log,
-            "stage_label": "DeepSeek",
-            "cancel_token": cancel_token,
-        }
-        if _sensenova_fast_fail:
-            _rl_kwargs["max_retries"] = 0
         try:
-            response = call_with_rate_limit_backoff(
-                lambda: client.chat.completions.create(
-                    **create_kwargs,
-                    # IMPORTANT: do NOT add temperature, top_p, presence_penalty,
-                    # frequency_penalty — they are incompatible with thinking mode.
-                ),
-                **_rl_kwargs,
+            response = client.chat.completions.create(
+                **create_kwargs,
+                # IMPORTANT: do NOT add temperature, top_p, presence_penalty,
+                # frequency_penalty — they are incompatible with thinking mode.
             )
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000
@@ -783,17 +773,7 @@ class LLMClient:
             len(api_messages),
         )
 
-        if _OpenAI is None:
-            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
-
-        _openai_kwargs: dict[str, Any] = {
-            "base_url": self._settings.base_url,
-            "api_key": self._settings.api_key,
-        }
-        _sensenova_fast_fail = is_spare_lane_eligible(self._settings.base_url)
-        if _sensenova_fast_fail:
-            _openai_kwargs["max_retries"] = 0
-        client = _OpenAI(**_openai_kwargs)
+        client = self._new_sdk_client()
 
         t0 = time.monotonic()
         reasoning_content = ""
@@ -826,29 +806,18 @@ class LLMClient:
                 try:
                     return client.chat.completions.create(**stream_kwargs)
                 except Exception as _exc:  # noqa: BLE001
-                    # Rate-limit must bubble up so backoff can retry the same call
-                    # (don't silently downgrade to no-stream_options).
-                    # 备用通道: backoff max_retries=0 below, so a 429 fails fast
-                    # and the orchestrator can rotate free candidates.
-                    if is_rate_limit_error(_exc):
+                    # Only a 400 means the provider may have rejected the
+                    # stream_options parameter itself; resend once without it.
+                    # Every other failure (429, 5xx, network, auth) goes
+                    # straight back to the caller — no retries.
+                    if getattr(_exc, "status_code", None) != 400:
                         raise
-                    # Retry without stream_options if provider rejects it
                     self._log.debug("stream_options not supported; retrying without it")
                     kwargs_no_so = dict(stream_kwargs)
                     kwargs_no_so.pop("stream_options", None)
                     return client.chat.completions.create(**kwargs_no_so)
 
-            _rl_kwargs: dict[str, Any] = {
-                "log": self._log,
-                "stage_label": "DeepSeek",
-                "cancel_token": cancel_token,
-            }
-            if _sensenova_fast_fail:
-                _rl_kwargs["max_retries"] = 0
-            stream = call_with_rate_limit_backoff(
-                _create_stream,
-                **_rl_kwargs,
-            )
+            stream = _create_stream()
 
             for chunk in stream:
                 # Check cancellation on each chunk

@@ -434,3 +434,69 @@ def test_mimo_chat_patches_tool_call_messages_before_send() -> None:
 
     sent_messages = mock_openai.return_value.chat.completions.create.call_args.kwargs["messages"]
     assert sent_messages[1]["reasoning_content"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Single request per call: no backoff, no SDK retries, no model rewriting.
+# ---------------------------------------------------------------------------
+
+
+def _rate_limit_error() -> Exception:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    response = httpx.Response(429, request=request, json={"error": {"message": "rate limited"}})
+    return openai.RateLimitError("Error code: 429 - rate limited", response=response, body=None)
+
+
+def test_chat_429_sends_one_request_and_raises_immediately() -> None:
+    import openai
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = _rate_limit_error()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai), patch("time.sleep") as sleep:
+        with pytest.raises(openai.RateLimitError):
+            client.chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
+    sleep.assert_not_called()
+    # The SDK's own retry loop is disabled too, so the one call is one HTTP request.
+    assert mock_openai.call_args.kwargs["max_retries"] == 0
+
+
+def test_stream_chat_429_sends_one_request_and_raises_immediately() -> None:
+    import openai
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = _rate_limit_error()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai), patch("time.sleep") as sleep:
+        with pytest.raises(openai.RateLimitError):
+            client.stream_chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
+    sleep.assert_not_called()
+    assert mock_openai.call_args.kwargs["max_retries"] == 0
+
+
+def test_stream_chat_server_error_is_not_resent() -> None:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    response = httpx.Response(503, request=request)
+    error = openai.InternalServerError("Error code: 503", response=response, body=None)
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = error
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        with pytest.raises(openai.InternalServerError):
+            client.stream_chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
