@@ -3574,10 +3574,18 @@ class MainWindow(QMainWindow):
         stage = exc_info.get("stage", "")
         exc_type = exc_info.get("type", "")
         category = exc_info.get("category", "")
-        if exc_type == "provider_error" or category == "e":
+        from pa_agent.ai.provider_errors import CALL_ERROR_HEADLINES
+
+        if exc_type == "quota_exhausted" or category == "e":
             parts.append(
-                "【说明】API 提供商返回积分/额度不足（402），程序不会自动重试。"
-                "请充值 OpenClaw 积分或更换 API 后重新「提交分析」。\n"
+                "【说明】当前 API 额度不足（402），程序不会自动重试。"
+                "请充值或更换 API 后重新「提交分析」。\n"
+            )
+        elif exc_type in CALL_ERROR_HEADLINES:
+            parts.append(
+                f"【说明】{CALL_ERROR_HEADLINES[exc_type]}。程序只调用设置里配置的模型，"
+                "失败时不会自动重试或切换模型；请稍后手动重新「提交分析」，"
+                "或检查「AI 模型」设置。\n"
             )
         elif stage == "stage2":
             parts.append(
@@ -3642,6 +3650,8 @@ class MainWindow(QMainWindow):
             debug.focus_exception_turn()
 
         if exc_info:
+            from pa_agent.ai.provider_errors import CALL_ERROR_HEADLINES
+
             body = self._build_exception_debug_bundle(exc_info, record=record)
             summary = (
                 f"{headline}\n\n"
@@ -3652,7 +3662,11 @@ class MainWindow(QMainWindow):
                 summary += f"\n\n摘要：{detail}"
             show_validation_debug_dialog(
                 self,
-                title="分析校验失败",
+                title=(
+                    "分析调用失败"
+                    if exc_info.get("type") in CALL_ERROR_HEADLINES
+                    else "分析校验失败"
+                ),
                 summary=summary,
                 body=body,
             )
@@ -3839,10 +3853,19 @@ class MainWindow(QMainWindow):
                 err_type = exc_info.get("type", "error")
                 category = exc_info.get("category", "")
                 msg = exc_info.get("message", "")
-                if err_type == "provider_error" or category == "e":
-                    headline = "API 积分不足"
-                    detail = msg or "OpenClaw 积分不足，请充值或更换 API"
+                from pa_agent.ai.provider_errors import (
+                    CALL_ERROR_HEADLINES,
+                    PROVIDER_QUOTA_USER_MESSAGE,
+                )
+
+                if err_type == "quota_exhausted" or category == "e":
+                    headline = CALL_ERROR_HEADLINES["quota_exhausted"]
+                    detail = msg or PROVIDER_QUOTA_USER_MESSAGE
                     self._status_bar.showMessage(detail)
+                elif err_type in CALL_ERROR_HEADLINES:
+                    headline = f"分析失败：{CALL_ERROR_HEADLINES[err_type]}"
+                    detail = exc_info.get("error_summary") or msg or err_type
+                    self._status_bar.showMessage(headline)
                 else:
                     detail = f"{category}: {msg}" if category else (msg or err_type)
                     headline = f"分析未通过（{err_type}）"

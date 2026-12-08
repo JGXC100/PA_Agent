@@ -8,9 +8,7 @@
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
 
-import pytest
 
 from pa_agent.ai.gateway_pool import (
     GATEWAY_BASE_URL,
@@ -23,8 +21,7 @@ from pa_agent.ai.gateway_pool import (
 )
 from pa_agent.ai.llm_client import _effective_api_model, _resolve_thinking_params
 from pa_agent.ai.backup_channel import BACKUP_BASE_URL, BACKUP_MODEL, ensure_backup_fallback, is_backup_eligible
-from pa_agent.config.settings import AIProviderSettings, Settings
-from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
+from pa_agent.config.settings import AIProviderSettings
 
 
 def _ark(model="deepseek-flash", key="ark-test", fallbacks=None) -> AIProviderSettings:
@@ -107,54 +104,3 @@ def test_glm_fallback_attached_to_ark_when_key_present():
     assert p.fallbacks[-1].model == BACKUP_MODEL
     assert p.fallbacks[-1].base_url == BACKUP_BASE_URL
     assert ensure_backup_fallback(p) is False  # 幂等
-
-
-def _orch(provider: AIProviderSettings) -> TwoStageOrchestrator:
-    settings = Settings()
-    settings.provider = provider
-    return TwoStageOrchestrator(
-        client=MagicMock(), assembler=MagicMock(), router=MagicMock(),
-        validator=MagicMock(), pending_writer=MagicMock(), exp_reader=MagicMock(),
-        settings=settings,
-    )
-
-
-def test_same_gateway_switch_keeps_strict_validation():
-    """主网关内部换模型不应触发 relaxed 校验。"""
-    fb = AIProviderSettings(model="glm-5-3-flash-260828", base_url=GATEWAY_BASE_URL, api_key="ark-test")
-    o = _orch(_ark())
-    assert o._try_next_provider_fallback(
-        tried_keys=set(), fallback_chain=[fb], stage_label="Stage 1", exc=RuntimeError("quota")
-    ) is True
-    assert o._provider().model == "glm-5-3-flash-260828"
-    assert o._on_fallback_provider is False  # 同网关，严格校验
-
-
-def test_cross_gateway_switch_relaxes_validation():
-    """落到 备用 备用通道时才放宽校验。"""
-    fb = AIProviderSettings(model=BACKUP_MODEL, base_url=BACKUP_BASE_URL, api_key="glm-key")
-    o = _orch(_ark())
-    assert o._try_next_provider_fallback(
-        tried_keys=set(), fallback_chain=[fb], stage_label="Stage 1", exc=RuntimeError("quota")
-    ) is True
-    assert o._on_fallback_provider is True
-
-
-def test_full_chain_ark_pool_then_glm():
-    """主网关池全部失败后仍能落到 备用。"""
-    p = _ark()
-    p.backup_glm_api_key = "glm-key"
-    ensure_gateway_fallbacks(p)
-    ensure_backup_fallback(p)
-    chain = list(p.fallbacks)
-    assert chain[-1].base_url == BACKUP_BASE_URL
-    o = _orch(p)
-    tried: set[tuple[str, str]] = set()
-    for _ in range(len(chain)):
-        assert o._try_next_provider_fallback(
-            tried_keys=tried, fallback_chain=chain, stage_label="S", exc=RuntimeError("quota")
-        )
-    assert o._provider().base_url == BACKUP_BASE_URL
-    assert o._try_next_provider_fallback(
-        tried_keys=tried, fallback_chain=chain, stage_label="S", exc=RuntimeError("quota")
-    ) is False

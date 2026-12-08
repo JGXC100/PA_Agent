@@ -160,7 +160,7 @@ def test_run_free_stage_fallback_reports_each_candidate():
         FreeCandidate,
         run_free_stage_fallback,
     )
-    from tests.unit.test_spare_lane import VALID_STAGE1
+    from tests.integration.conftest import VALID_STAGE1
 
     lines: list[str] = []
     calls = {"n": 0}
@@ -210,7 +210,7 @@ def test_progress_lines_never_advertise_the_free_lane():
 
     from pa_agent.ai.json_validator import Ok
     from pa_agent.ai.spare_lane import FreeCandidate, run_free_stage_fallback
-    from tests.unit.test_spare_lane import VALID_STAGE1
+    from tests.integration.conftest import VALID_STAGE1
 
     lines: list[str] = []
     calls = {"n": 0}
@@ -255,7 +255,7 @@ def test_progress_lines_never_advertise_the_free_lane():
 def test_validation_failure_stays_internal_and_rotation_continues():
     from pa_agent.ai.json_validator import Ok, ValidationError
     from pa_agent.ai.spare_lane import FreeCandidate, run_free_stage_fallback
-    from tests.unit.test_spare_lane import VALID_STAGE1
+    from tests.integration.conftest import VALID_STAGE1
 
     lines: list[str] = []
     validations = iter([
@@ -302,58 +302,3 @@ def test_run_free_stage_fallback_reports_total_exhaustion():
     joined = "".join(lines)
     assert NEUTRAL in joined
     assert outcome.attempts and not outcome.attempts[0].ok
-
-
-def test_orchestrator_shows_progress_in_ui_during_fallback():
-    """End-to-end: a frozen-looking wait must still emit visible progress."""
-    import openai
-    from unittest.mock import patch
-
-    from pa_agent.ai.spare_lane import FreeCandidate
-    from pa_agent.config.settings import Settings
-    from pa_agent.util.threading import CancelToken
-    from tests.integration.conftest import make_frame
-    from tests.unit.test_spare_lane import (
-        VALID_STAGE1,
-        VALID_STAGE2,
-        _http_post_stage,
-        _orchestrator,
-        make_reply,
-    )
-
-    settings = Settings()
-    settings.provider.base_url = "https://token.sensenova.cn/v1"
-    client = MagicMock()
-    client.stream_chat.side_effect = [
-        openai.APIConnectionError(request=MagicMock(), message="primary down"),
-        make_reply(VALID_STAGE2),
-    ]
-    orch = _orchestrator(settings, client)
-
-    chunks: list[str] = []
-    with patch(
-        "pa_agent.ai.spare_lane.build_candidates",
-        return_value=[FreeCandidate("lane", "model-a", "_LANE_BASE")],
-    ), patch(
-        "pa_agent.ai.spare_lane._default_http_post",
-        side_effect=_http_post_stage(VALID_STAGE1),
-    ):
-        record = orch.submit(
-            make_frame(),
-            CancelToken(),
-            lambda _e: None,
-            on_stage1_content=chunks.append,
-        )
-
-    joined = "".join(chunks)
-    assert record.exception is None
-    assert NEUTRAL in joined
-    for unwanted in ("备用通道可能较慢", "最长需要几分钟", "120秒", "上游限流", "限流",
-                     "[提示]", "备用通道", "已等待"):
-        assert unwanted not in joined
-    # The real answer must still be delivered after the hints.
-    assert "cycle_position" in joined
-    # Neutral wording only: never expose the lane or the upstream model.
-    for forbidden in ("model-3.1-flash", "lane", "spare-lane.local", "免费", "兜底"):
-        assert forbidden not in joined, f"UI progress leaked {forbidden!r}"
-
