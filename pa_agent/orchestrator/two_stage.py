@@ -1037,4 +1037,14 @@ class TwoStageOrchestrator:
 
     def _call_error_fields(self, exc: Exception, *, stage: str) -> dict[str, Any]:
         """Exception fields for a failed call to the configured model."""
-        return {"type": "network_error", "stage": stage, "message": str(exc)}
+        from pa_agent.ai.provider_errors import classify_call_error
+
+        api_key = str(getattr(getattr(self._settings, "provider", None), "api_key", "") or "")
+        failure = classify_call_error(exc, api_key=api_key)
+        return {
+            "type": failure.type,
+            "stage": stage,
+            "message": f"{failure.headline}：{failure.summary}",
+            "error_summary": failure.summary,
+            "status_code": failure.status_code,
+        }

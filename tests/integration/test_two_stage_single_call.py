@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import httpx
+import openai
 import pytest
 
 from pa_agent.ai.router import route_strategy_files
@@ -80,3 +82,97 @@ def test_happy_path_calls_configured_client_once_per_stage(
     client.update_provider.assert_not_called()
     assert settings.model_dump() == before
     assert list(config_dir.iterdir()) == []
+
+
+def _status_error(status: int, body: str) -> openai.APIStatusError:
+    request = httpx.Request("POST", f"{ARK_BASE_URL}/chat/completions")
+    response = httpx.Response(status, request=request)
+    return openai.APIStatusError(f"Error code: {status} - {body}", response=response, body=None)
+
+
+#: (exception raised by the client, expected type, expected status, provider text)
+CALL_FAILURES = [
+    pytest.param(
+        httpx.ConnectError("connection refused by upstream"),
+        "network_error", None, "connection refused by upstream", id="network",
+    ),
+    pytest.param(
+        openai.APITimeoutError(request=httpx.Request("POST", ARK_BASE_URL)),
+        "network_error", None, "timed out", id="timeout",
+    ),
+    pytest.param(
+        _status_error(429, "rate limit exceeded for tpm"),
+        "rate_limited", 429, "rate limit exceeded for tpm", id="429",
+    ),
+    pytest.param(
+        _status_error(402, "insufficient balance"),
+        "quota_exhausted", 402, "insufficient balance", id="402",
+    ),
+    pytest.param(
+        _status_error(401, "invalid api key"),
+        "auth_error", 401, "invalid api key", id="401",
+    ),
+    pytest.param(
+        _status_error(403, "account overdue"),
+        "auth_error", 403, "account overdue", id="403",
+    ),
+    pytest.param(
+        _status_error(503, "upstream overloaded"),
+        "server_error", 503, "upstream overloaded", id="5xx",
+    ),
+    pytest.param(
+        _status_error(400, "model not found: openclaw_wb"),
+        "provider_error", 400, "model not found: openclaw_wb", id="other-4xx",
+    ),
+]
+
+EXCEPTION_KEYS = {"type", "stage", "message", "error_summary", "status_code"}
+
+
+@pytest.mark.parametrize(("error", "kind", "status", "provider_text"), CALL_FAILURES)
+def test_stage1_call_failure_ends_analysis_without_retry(
+    error, kind, status, provider_text,
+    frame, pending_writer, assembler, exp_reader, config_dir,
+):
+    settings = _settings()
+    before = settings.model_dump()
+    client = MagicMock()
+    client.stream_chat.side_effect = error
+    events: list[OrchestratorEvent] = []
+
+    record = _orchestrator(
+        client, settings,
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=events.append)
+
+    assert client.stream_chat.call_count == 1
+    assert OrchestratorEvent.Stage1Failed in events
+    assert OrchestratorEvent.Stage2Started not in events
+    exc = record.exception
+    assert set(exc) == EXCEPTION_KEYS
+    assert exc["type"] == kind
+    assert exc["stage"] == "stage1"
+    assert exc["status_code"] == status
+    assert provider_text in exc["error_summary"]
+    assert pending_writer.save_partial.call_args[0][1] == kind
+    client.update_provider.assert_not_called()
+    assert settings.model_dump() == before
+    assert list(config_dir.iterdir()) == []
+
+
+def test_call_failure_summary_masks_the_api_key(
+    frame, pending_writer, assembler, exp_reader, config_dir
+):
+    settings = _settings()
+    key = settings.provider.api_key
+    client = MagicMock()
+    client.stream_chat.side_effect = _status_error(401, f"invalid api key {key}")
+
+    record = _orchestrator(
+        client, settings,
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=lambda _e: None)
+
+    assert key not in record.exception["error_summary"]
+    assert key not in record.exception["message"]
+    assert key[-4:] in record.exception["error_summary"]
