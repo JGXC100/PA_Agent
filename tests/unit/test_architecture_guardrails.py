@@ -1,0 +1,191 @@
+"""Deterministic architectural guardrails enforced on every pytest run.
+
+These checks catch mechanical seam violations immediately during implementation
+instead of waiting for human/LLM code review:
+1. External code and tests must not bypass deepened packages' public seams
+   by importing private ``._*`` submodules or ``_``-prefixed symbols.
+2. Deepened packages must not reach into private ``_``-prefixed symbols of
+   other ``pa_agent`` modules.
+3. ``pa_agent.ai.adjudicator`` stays strictly provider-blind.
+4. Shared upstream domain modules never reverse-import ``pa_agent.ai.adjudicator``.
+5. Every entry in ``tests/baseline_deselects.txt`` points to an existing test file.
+"""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PA_AGENT_DIR = REPO_ROOT / "pa_agent"
+TESTS_DIR = REPO_ROOT / "tests"
+BASELINE_DESELECTS = TESTS_DIR / "baseline_deselects.txt"
+
+# Add newly deepened packages here so seam encapsulation is enforced automatically.
+DEEPENED_PACKAGES: tuple[str, ...] = (
+    "pa_agent.ai.adjudicator",
+)
+
+FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS: frozenset[str] = frozenset(
+    {"llm_client", "mimo_compat", "AIProviderSettings"}
+)
+
+UPSTREAM_DOMAIN_MODULES: tuple[Path, ...] = (
+    PA_AGENT_DIR / "ai" / "decision_tree.py",
+    PA_AGENT_DIR / "ai" / "decision_nodes.py",
+    PA_AGENT_DIR / "ai" / "decision_continuity.py",
+    PA_AGENT_DIR / "ai" / "prompt_assembler.py",
+)
+
+
+def _iter_python_files(root: Path) -> list[Path]:
+    return sorted(
+        p for p in root.rglob("*.py") if "__pycache__" not in p.parts
+    )
+
+
+def _module_name_for_path(path: Path) -> str:
+    rel = path.relative_to(REPO_ROOT).with_suffix("")
+    parts = list(rel.parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _is_inside_package(module_name: str, package: str) -> bool:
+    return module_name == package or module_name.startswith(f"{package}.")
+
+
+def test_no_private_imports_across_deepened_package_seams() -> None:
+    """Tests and external pa_agent modules must use deepened packages' public seams."""
+    violations: list[str] = []
+    scan_files = _iter_python_files(PA_AGENT_DIR) + _iter_python_files(TESTS_DIR)
+
+    for py_file in scan_files:
+        caller_mod = _module_name_for_path(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+        rel_path = py_file.relative_to(REPO_ROOT)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for pkg in DEEPENED_PACKAGES:
+                        if _is_inside_package(caller_mod, pkg):
+                            continue
+                        if alias.name.startswith(f"{pkg}._"):
+                            violations.append(
+                                f"{rel_path}:{node.lineno} imports private submodule {alias.name}"
+                            )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                mod = node.module
+                for pkg in DEEPENED_PACKAGES:
+                    if _is_inside_package(caller_mod, pkg):
+                        continue
+                    if mod.startswith(f"{pkg}._"):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports from private submodule {mod}"
+                        )
+                    elif mod == pkg:
+                        for alias in node.names:
+                            if alias.name.startswith("_"):
+                                violations.append(
+                                    f"{rel_path}:{node.lineno} imports private symbol "
+                                    f"{pkg}.{alias.name}"
+                                )
+
+    assert not violations, "Private seam imports detected:\n" + "\n".join(violations)
+
+
+def test_deepened_packages_do_not_import_external_private_symbols() -> None:
+    """Deepened packages must not reach into private ``_`` symbols of external modules."""
+    violations: list[str] = []
+
+    for pkg in DEEPENED_PACKAGES:
+        pkg_dir = REPO_ROOT.joinpath(*pkg.split("."))
+        for py_file in _iter_python_files(pkg_dir):
+            tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+            rel_path = py_file.relative_to(REPO_ROOT)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom) or node.level != 0 or not node.module:
+                    continue
+                mod = node.module
+                if not mod.startswith("pa_agent.") or _is_inside_package(mod, pkg):
+                    continue
+                for alias in node.names:
+                    if alias.name.startswith("_"):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports private symbol {mod}.{alias.name}"
+                        )
+
+    assert not violations, "Cross-package private symbol imports detected:\n" + "\n".join(
+        violations
+    )
+
+
+def test_stage_adjudicator_remains_provider_blind() -> None:
+    """Stage Adjudicator must never import LLM client or provider-compatibility modules."""
+    adj_dir = PA_AGENT_DIR / "ai" / "adjudicator"
+    violations: list[str] = []
+
+    for py_file in _iter_python_files(adj_dir):
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+        rel_path = py_file.relative_to(REPO_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
+                        if bad in alias.name:
+                            violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
+                    if bad in mod:
+                        violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
+                for alias in node.names:
+                    if alias.name in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports {alias.name} from {mod}"
+                        )
+
+    assert not violations, "Provider coupling detected in Stage Adjudicator:\n" + "\n".join(
+        violations
+    )
+
+
+def test_upstream_domain_modules_never_import_adjudicator() -> None:
+    """Shared upstream domain modules remain leaf dependencies with zero adjudicator imports."""
+    violations: list[str] = []
+
+    for py_file in UPSTREAM_DOMAIN_MODULES:
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+        rel_path = py_file.relative_to(REPO_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "adjudicator" in alias.name:
+                        violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if "adjudicator" in mod:
+                    violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
+
+    assert not violations, "Reverse import into Stage Adjudicator detected:\n" + "\n".join(
+        violations
+    )
+
+
+def test_baseline_deselects_entries_reference_existing_test_files() -> None:
+    """Every tracked CI baseline deselect must point to a real test file on disk."""
+    assert BASELINE_DESELECTS.is_file(), f"Missing {BASELINE_DESELECTS}"
+    missing: list[str] = []
+
+    for lineno, raw_line in enumerate(
+        BASELINE_DESELECTS.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        file_part = line.split("::", 1)[0]
+        if not (REPO_ROOT / file_part).is_file():
+            missing.append(f"line {lineno}: {line} (missing file {file_part})")
+
+    assert not missing, "Stale entries in tests/baseline_deselects.txt:\n" + "\n".join(missing)
