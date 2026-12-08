@@ -2,10 +2,10 @@
   "provider": {
     "model": "deepseek-flash",
     "base_url": "https://api.deepseek.com",
-    "api_key_encrypted": "",
+    "api_key": "",
     "thinking": true,
     "reasoning_effort": "low",
-    "context_window": 128000
+    "context_window": 2000000
   },
   "general": {
     "analysis_bar_count": 100,
