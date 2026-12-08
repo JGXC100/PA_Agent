@@ -1,12 +1,4 @@
-"""Xiaomi MiMo API compatibility helpers.
-
-Reference: https://github.com/Miku-cy/MiMo-API-Compat-Fix
-
-MiMo uses an OpenAI-compatible API with DeepSeek-style ``reasoning_content``.
-When an assistant message contains ``tool_calls`` but omits ``reasoning_content``,
-the upstream API returns HTTP 400. Multi-turn conversations should also pass back
-historical ``reasoning_content`` for best results.
-"""
+"""Private per-instance MiMo tool-call reasoning cache and message patcher."""
 from __future__ import annotations
 
 import copy
@@ -15,85 +7,20 @@ import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pa_agent.ai.provider._profile import ProviderProfile
 
 logger = logging.getLogger(__name__)
 
-MIMO_DEFAULT_BASE_URL = "https://api.xiaomimimo.com/v1"
-MIMO_TOKEN_PLAN_BASE_URL = "https://token-plan-cn.xiaomimimo.com/v1"
-
-MIMO_MAX_OUTPUT_TOKENS_DEFAULT = 131_072
-MIMO_MAX_OUTPUT_TOKENS_FLASH = 65_536
-
-MIMO_REASONING_MODELS: tuple[str, ...] = (
-    "mimo-v2.5",
-    "mimo-v2.5-pro",
-    "mimo-v2-pro",
-    "mimo-v2-omni",
-    "mimo-v2-flash",
-    "mimo-v2.5-flash",
-)
-
-
-def is_mimo_base_url(base_url: str) -> bool:
-    url = (base_url or "").lower()
-    return "xiaomimimo.com" in url or "mimo.xiaomi.com" in url
-
-
-def is_mimo_model(model: str) -> bool:
-    m = (model or "").strip().lower()
-    if not m:
-        return False
-    return "mimo" in m
-
-
-def is_mimo_provider(base_url: str, model: str) -> bool:
-    return is_mimo_base_url(base_url) or is_mimo_model(model)
-
-
-def is_mimo_reasoning_model(model: str) -> bool:
-    m = (model or "").strip().lower()
-    return any(token in m for token in MIMO_REASONING_MODELS) or is_mimo_model(model)
-
-
-def mimo_max_output_tokens(model: str) -> int:
-    m = (model or "").strip().lower()
-    if "flash" in m:
-        return MIMO_MAX_OUTPUT_TOKENS_FLASH
-    return MIMO_MAX_OUTPUT_TOKENS_DEFAULT
-
-
-def resolve_mimo_thinking_extra_body(*, thinking: bool) -> dict[str, Any]:
-    """Return MiMo ``chat_template_kwargs`` block for extra_body."""
-    return {"chat_template_kwargs": {"enable_thinking": bool(thinking)}}
-
-
-def build_assistant_api_message(
-    content: str,
-    *,
-    reasoning_content: str | None = None,
-    tool_calls: list[dict[str, Any]] | None = None,
-    preserve_reasoning_for_mimo: bool = False,
-) -> dict[str, Any]:
-    """Build an assistant message suitable for resending to MiMo."""
-    msg: dict[str, Any] = {
-        "role": "assistant",
-        "content": content if content is not None else "",
-    }
-    if tool_calls:
-        msg["tool_calls"] = tool_calls
-    reasoning = (reasoning_content or "").strip()
-    if reasoning:
-        msg["reasoning_content"] = reasoning
-    elif preserve_reasoning_for_mimo and tool_calls:
-        msg["reasoning_content"] = ""
-    return msg
-
 
 class ReasoningCache:
-    """In-memory cache for assistant reasoning_content (tool-call replay)."""
+    """Per-instance in-memory cache for MiMo assistant reasoning_content."""
 
-    def __init__(self, *, max_age_seconds: int = 86_400, max_entries: int = 2_048) -> None:
+    def __init__(
+        self, *, max_age_seconds: int = 86_400, max_entries: int = 2_048
+    ) -> None:
         self._cache: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._max_age = max_age_seconds
@@ -154,15 +81,15 @@ class ReasoningCache:
 def patch_messages_for_mimo(
     messages: list[dict[str, Any]],
     *,
-    model: str,
+    profile: ProviderProfile,
     reasoning_cache: ReasoningCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Patch outgoing messages for MiMo API compatibility."""
+    """Patch outgoing messages for MiMo API compatibility without mutating input."""
     if not messages:
         return messages
 
     patched = copy.deepcopy(messages)
-    is_reasoning = is_mimo_reasoning_model(model)
+    preserve_reasoning = profile.preserve_assistant_reasoning
     patch_count = 0
 
     for i, msg in enumerate(patched):
@@ -188,13 +115,94 @@ def patch_messages_for_mimo(
             msg["reasoning_content"] = cached if cached is not None else ""
             patch_count += 1
 
-        if not is_reasoning and has_reasoning:
+        if not preserve_reasoning and has_reasoning:
             del msg["reasoning_content"]
             patch_count += 1
 
     if patch_count:
         logger.debug("MiMo message patch applied to %d assistant field(s)", patch_count)
     return patched
+
+
+def serialize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
+    """Normalize SDK or dict tool_calls into plain JSON-compatible dicts."""
+    if not tool_calls:
+        return []
+    serialized: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        if isinstance(tc, dict):
+            serialized.append(tc)
+            continue
+        fn = getattr(tc, "function", None)
+        serialized.append(
+            {
+                "id": getattr(tc, "id", ""),
+                "type": getattr(tc, "type", "function"),
+                "function": {
+                    "name": getattr(fn, "name", "") if fn else "",
+                    "arguments": getattr(fn, "arguments", "") if fn else "",
+                },
+            }
+        )
+    return serialized
+
+
+def accumulate_stream_tool_calls(
+    acc: dict[int, dict[str, Any]],
+    delta_tool_calls: Any,
+) -> None:
+    """Merge incremental OpenAI streaming delta.tool_calls entries into *acc*."""
+    if not delta_tool_calls:
+        return
+    for pos, tc in enumerate(delta_tool_calls):
+        if isinstance(tc, dict):
+            idx = int(tc.get("index", pos))
+            tc_id = tc.get("id")
+            tc_type = tc.get("type")
+            fn = tc.get("function") or {}
+            fn_name = fn.get("name") if isinstance(fn, dict) else None
+            fn_args = fn.get("arguments") if isinstance(fn, dict) else None
+        else:
+            idx = int(getattr(tc, "index", pos))
+            tc_id = getattr(tc, "id", None)
+            tc_type = getattr(tc, "type", None)
+            fn = getattr(tc, "function", None)
+            fn_name = getattr(fn, "name", None) if fn is not None else None
+            fn_args = getattr(fn, "arguments", None) if fn is not None else None
+
+        entry = acc.setdefault(
+            idx,
+            {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            },
+        )
+        if tc_id:
+            entry["id"] = str(tc_id)
+        if tc_type:
+            entry["type"] = str(tc_type)
+        if fn_name:
+            entry["function"]["name"] += str(fn_name)
+        if fn_args:
+            entry["function"]["arguments"] += str(fn_args)
+
+
+def response_message_dict(
+    content: str,
+    reasoning_content: str,
+    tool_calls: Any = None,
+) -> dict[str, Any]:
+    """Normalize assistant response fields into a plain dict for caching."""
+    out: dict[str, Any] = {
+        "role": "assistant",
+        "content": content,
+        "reasoning_content": reasoning_content,
+    }
+    serialized = serialize_tool_calls(tool_calls)
+    if serialized:
+        out["tool_calls"] = serialized
+    return out
 
 
 def store_reasoning_from_response(
@@ -214,32 +222,3 @@ def store_reasoning_from_response(
     ]
     assistant_index = len(request_messages)
     reasoning_cache.store(request_messages, assistant_index, tool_call_ids, reasoning)
-
-
-def response_message_dict(content: str, reasoning_content: str, msg: Any) -> dict[str, Any]:
-    """Normalise an SDK message object into a plain dict for caching."""
-    out: dict[str, Any] = {
-        "role": "assistant",
-        "content": content,
-        "reasoning_content": reasoning_content,
-    }
-    tool_calls = getattr(msg, "tool_calls", None)
-    if tool_calls:
-        serialised: list[dict[str, Any]] = []
-        for tc in tool_calls:
-            if isinstance(tc, dict):
-                serialised.append(tc)
-                continue
-            fn = getattr(tc, "function", None)
-            serialised.append(
-                {
-                    "id": getattr(tc, "id", ""),
-                    "type": getattr(tc, "type", "function"),
-                    "function": {
-                        "name": getattr(fn, "name", "") if fn else "",
-                        "arguments": getattr(fn, "arguments", "") if fn else "",
-                    },
-                }
-            )
-        out["tool_calls"] = serialised
-    return out

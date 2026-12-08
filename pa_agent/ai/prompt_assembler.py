@@ -1171,24 +1171,13 @@ class PromptAssembler:
         prev_reasoning = ""
         if isinstance(prev_s1_response, dict):
             prev_reasoning = str(prev_s1_response.get("reasoning_content") or "")
-        preserve_mimo = False
-        if provider_settings is not None:
-            from pa_agent.ai.mimo_compat import (
-                build_assistant_api_message,
-                is_mimo_provider,
-            )
+        from pa_agent.ai.provider import format_assistant_turn
 
-            preserve_mimo = is_mimo_provider(
-                getattr(provider_settings, "base_url", ""),
-                getattr(provider_settings, "model", ""),
-            )
-        if preserve_mimo:
-            assistant_turn = build_assistant_api_message(
-                prev_assistant_content,
-                reasoning_content=prev_reasoning,
-            )
-        else:
-            assistant_turn = {"role": "assistant", "content": prev_assistant_content}
+        assistant_turn = format_assistant_turn(
+            provider_settings,
+            prev_assistant_content,
+            prev_reasoning,
+        )
 
         system_content = self._build_stage1_system_prompt()
         incremental_user_content = self._build_incremental_stage1_continuation_user_prompt(
@@ -1613,7 +1602,10 @@ class PromptAssembler:
         Standalone mode (non-prefix-chain providers):
           [system, user(S2 task + full K-line tables)]
         """
-        from pa_agent.ai.llm_client import supports_kv_prefix_chain
+        from pa_agent.ai.provider import (
+            format_assistant_turn,
+            supports_kv_prefix_chain,
+        )
 
         if use_prefix_chain is None:
             use_prefix_chain = supports_kv_prefix_chain(provider_settings)
@@ -1643,10 +1635,20 @@ class PromptAssembler:
             # the chat alternation contract and some providers reject outright.
             # Replace the trailing assistant content with the normalised JSON
             # instead of duplicating it.
+            prev_reasoning = (
+                chain[-1].get("reasoning_content")
+                if chain and chain[-1].get("role") == "assistant"
+                else None
+            )
+            assistant_turn = format_assistant_turn(
+                provider_settings,
+                assistant_content,
+                prev_reasoning,
+            )
             if chain and chain[-1].get("role") == "assistant":
-                chain[-1] = {"role": "assistant", "content": assistant_content}
+                chain[-1] = assistant_turn
             else:
-                chain.append({"role": "assistant", "content": assistant_content})
+                chain.append(assistant_turn)
             chain.append({"role": "user", "content": stage2_user_content})
             return chain
 

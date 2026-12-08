@@ -1,9 +1,8 @@
 """Tests for SessionTokenLedger token thresholds (pricing removed)."""
 from __future__ import annotations
 
-import pytest
-
-from pa_agent.ai.llm_client import AIUsage
+from pa_agent.ai.provider import AIUsage
+import pa_agent.ai.session_ledger as session_ledger_mod
 from pa_agent.ai.session_ledger import SessionTokenLedger
 
 
@@ -65,3 +64,7 @@ def test_reset_clears_counters():
     ledger.reset()
     assert ledger.total_input == 0
     assert ledger.total_output == 0
+
+
+def test_session_ledger_binds_provider_ai_usage():
+    assert session_ledger_mod.AIUsage is AIUsage

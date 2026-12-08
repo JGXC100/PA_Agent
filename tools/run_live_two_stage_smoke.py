@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from pa_agent.ai.deepseek_client import DeepSeekClient
+from pa_agent.ai.provider import LLMClient
 from pa_agent.ai.prompt_assembler import PromptAssembler
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.config.paths import EXPERIENCE_DIR, PROMPT_DIR, SETTINGS_JSON_PATH
@@ -109,7 +109,7 @@ def main() -> int:
         settings.provider.thinking,
     )
 
-    real_client = DeepSeekClient(settings=settings.provider, logger_=log)
+    real_client = LLMClient(settings=settings.provider, logger_=log)
 
     if args.hybrid_stage1_fixture:
         from unittest.mock import MagicMock
@@ -129,7 +129,7 @@ def main() -> int:
             return make_reply(s1)
 
         class _HybridClient:
-            def __init__(self, inner: DeepSeekClient, bar_count: int) -> None:
+            def __init__(self, inner: LLMClient, bar_count: int) -> None:
                 self._inner = inner
                 self._bar_count = bar_count
                 self._calls = 0

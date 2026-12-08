@@ -235,7 +235,7 @@ class _AnalysisWorker(QThread):
             )
             decision = record.stage2_decision or {}
         except Exception as exc:  # noqa: BLE001
-            from pa_agent.ai.llm_client import CancelledError as _CancelledError
+            from pa_agent.ai.provider import CancelledError as _CancelledError
             if isinstance(exc, _CancelledError):
                 logger.info("Analysis worker cancelled: %s", exc)
                 decision = {}
@@ -4318,7 +4318,7 @@ class MainWindow(QMainWindow):
             dlg.focus_api_key_field()
         if dlg.exec():
             self._ctx.settings = settings
-            from pa_agent.ai.llm_client import LLMClient
+            from pa_agent.ai.provider import LLMClient
 
             self._ctx.client = LLMClient(settings.provider, logger_=logger)
             if settings is not None:
@@ -4372,41 +4372,13 @@ class MainWindow(QMainWindow):
 
     def _update_ai_mode_label(self) -> None:
         """Show current thinking / reasoning_effort / model in the toolbar."""
+        from pa_agent.ai.provider import format_provider_status_label
+
         settings = getattr(self._ctx, "settings", None)
-        if settings is None:
-            self._ai_mode_label.setText("")
-            return
-        p = settings.provider
-        base = (p.base_url or "").lower()
-        if "deepseek.com" in base:
-            thinking = "开" if p.thinking else "关"
-            self._ai_mode_label.setText(
-                f"思考: {thinking} · effort={p.reasoning_effort} · {p.model}"
-            )
-        elif "kkone.vip" in base:
-            thinking = "开" if p.thinking else "关"
-            effort = p.reasoning_effort if p.thinking else "—"
-            self._ai_mode_label.setText(
-                f"KKAI 思考: {thinking} · budget≈{effort} · {p.model}"
-            )
-        elif "yunwu.ai" in base:
-            thinking = "开" if p.thinking else "关"
-            effort = p.reasoning_effort if p.thinking else "—"
-            mode = "adaptive" if "opus-4-7" in p.model or "opus-4-6" in p.model else "effort"
-            self._ai_mode_label.setText(
-                f"云雾 思考: {thinking} · {mode}={effort} · {p.model}"
-            )
-        elif "packyapi.com" in base:
-            thinking = "开" if p.thinking else "关"
-            effort = p.reasoning_effort if p.thinking else "—"
-            mode = "adaptive" if "opus-4-7" in p.model or "opus-4-6" in p.model else "effort"
-            self._ai_mode_label.setText(
-                f"PackyAPI 思考: {thinking} · {mode}={effort} · {p.model}"
-            )
-        else:
-            self._ai_mode_label.setText(
-                f"模型: {p.model} · 思考={('开' if p.thinking else '关')}"
-            )
+        provider = getattr(settings, "provider", None) if settings is not None else None
+        self._ai_mode_label.setText(
+            format_provider_status_label(provider, style="toolbar")
+        )
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

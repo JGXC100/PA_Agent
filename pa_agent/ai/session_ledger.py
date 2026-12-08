@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 
-from pa_agent.ai.llm_client import AIUsage
+from pa_agent.ai.provider import AIUsage
 
 logger = logging.getLogger(__name__)
 

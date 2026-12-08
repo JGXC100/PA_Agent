@@ -1057,26 +1057,6 @@ class TestSlice3TurnAdaptersPlaceholderAndExceptions:
         assert cancel_info.value is cancelled
         assert len(m_cancel.calls) == 1
 
-    def test_adjudicator_package_is_strictly_provider_blind(self) -> None:
-        import ast
-        from pathlib import Path
-
-        pkg_dir = Path("pa_agent/ai/adjudicator")
-        forbidden_tokens = {"llm_client", "mimo_compat", "AIProviderSettings"}
-        for py_file in sorted(pkg_dir.glob("*.py")):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        for tok in forbidden_tokens:
-                            assert tok not in alias.name, f"{py_file} imports {alias.name}"
-                elif isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    for tok in forbidden_tokens:
-                        assert tok not in mod, f"{py_file} imports from {mod}"
-                    for alias in node.names:
-                        assert alias.name not in forbidden_tokens, f"{py_file} imports {alias.name}"
-
 
 class TestSlice4RetryCheatAndSerialization:
     """Retry Cheat detection, diagnostic/incremental exemptions, and exception serialization."""

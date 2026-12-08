@@ -9,7 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from pa_agent.ai.deepseek_client import DeepSeekClient, _OpenAI
+from openai import OpenAI
+from pa_agent.ai.provider import LLMClient
 from pa_agent.config.settings import load_settings
 
 logging.basicConfig(level=logging.INFO)
@@ -33,12 +34,7 @@ def main() -> int:
     log(f"base_url={p.base_url}")
     log(f"model={p.model} thinking={p.thinking} effort={p.reasoning_effort}")
 
-    if _OpenAI is None:
-        log("ERROR: openai package not installed")
-        OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return 1
-
-    oai = _OpenAI(base_url=p.base_url, api_key=p.api_key)
+    oai = OpenAI(base_url=p.base_url, api_key=p.api_key)
     log("\n=== GET /models ===")
     try:
         listed = oai.models.list()
@@ -53,7 +49,7 @@ def main() -> int:
     except Exception as exc:
         log(f"models ERROR: {exc!r}")
 
-    client = DeepSeekClient(p)
+    client = LLMClient(p)
 
     log("\n=== chat (thinking off) ===")
     try:

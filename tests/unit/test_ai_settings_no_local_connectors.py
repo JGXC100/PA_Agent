@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 
-from pa_agent.ai.llm_client import LLMClient
+from pa_agent.ai.provider import LLMClient
 from pa_agent.config.settings import Settings, load_settings
 
 _FORBIDDEN_WORDS = ("qclaw", "workbuddy", "trae", "qoder", "openclaw")

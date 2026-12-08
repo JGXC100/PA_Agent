@@ -11,24 +11,10 @@ def make_provider_turn_formatter(
     get_provider: Callable[[], Any],
 ) -> Callable[[str, str], dict[str, Any]]:
     """Build an assistant-turn formatter that dynamically tracks active provider settings."""
+    from pa_agent.ai.provider import format_assistant_turn
 
     def _format_turn(content: str, reasoning_content: str) -> dict[str, Any]:
-        provider = get_provider()
-        if provider is not None:
-            from pa_agent.ai.mimo_compat import (
-                build_assistant_api_message,
-                is_mimo_provider,
-            )
-
-            if is_mimo_provider(
-                getattr(provider, "base_url", ""),
-                getattr(provider, "model", ""),
-            ):
-                return build_assistant_api_message(
-                    content,
-                    reasoning_content=reasoning_content,
-                )
-        return {"role": "assistant", "content": content}
+        return format_assistant_turn(get_provider(), content, reasoning_content)
 
     return _format_turn
 
@@ -67,7 +53,7 @@ class AppContext:
         from pa_agent.util.event_bus import EventBus
         from pa_agent.data.factory import create_data_source, normalize_data_source_kind
         from pa_agent.ai.adjudicator import StageAdjudicator
-        from pa_agent.ai.llm_client import LLMClient
+        from pa_agent.ai.provider import LLMClient
         from pa_agent.ai.prompt_assembler import PromptAssembler
         from pa_agent.ai.router import route_strategy_files
         from pa_agent.ai.session_ledger import SessionTokenLedger

@@ -23,3 +23,8 @@ _Avoid_: Prefix error, raw invalid_fields string
 **Retry Cheat**:
 An unauthorized mutation of immutable market-thesis fields (such as direction, cycle position, or weakening a passing gate verdict) introduced by a model across a **Stage Adjudicator** retry attempt.
 _Avoid_: Field drift, retry regression
+
+**Provider Profile**:
+The resolved capability and protocol description for the user's single configured OpenAI-compatible AI provider — governing thinking parameters, output token limits, temperature defaults, KV-prefix chaining, multi-turn reasoning-content replay, and status-bar display labeling.
+_Avoid_: URL sniffer, gateway flags, provider quirks
+

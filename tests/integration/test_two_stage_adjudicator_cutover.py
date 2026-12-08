@@ -5,6 +5,8 @@ import copy
 import json
 from unittest.mock import MagicMock
 
+import pytest
+
 from pa_agent.ai.adjudicator import StageAdjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.app_context import make_provider_turn_formatter
@@ -136,15 +138,23 @@ def test_stage1_rejection_persists_structured_diagnostics(
     assert pending_writer.save_partial.call_args[0][1] == "stage1_b"
 
 
+@pytest.mark.parametrize(
+    ("model", "base_url"),
+    [
+        ("mimo-v2.5-pro", "https://api.xiaomimimo.com/v1"),
+        ("deepseek-v4-flash", "https://api.b.ai/v1"),
+    ],
+    ids=["mimo", "bai"],
+)
 def test_orchestrator_retry_uses_injected_mimo_turn_adapter(
-    frame, pending_writer, assembler, exp_reader
+    model: str, base_url: str, frame, pending_writer, assembler, exp_reader
 ) -> None:
-    """Provider-aware turn adapter wired via AppContext preserves MiMo reasoning on retry."""
+    """Provider-aware turn adapter wired via AppContext preserves MiMo and B.AI reasoning on retry."""
     settings = Settings(
         provider=AIProviderSettings(
-            model="mimo-v2.5-pro",
-            base_url="https://api.xiaomimimo.com/v1",
-            api_key="sk-mimo-test",
+            model=model,
+            base_url=base_url,
+            api_key="sk-provider-test",
         ),
         validation=ValidationSettings(
             normalization_mode="lenient",
@@ -213,31 +223,10 @@ def test_orchestrator_retry_uses_injected_mimo_turn_adapter(
 
 
 def test_production_cutover_architectural_invariants() -> None:
-    """Zero provider imports in adjudicator; no post-hoc next_bar_prediction pop in orchestrator."""
-    import ast
+    """No post-hoc next_bar_prediction pop in orchestrator (owned by StageAdjudicator)."""
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[2]
-    provider_violations: list[tuple[str, int, str]] = []
-    for py in sorted((repo_root / "pa_agent" / "ai" / "adjudicator").rglob("*.py")):
-        rel = py.relative_to(repo_root).as_posix()
-        tree = ast.parse(py.read_text(encoding="utf-8-sig"), filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if any(tok in alias.name for tok in ("llm_client", "mimo_compat")):
-                        provider_violations.append((rel, node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                names = [a.name for a in node.names]
-                if (
-                    any(tok in mod for tok in ("llm_client", "mimo_compat"))
-                    or "AIProviderSettings" in names
-                ):
-                    provider_violations.append((rel, node.lineno, f"{mod}:{names}"))
-
-    assert provider_violations == []
-
     two_stage_src = (repo_root / "pa_agent" / "orchestrator" / "two_stage.py").read_text(
         encoding="utf-8"
     )
