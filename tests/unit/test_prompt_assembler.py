@@ -826,3 +826,137 @@ def test_prompt_assembler_pretty_prints_legacy_json_without_validator_or_adjudic
     assert not any(m.startswith("pa_agent.ai.adjudicator") for m in sys.modules)
 
 
+@pytest.mark.parametrize(
+    ("base_url", "model", "expect_reasoning"),
+    [
+        ("https://api.xiaomimimo.com/v1", "mimo-v2.5-pro", True),
+        ("https://api.b.ai/v1", "deepseek-v4-flash", True),
+        ("https://api.deepseek.com/v1", "deepseek-reasoner", False),
+        ("https://api.openai.com/v1", "gpt-4o", False),
+    ],
+    ids=["mimo", "bai", "deepseek", "openai_compat"],
+)
+def test_incremental_stage1_preserves_reasoning_for_mimo_and_bai_only(
+    assembler: PromptAssembler,
+    base_url: str,
+    model: str,
+    expect_reasoning: bool,
+) -> None:
+    """build_incremental_stage1 replays reasoning_content for MiMo and B.AI, omitting it otherwise."""
+    from pa_agent.config.settings import AIProviderSettings
+    from pa_agent.records.schema import AnalysisRecord, RecordMeta
+
+    frame = _make_frame(5)
+    previous = AnalysisRecord(
+        meta=RecordMeta(
+            timestamp_local_iso="2026-01-01T00:00:00.000",
+            timestamp_local_ms=1,
+            symbol="XAUUSD",
+            timeframe="1h",
+            bar_count=5,
+            ai_provider={},
+        ),
+        kline_data=[],
+        htf_text="",
+        stage1_messages=[],
+        stage1_response={
+            "content": '{"cycle_position": "normal_channel", "direction": "bullish"}',
+            "reasoning_content": "prior stage1 chain of thought",
+        },
+        stage1_diagnosis={"cycle_position": "normal_channel", "direction": "bullish"},
+        stage2_messages=[],
+        stage2_response=None,
+        stage2_decision=None,
+        strategy_files_used=[],
+        experience_loaded=[],
+        exception=None,
+        usage_total={},
+    )
+    provider = AIProviderSettings(base_url=base_url, model=model, api_key="sk-test")
+
+    messages = assembler.build_incremental_stage1(
+        frame,
+        previous,
+        new_bar_count=1,
+        provider_settings=provider,
+    )
+    assistant_msg = next(m for m in messages if m["role"] == "assistant")
+    if expect_reasoning:
+        assert assistant_msg.get("reasoning_content") == "prior stage1 chain of thought"
+    else:
+        assert "reasoning_content" not in assistant_msg
+
+
+def test_stage2_continuation_auto_prefix_chain_and_reasoning_by_provider(
+    assembler: PromptAssembler,
+) -> None:
+    """Stage 2 auto-chaining uses Provider Profile and preserves B.AI reasoning_content."""
+    from pa_agent.config.settings import AIProviderSettings
+
+    frame = _make_frame(5)
+    stage1_json = {
+        "cycle_position": "normal_channel",
+        "direction": "bullish",
+        "gate_result": "proceed",
+    }
+    stage1_reply = json.dumps(stage1_json)
+    s1_with_assistant = assembler.build_stage1(frame) + [
+        {
+            "role": "assistant",
+            "content": stage1_reply,
+            "reasoning_content": "stage1 reasoning trace",
+        }
+    ]
+
+    bai = AIProviderSettings(
+        base_url="https://api.b.ai/v1",
+        model="deepseek-v4-flash",
+        api_key="sk-test",
+    )
+    bai_msgs = assembler.build_stage2_continuation(
+        frame=frame,
+        stage1_messages=s1_with_assistant,
+        stage1_reply_content=stage1_reply,
+        stage1_json=stage1_json,
+        strategy_files=[],
+        experience_entries=[],
+        provider_settings=bai,
+    )
+    assert [m["role"] for m in bai_msgs] == ["system", "user", "assistant", "user"]
+    assert bai_msgs[2].get("reasoning_content") == "stage1 reasoning trace"
+
+    deepseek = AIProviderSettings(
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-reasoner",
+        api_key="sk-test",
+    )
+    ds_msgs = assembler.build_stage2_continuation(
+        frame=frame,
+        stage1_messages=s1_with_assistant,
+        stage1_reply_content=stage1_reply,
+        stage1_json=stage1_json,
+        strategy_files=[],
+        experience_entries=[],
+        provider_settings=deepseek,
+    )
+    assert [m["role"] for m in ds_msgs] == ["system", "user", "assistant", "user"]
+    assert "reasoning_content" not in ds_msgs[2]
+
+    generic = AIProviderSettings(
+        base_url="https://gateway.example.com/v1",
+        model="gpt-4o",
+        api_key="sk-test",
+    )
+    generic_msgs = assembler.build_stage2_continuation(
+        frame=frame,
+        stage1_messages=s1_with_assistant,
+        stage1_reply_content=stage1_reply,
+        stage1_json=stage1_json,
+        strategy_files=[],
+        experience_entries=[],
+        provider_settings=generic,
+    )
+    assert [m["role"] for m in generic_msgs] == ["system", "user"]
+
+
+

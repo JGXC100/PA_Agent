@@ -13,8 +13,8 @@ import httpx
 import openai
 import pytest
 
-from pa_agent.ai.llm_client import CancelledError
-from pa_agent.config.settings import Settings
+from pa_agent.ai.provider import CancelledError
+from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.free_chat import FreeChatSession
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 from pa_agent.util.threading import CancelToken
@@ -185,4 +185,44 @@ def test_send_signature_omits_removed_on_progress_parameter():
     import inspect
 
     assert "on_progress" not in inspect.signature(FreeChatSession.send).parameters
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model", "expect_reasoning"),
+    [
+        ("https://api.xiaomimimo.com/v1", "mimo-v2.5-pro", True),
+        ("https://api.b.ai/v1", "deepseek-v4-flash", True),
+        ("https://api.deepseek.com/v1", "deepseek-reasoner", False),
+        ("https://api.openai.com/v1", "gpt-4o", False),
+    ],
+    ids=["mimo", "bai", "deepseek", "openai_compat"],
+)
+def test_multi_turn_preserves_reasoning_for_mimo_and_bai_only(
+    base_url: str,
+    model: str,
+    expect_reasoning: bool,
+):
+    client = MagicMock()
+    turn1_reply = _reply("第一轮回复")
+    turn1_reply.reasoning_content = "turn-1 chain of thought"
+    turn2_reply = _reply("第二轮回复")
+    client.stream_chat.side_effect = [turn1_reply, turn2_reply]
+
+    settings = Settings(
+        provider=AIProviderSettings(base_url=base_url, model=model, api_key="sk-test")
+    )
+    session, _ = _session(client, settings)
+
+    session.send("第一问", CancelToken())
+    session.send("第二问", CancelToken())
+
+    second_call_messages = client.stream_chat.call_args_list[1].args[0]
+    turn1_assistant = next(
+        m for m in second_call_messages if m["role"] == "assistant" and m["content"] == "第一轮回复"
+    )
+    if expect_reasoning:
+        assert turn1_assistant.get("reasoning_content") == "turn-1 chain of thought"
+    else:
+        assert "reasoning_content" not in turn1_assistant
+
 

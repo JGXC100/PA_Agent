@@ -29,7 +29,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
-    from pa_agent.ai.llm_client import LLMClient
+    from pa_agent.ai.provider import LLMClient
     from pa_agent.ai.prompt_assembler import PromptAssembler
     from pa_agent.config.settings import Settings
     from pa_agent.records.experience_reader import ExperienceReader
@@ -79,7 +79,7 @@ def _emit_buffered_stream(
 
 def _is_cancel(exc: BaseException) -> bool:
     """User cancel must propagate unchanged, never be recorded as a call failure."""
-    from pa_agent.ai.llm_client import CancelledError
+    from pa_agent.ai.provider import CancelledError
 
     return isinstance(exc, CancelledError)
 
