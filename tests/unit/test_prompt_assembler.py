@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import json
-import math
 import pytest
 from pathlib import Path
-from unittest.mock import patch, MagicMock
 
 from pa_agent.ai.prompt_assembler import PromptAssembler
 from pa_agent.data.base import KlineBar, KlineFrame, IndicatorBundle
@@ -465,8 +463,6 @@ def test_incremental_stage1_normalizes_fenced_previous_response(
     assembler: PromptAssembler,
 ) -> None:
     """Previous assistant with prose + ```json fence becomes bare diagnosis JSON."""
-    import json
-
     from pa_agent.records.schema import AnalysisRecord, RecordMeta
 
     frame = _make_frame(5)
@@ -763,4 +759,70 @@ def test_system_prompt_uses_generic_no_tools_wording(assembler: PromptAssembler)
     assert "qclaw" not in lower
     assert ".qclaw" not in lower
     assert "openclaw" not in lower
+
+
+def test_prompt_assembler_pretty_prints_legacy_json_without_validator_or_adjudicator(
+    assembler: PromptAssembler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Incremental Stage 1 & Stage 2 continuation extract fenced JSON without validator/adjudicator."""
+    import sys
+
+    from pa_agent.records.schema import AnalysisRecord, RecordMeta
+
+    for mod in list(sys.modules):
+        if mod.startswith("pa_agent.ai.adjudicator"):
+            monkeypatch.delitem(sys.modules, mod, raising=False)
+
+    frame = _make_frame(5)
+    fenced = 'Here is the JSON:\n```json\n{"cycle_position": "normal_channel", "direction": "bullish"}\n```'
+
+    previous = AnalysisRecord(
+        meta=RecordMeta(
+            timestamp_local_iso="2026-01-01T00:00:00.000",
+            timestamp_local_ms=1,
+            symbol="XAUUSD",
+            timeframe="1h",
+            bar_count=5,
+            ai_provider={},
+        ),
+        kline_data=[],
+        htf_text="",
+        stage1_messages=[],
+        stage1_response={"content": fenced},
+        stage1_diagnosis=None,
+        stage2_messages=[],
+        stage2_response=None,
+        stage2_decision=None,
+        strategy_files_used=[],
+        experience_loaded=[],
+        exception=None,
+        usage_total={},
+    )
+
+    inc_messages = assembler.build_incremental_stage1(frame, previous, new_bar_count=1)
+    inc_assistant = next(m for m in inc_messages if m["role"] == "assistant")["content"]
+    assert json.loads(inc_assistant) == {
+        "cycle_position": "normal_channel",
+        "direction": "bullish",
+    }
+
+    s1_messages = assembler.build_stage1(frame)
+    s2_messages = assembler.build_stage2_continuation(
+        frame=frame,
+        stage1_messages=s1_messages,
+        stage1_reply_content=fenced,
+        stage1_json={},
+        strategy_files=[],
+        experience_entries=[],
+        use_prefix_chain=True,
+    )
+    s2_assistant = next(m for m in s2_messages if m["role"] == "assistant")["content"]
+    assert json.loads(s2_assistant) == {
+        "cycle_position": "normal_channel",
+        "direction": "bullish",
+    }
+
+    assert not any(m.startswith("pa_agent.ai.adjudicator") for m in sys.modules)
+
 

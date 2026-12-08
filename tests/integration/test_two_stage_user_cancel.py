@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -29,12 +29,12 @@ def test_cancel_before_stage2(frame, pending_writer, assembler, exp_reader):
     client = MagicMock()
     client.stream_chat.side_effect = chat_side_effect
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )

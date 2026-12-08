@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import json
 
-from pa_agent.ai.json_validator import JsonValidator, Ok
-from pa_agent.ai.stage2_normalizer import normalize_stage2
+from pa_agent.ai.adjudicator import Stage2Request, StageAccepted, StageAdjudicator
 from tests.integration.conftest import VALID_STAGE2, make_frame
 
 TRADE_TEXT = "买入方向：K1阳线突破区间上沿，计划型限价，入场 4032.91，止损 4031，TP1 4039.17。"
@@ -22,10 +21,19 @@ def _trade_payload(**over):
     return payload
 
 
+def _adjudicate_stage2(payload: dict) -> dict:
+    outcome = StageAdjudicator().adjudicate(
+        json.dumps(payload, ensure_ascii=False),
+        Stage2Request(kline_frame=make_frame(), include_next_bar_prediction=False),
+    )
+    assert isinstance(outcome, StageAccepted), outcome
+    return outcome.payload
+
+
 def test_reject_terminal_rewrites_reasoning():
     p = _trade_payload()
     p["terminal"] = {"node_id": "10.3", "outcome": "reject", "label": "不通过"}
-    out = normalize_stage2(p, kline_frame=make_frame())
+    out = _adjudicate_stage2(p)
     assert out["decision"]["order_type"] == "不下单"
     assert "当前不下单" in out["decision"]["reasoning"]
     assert "买入方向" not in out["decision"]["reasoning"]
@@ -36,14 +44,14 @@ def test_reject_terminal_rewrites_reasoning():
 def test_wait_terminal_rewrites_reasoning():
     p = _trade_payload()
     p["terminal"] = {"node_id": "11.2", "outcome": "wait", "label": "等待"}
-    out = normalize_stage2(p, kline_frame=make_frame())
+    out = _adjudicate_stage2(p)
     if out["decision"]["order_type"] == "不下单":
         assert "当前不下单" in out["decision"]["reasoning"]
 
 
 def test_metrics_failure_rewrites_reasoning():
     p = _trade_payload(estimated_win_rate=None)
-    out = normalize_stage2(p, kline_frame=make_frame())
+    out = _adjudicate_stage2(p)
     if out["decision"]["order_type"] == "不下单":
         text = out["decision"]["reasoning"]
         assert text.startswith("当前不下单")
@@ -52,7 +60,7 @@ def test_metrics_failure_rewrites_reasoning():
 
 def test_unchanged_plan_keeps_model_text():
     p = _trade_payload()
-    out = normalize_stage2(p, kline_frame=make_frame())
+    out = _adjudicate_stage2(p)
     if out["decision"]["order_type"] != "不下单":
         assert out["decision"]["reasoning"] == TRADE_TEXT
         assert "model_reasoning_before_no_order" not in out["decision"]

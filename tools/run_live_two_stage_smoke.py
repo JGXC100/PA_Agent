@@ -112,7 +112,6 @@ def main() -> int:
     real_client = DeepSeekClient(settings=settings.provider, logger_=log)
 
     if args.hybrid_stage1_fixture:
-        import json
         from unittest.mock import MagicMock
 
         from copy import deepcopy
@@ -155,14 +154,14 @@ def main() -> int:
         prompt_settings=settings.prompt,
     )
     if args.relax_validation:
-        from tests.fixtures.validators import schema_test_validator
+        from tests.fixtures.adjudicators import schema_test_adjudicator
 
-        validator = schema_test_validator()
-        log.warning("Using lenient validator (--relax-validation); production uses strict from settings.json")
+        adjudicator = schema_test_adjudicator()
+        log.warning("Using lenient adjudicator (--relax-validation); production uses settings.json")
     else:
-        from pa_agent.ai.json_validator import JsonValidator
+        from pa_agent.ai.adjudicator import StageAdjudicator
 
-        validator = JsonValidator(settings.validation)
+        adjudicator = StageAdjudicator(settings.validation)
     event_bus = EventBus()
 
     with tempfile.TemporaryDirectory(prefix="pa_agent_smoke_") as tmp:
@@ -175,7 +174,7 @@ def main() -> int:
             client=client,
             assembler=assembler,
             router=route_strategy_files,
-            validator=validator,
+            adjudicator=adjudicator,
             pending_writer=pending_writer,
             exp_reader=exp_reader,
             settings=settings,

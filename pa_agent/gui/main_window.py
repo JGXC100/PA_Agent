@@ -21,7 +21,6 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QSpinBox,
     QSplitter,
     QStatusBar,
     QVBoxLayout,
@@ -1777,7 +1776,6 @@ class MainWindow(QMainWindow):
 
         from pa_agent.ai.prompt_assembler import PromptAssembler
 
-        data_source = getattr(self._ctx, "data_source", None)
         chart = getattr(self, "_chart_widget", None)
         display_frame = None
         export_frame = None
@@ -2875,8 +2873,6 @@ class MainWindow(QMainWindow):
 
     def _exit_demo_mode(self, *, silent: bool = False) -> None:
         """Leave demo mode and restore live controls."""
-        from pathlib import Path
-
         self._demo_auto_next_armed = False
         self._demo_waiting_flow_playback = False
         if self._demo_replayer is not None:
@@ -3591,18 +3587,12 @@ class MainWindow(QMainWindow):
         parts.append("--- Exception JSON ---\n")
         parts.append(_json.dumps(exc_info, ensure_ascii=False, indent=2))
 
-        invalid = exc_info.get("invalid_fields") or []
-        if invalid:
-            from pa_agent.ai.validation_messages import format_validation_errors
+        from pa_agent.ai.adjudicator import format_exception_diagnostics
 
-            parts.append("\n--- 规则摘要（全部 invalid_fields）---\n")
-            parts.append(
-                format_validation_errors(
-                    list(invalid),
-                    missing_fields=exc_info.get("missing_fields"),
-                    max_items=len(invalid),
-                )
-            )
+        rule_summary = format_exception_diagnostics(exc_info)
+        if rule_summary:
+            parts.append("\n--- 规则摘要 ---\n")
+            parts.append(rule_summary)
 
         raw_text = exc_info.get("raw_text")
         if isinstance(raw_text, str) and raw_text.strip():
@@ -4502,7 +4492,6 @@ class MainWindow(QMainWindow):
                 compute_incremental_bar_delta,
                 find_latest_successful_record,
             )
-            from pa_agent.data.snapshot import INDICATOR_WARMUP_BARS
 
             bar_count = self._analysis_bar_count()
             frame = self._build_chart_frame_from_bars(
@@ -4608,14 +4597,14 @@ class MainWindow(QMainWindow):
             client = getattr(self._ctx, "client", None)
             assembler = getattr(self._ctx, "assembler", None)
             router = getattr(self._ctx, "router", None)
-            validator = getattr(self._ctx, "validator", None)
+            adjudicator = getattr(self._ctx, "adjudicator", None)
             pending_writer = getattr(self._ctx, "pending_writer", None)
             exp_reader = getattr(self._ctx, "exp_reader", None)
             settings = getattr(self._ctx, "settings", None)
 
             if any(
                 x is None
-                for x in [client, assembler, router, validator,
+                for x in [client, assembler, router, adjudicator,
                            pending_writer, exp_reader]
             ):
                 return None
@@ -4624,7 +4613,7 @@ class MainWindow(QMainWindow):
                 client=client,
                 assembler=assembler,
                 router=router,
-                validator=validator,
+                adjudicator=adjudicator,
                 pending_writer=pending_writer,
                 exp_reader=exp_reader,
                 settings=settings,

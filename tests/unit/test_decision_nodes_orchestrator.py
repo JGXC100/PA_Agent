@@ -4,7 +4,7 @@ Property 1b: data insufficient → zero AI calls, record.exception.type=="insuff
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -55,7 +55,7 @@ def _make_orchestrator():
     assembler = MagicMock()
     assembler.build_stage1.return_value = [{"role": "user", "content": "test"}]
     router = MagicMock(return_value=[])
-    validator = MagicMock()
+    adjudicator = MagicMock()
     writer = MagicMock()
     exp_reader = MagicMock()
     exp_reader.read_for_stage2.return_value = []
@@ -65,7 +65,7 @@ def _make_orchestrator():
         client=client,
         assembler=assembler,
         router=router,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=writer,
         exp_reader=exp_reader,
         settings=None,

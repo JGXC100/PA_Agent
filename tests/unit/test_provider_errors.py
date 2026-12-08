@@ -1,19 +1,28 @@
 """Tests for provider quota (402) detection and retry policy."""
 from __future__ import annotations
 
-from pa_agent.ai.json_validator import JsonValidator, ValidationError
+from dataclasses import dataclass, field
+from typing import Any
+
+from pa_agent.ai.adjudicator import (
+    RetrySession,
+    Stage2Request,
+    StageAdjudicator,
+    StageRejected,
+)
 from pa_agent.ai.provider_errors import (
     PROVIDER_QUOTA_USER_MESSAGE,
     is_provider_quota_exhausted,
 )
-from pa_agent.ai.retry_policy import max_retries_for_category, should_retry
+from pa_agent.config.settings import ValidationSettings
 
 
-class _Settings:
-    retry_enabled = True
-    retry_max = 3
-    retry_max_semantic = 1
-    retry_stage2 = True
+@dataclass
+class _StubReply:
+    content: str
+    reasoning_content: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+    usage: Any = None
 
 
 def test_is_provider_quota_exhausted_openclaw_message():
@@ -26,23 +35,60 @@ def test_is_provider_quota_exhausted_negative():
     assert not is_provider_quota_exhausted("Response is plain text, not JSON")
 
 
-def test_validator_category_e_for_402_plain_text():
-    validator = JsonValidator()
+def test_adjudicator_category_e_for_402_plain_text():
+    adjudicator = StageAdjudicator()
     text = "402 您的积分已用完，可通过购买或参与活动获取更多积分(错误码: 402)"
-    result = validator.validate("stage2", text)
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(text, Stage2Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "e"
-    assert result.message == PROVIDER_QUOTA_USER_MESSAGE
-    assert "provider:quota_exhausted" in result.invalid_fields
+    assert result.user_message == PROVIDER_QUOTA_USER_MESSAGE
+    assert any(d.kind == "provider_quota" and d.retryability == "never" for d in result.diagnostics)
+    assert "provider:quota_exhausted" in result.to_record_exception()["invalid_fields"]
 
 
 def test_should_not_retry_category_e():
-    assert max_retries_for_category("e", _Settings()) == 0
-    assert not should_retry("e", [], [], attempt=0, settings=_Settings())
+    calls = 0
+
+    def _call_model(_msgs: list[dict[str, Any]]) -> _StubReply:
+        nonlocal calls
+        calls += 1
+        return _StubReply(content="unexpected")
+
+    adjudicator = StageAdjudicator(
+        ValidationSettings(retry_enabled=True, retry_max=3, retry_stage2=True)
+    )
+    text = "402 您的积分已用完，可通过购买或参与活动获取更多积分(错误码: 402)"
+    result = adjudicator.adjudicate(
+        text,
+        Stage2Request(),
+        retry=RetrySession(messages=[{"role": "user", "content": "go"}], call_model=_call_model),
+    )
+    assert isinstance(result, StageRejected)
+    assert result.category == "e"
+    assert calls == 0
+    assert result.attempts == 1
 
 
 def test_should_still_retry_category_d_non_quota():
-    assert should_retry("d", [], [], attempt=0, settings=_Settings())
+    calls = 0
+
+    def _call_model(_msgs: list[dict[str, Any]]) -> _StubReply:
+        nonlocal calls
+        calls += 1
+        return _StubReply(content="still plain text")
+
+    adjudicator = StageAdjudicator(
+        ValidationSettings(retry_enabled=True, retry_max=2, retry_stage2=True)
+    )
+    result = adjudicator.adjudicate(
+        "Response is plain text, not JSON",
+        Stage2Request(),
+        retry=RetrySession(messages=[{"role": "user", "content": "go"}], call_model=_call_model),
+    )
+    assert isinstance(result, StageRejected)
+    assert result.category == "d"
+    assert calls == 2
+    assert result.attempts == 3
 
 
 def test_call_error_type_is_typed_literal_matching_headlines():

@@ -7,7 +7,6 @@ from pa_agent.records.schema import (
     ExperienceEntry,
     FollowupTurn,
     RecordMeta,
-    ValidationError,
 )
 
 __all__ = [
@@ -15,7 +14,6 @@ __all__ = [
     "AnalysisRecord",
     "FollowupTurn",
     "AlarmPayload",
-    "ValidationError",
     "ExperienceEntry",
     "ExperienceReader",
 ]

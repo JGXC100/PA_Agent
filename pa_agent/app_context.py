@@ -2,8 +2,35 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def make_provider_turn_formatter(
+    get_provider: Callable[[], Any],
+) -> Callable[[str, str], dict[str, Any]]:
+    """Build an assistant-turn formatter that dynamically tracks active provider settings."""
+
+    def _format_turn(content: str, reasoning_content: str) -> dict[str, Any]:
+        provider = get_provider()
+        if provider is not None:
+            from pa_agent.ai.mimo_compat import (
+                build_assistant_api_message,
+                is_mimo_provider,
+            )
+
+            if is_mimo_provider(
+                getattr(provider, "base_url", ""),
+                getattr(provider, "model", ""),
+            ):
+                return build_assistant_api_message(
+                    content,
+                    reasoning_content=reasoning_content,
+                )
+        return {"role": "assistant", "content": content}
+
+    return _format_turn
 
 
 @dataclass(slots=True)
@@ -21,7 +48,7 @@ class AppContext:
     client: Any = None            # LLMClient
     assembler: Any = None         # PromptAssembler
     router: Any = None            # route_strategy_files callable
-    validator: Any = None         # JsonValidator
+    adjudicator: Any = None       # StageAdjudicator
     pending_writer: Any = None    # PendingWriter
     exp_reader: Any = None        # ExperienceReader
     ledger: Any = None            # SessionTokenLedger
@@ -36,14 +63,13 @@ class AppContext:
             PROMPT_DIR,
         )
         from pa_agent.config.settings import load_settings
-        from pa_agent.util.logging import configure_logging, update_api_key
+        from pa_agent.util.logging import configure_logging
         from pa_agent.util.event_bus import EventBus
-        from pa_agent.util.mask_secret import mask_secret
         from pa_agent.data.factory import create_data_source, normalize_data_source_kind
+        from pa_agent.ai.adjudicator import StageAdjudicator
         from pa_agent.ai.llm_client import LLMClient
         from pa_agent.ai.prompt_assembler import PromptAssembler
         from pa_agent.ai.router import route_strategy_files
-        from pa_agent.ai.json_validator import JsonValidator
         from pa_agent.ai.session_ledger import SessionTokenLedger
         from pa_agent.records.pending_writer import PendingWriter
         from pa_agent.records.experience_reader import ExperienceReader
@@ -102,8 +128,7 @@ class AppContext:
             prompt_settings=settings.prompt,
         )
 
-        # ── Validator & router ────────────────────────────────────────────────
-        validator = JsonValidator(settings)
+        # ── Router ────────────────────────────────────────────────────────────
         router = route_strategy_files
 
         # ── Pending writer ────────────────────────────────────────────────────
@@ -119,7 +144,7 @@ class AppContext:
             warn_pct=settings.general.context_warning_threshold_pct,
         )
 
-        return cls(
+        ctx = cls(
             settings=settings,
             logger=app_logger,
             event_bus=event_bus,
@@ -127,8 +152,14 @@ class AppContext:
             client=client,
             assembler=assembler,
             router=router,
-            validator=validator,
             pending_writer=pending_writer,
             exp_reader=exp_reader,
             ledger=ledger,
         )
+        ctx.adjudicator = StageAdjudicator(
+            settings.validation,
+            format_assistant_turn=make_provider_turn_formatter(
+                lambda: getattr(ctx.settings, "provider", None)
+            ),
+        )
+        return ctx

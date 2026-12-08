@@ -1,7 +1,7 @@
-"""Debug stage2 JSON parse error."""
-import json
-import re
+"""Debug stage2 JSON adjudication."""
 import sys
+
+from pa_agent.ai.adjudicator import Stage2Request, StageAccepted, StageAdjudicator
 
 RAW = r''' {
   "decision": {
@@ -14,27 +14,13 @@ RAW = r''' {
     "diagnosis_confidence": 62,
 '''
 
-# User pasted full JSON in query - read from stdin file if provided
 if len(sys.argv) > 1:
-    RAW = open(sys.argv[1], encoding="utf-8").read()
+    text = open(sys.argv[1], encoding="utf-8").read()
+else:
+    text = RAW
 
-from pa_agent.ai.json_validator import _strip_fences
-
-text = RAW if len(sys.argv) > 1 else open(
-    r"D:\cl\PA_Agent\tools\stage2_raw_sample.txt", encoding="utf-8"
-).read()
-
-stripped = _strip_fences(text)
-print("stripped len", len(stripped))
-lines = stripped.splitlines()
-for i, line in enumerate(lines[:15], 1):
-    print(f"{i:3d} len={len(line)} | {line[:120]}...")
-
-try:
-    json.loads(stripped)
-    print("OK")
-except json.JSONDecodeError as e:
-    print("ERR", e.lineno, e.colno, e.msg)
-    if 1 <= e.lineno <= len(lines):
-        bad = lines[e.lineno - 1]
-        print("line:", bad[max(0, e.colno - 40) : e.colno + 40])
+outcome = StageAdjudicator().adjudicate(text, Stage2Request())
+if isinstance(outcome, StageAccepted):
+    print("OK", outcome.payload.get("decision", {}).get("order_type"))
+else:
+    print("REJECTED", outcome.category, outcome.parse_position, outcome.user_message)

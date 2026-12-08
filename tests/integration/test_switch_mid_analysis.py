@@ -8,20 +8,16 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
 # Guard: skip the whole module if PyQt6 is not available
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtCore import QThread
-from PyQt6.QtWidgets import QApplication, QPlainTextEdit
-
 from pa_agent.app_context import AppContext
 from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
-from pa_agent.util.threading import CancelToken, OrchestratorEvent
+from pa_agent.util.threading import CancelToken
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -145,7 +141,7 @@ class TestSwitchMidAnalysis:
         mock_client.stream_chat.side_effect = chat_dispatch
 
         # Wire up the orchestrator components
-        from tests.fixtures.validators import schema_test_validator
+        from tests.fixtures.adjudicators import schema_test_adjudicator
         from pa_agent.ai.router import route_strategy_files
 
         app_ctx.client = mock_client
@@ -153,7 +149,7 @@ class TestSwitchMidAnalysis:
         app_ctx.assembler.build_stage1.return_value = [{"role": "system", "content": "s1"}]
         app_ctx.assembler.build_stage2.return_value = [{"role": "system", "content": "s2"}]
         app_ctx.router = route_strategy_files
-        app_ctx.validator = schema_test_validator()
+        app_ctx.adjudicator = schema_test_adjudicator()
         app_ctx.exp_reader = MagicMock()
         app_ctx.exp_reader.read_top5.return_value = []
 
@@ -169,7 +165,7 @@ class TestSwitchMidAnalysis:
             client=mock_client,
             assembler=app_ctx.assembler,
             router=route_strategy_files,
-            validator=schema_test_validator(),
+            adjudicator=schema_test_adjudicator(),
             pending_writer=pending_writer,
             exp_reader=app_ctx.exp_reader,
         )
@@ -212,7 +208,7 @@ class TestSwitchMidAnalysis:
     ):
         """save_partial must be called with reason='user_switched' on symbol switch."""
         from pa_agent.gui.main_window import MainWindow, _AnalysisWorker
-        from tests.fixtures.validators import schema_test_validator
+        from tests.fixtures.adjudicators import schema_test_adjudicator
         from pa_agent.ai.router import route_strategy_files
         from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 
@@ -239,7 +235,7 @@ class TestSwitchMidAnalysis:
         app_ctx.assembler.build_stage1.return_value = [{"role": "system", "content": "s1"}]
         app_ctx.assembler.build_stage2.return_value = [{"role": "system", "content": "s2"}]
         app_ctx.router = route_strategy_files
-        app_ctx.validator = schema_test_validator()
+        app_ctx.adjudicator = schema_test_adjudicator()
         app_ctx.exp_reader = MagicMock()
         app_ctx.exp_reader.read_top5.return_value = []
 
@@ -250,7 +246,7 @@ class TestSwitchMidAnalysis:
             client=mock_client,
             assembler=app_ctx.assembler,
             router=route_strategy_files,
-            validator=schema_test_validator(),
+            adjudicator=schema_test_adjudicator(),
             pending_writer=pending_writer,
             exp_reader=app_ctx.exp_reader,
         )
@@ -326,7 +322,7 @@ class TestSwitchMidAnalysis:
     ):
         """cancel_token.is_set() must become True within 100ms of triggering switch."""
         from pa_agent.gui.main_window import MainWindow, _AnalysisWorker
-        from tests.fixtures.validators import schema_test_validator
+        from tests.fixtures.adjudicators import schema_test_adjudicator
         from pa_agent.ai.router import route_strategy_files
         from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 
@@ -353,7 +349,7 @@ class TestSwitchMidAnalysis:
         app_ctx.assembler.build_stage1.return_value = [{"role": "system", "content": "s1"}]
         app_ctx.assembler.build_stage2.return_value = [{"role": "system", "content": "s2"}]
         app_ctx.router = route_strategy_files
-        app_ctx.validator = schema_test_validator()
+        app_ctx.adjudicator = schema_test_adjudicator()
         app_ctx.exp_reader = MagicMock()
         app_ctx.exp_reader.read_top5.return_value = []
 
@@ -364,7 +360,7 @@ class TestSwitchMidAnalysis:
             client=mock_client,
             assembler=app_ctx.assembler,
             router=route_strategy_files,
-            validator=schema_test_validator(),
+            adjudicator=schema_test_adjudicator(),
             pending_writer=pending_writer,
             exp_reader=app_ctx.exp_reader,
         )

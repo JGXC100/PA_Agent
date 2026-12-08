@@ -18,9 +18,8 @@
 
 ## Known pre-existing failures on `main`
 
-CI deselects these 19 pre-existing failures (see `.github/workflows/ci.yml`) so all other tests remain a green guardrail. Remove entries here and in `.github/workflows/ci.yml` as they are fixed:
+CI deselects these 17 pre-existing failures (see `.github/workflows/ci.yml`) so all other tests remain a green guardrail. Remove entries here and in `.github/workflows/ci.yml` as they are fixed:
 
-- `tests/unit/test_json_validator.py`: `test_stage2_raw_sample_repair_then_parse`, `test_strip_fences_includes_repair`
 - `tests/unit/test_mt5_clock_skew.py`: `test_mt5_server_time_ms_prefers_time_msc`, `test_mt5_server_time_ms_falls_back_to_time_seconds`
 - `tests/unit/test_tradingview_connectivity.py`: all 4 tests
 - `tests/property/test_json_validator_categories.py`: 3 tests (`test_no_order_with_non_null_price_is_category_c`, `test_truncated_stage1_*`)
