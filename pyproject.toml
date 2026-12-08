@@ -20,7 +20,7 @@ dependencies = [
     "jsonschema>=4.22",
     "pydantic>=2.7",
     "MetaTrader5>=5.0; sys_platform == 'win32'",
-    "tvdatafeed @ git+https://github.com/rongardF/tvdatafeed.git",
+    # tvdatafeed (upstream git repo removed); TradingView users install a fork separately
     "cryptography>=42",
     "pywin32>=306; sys_platform == 'win32'",
     "akshare>=1.14",
@@ -43,6 +43,7 @@ ashare-fallback = [
 dev = [
     "pytest>=8",
     "pytest-qt>=4.4",
+    "pytest-timeout>=2.3",
     "hypothesis>=6",
     "ruff>=0.5",
     "black>=24.4",
@@ -68,7 +69,10 @@ ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# Default suite stays tight: exclude offscreen-unsafe e2e and network-bound live tests.
+# Opt in explicitly with `pytest -m e2e` or `pytest -m live`.
+addopts = "-q -m 'not e2e and not live'"
+timeout = 30
 # The app is PyQt6-only (see dependencies + all imports). Without this,
 # pytest-qt auto-detects and may pick PySide6 when both bindings are installed,
 # making isinstance(widget, QWidget) fail inside qtbot.addWidget.
