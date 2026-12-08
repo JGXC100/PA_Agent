@@ -434,3 +434,148 @@ def test_mimo_chat_patches_tool_call_messages_before_send() -> None:
 
     sent_messages = mock_openai.return_value.chat.completions.create.call_args.kwargs["messages"]
     assert sent_messages[1]["reasoning_content"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Single request per call: no backoff, no SDK retries, no model rewriting.
+# ---------------------------------------------------------------------------
+
+
+def _rate_limit_error() -> Exception:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    response = httpx.Response(429, request=request, json={"error": {"message": "rate limited"}})
+    return openai.RateLimitError("Error code: 429 - rate limited", response=response, body=None)
+
+
+def test_chat_429_sends_one_request_and_raises_immediately() -> None:
+    import openai
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = _rate_limit_error()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai), patch("time.sleep") as sleep:
+        with pytest.raises(openai.RateLimitError):
+            client.chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
+    sleep.assert_not_called()
+    # The SDK's own retry loop is disabled too, so the one call is one HTTP request.
+    assert mock_openai.call_args.kwargs["max_retries"] == 0
+
+
+def test_stream_chat_429_sends_one_request_and_raises_immediately() -> None:
+    import openai
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = _rate_limit_error()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai), patch("time.sleep") as sleep:
+        with pytest.raises(openai.RateLimitError):
+            client.stream_chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
+    sleep.assert_not_called()
+    assert mock_openai.call_args.kwargs["max_retries"] == 0
+
+
+def test_stream_chat_server_error_is_not_resent() -> None:
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    response = httpx.Response(503, request=request)
+    error = openai.InternalServerError("Error code: 503", response=response, body=None)
+
+    client = LLMClient(_make_settings())
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = error
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        with pytest.raises(openai.InternalServerError):
+            client.stream_chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_count == 1
+
+
+ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+
+
+@pytest.mark.parametrize("model", ["deepseek-flash", "DeepSeek-Flash", "glm-5-3-flash-260828"])
+def test_configured_model_name_is_sent_verbatim_on_gateway(model: str) -> None:
+    """Names that used to be in the gateway alias table are not rewritten."""
+    settings = AIProviderSettings(model=model, base_url=ARK_BASE_URL, api_key="sk-ark", thinking=False)
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+        LLMClient(settings).stream_chat([{"role": "user", "content": "hi"}])
+
+    sent = [c.kwargs["model"] for c in mock_openai.return_value.chat.completions.create.call_args_list]
+    assert sent == [model, model]
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_gateway_thinking_effort_comes_from_user_config(effort: str) -> None:
+    settings = AIProviderSettings(
+        model="doubao-seed-2-1-lite-260915",
+        base_url=ARK_BASE_URL,
+        api_key="sk-ark",
+        thinking=True,
+        reasoning_effort=effort,
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+
+    kwargs = mock_openai.return_value.chat.completions.create.call_args.kwargs
+    assert kwargs["reasoning_effort"] == effort
+    assert kwargs["extra_body"]["thinking"]["type"] == "enabled"
+
+
+def test_gateway_max_effort_is_clamped_to_high() -> None:
+    """The gateway only accepts low/medium/high; protocol compat clamps max."""
+    settings = AIProviderSettings(
+        model="doubao-seed-2-1-lite-260915",
+        base_url=ARK_BASE_URL,
+        api_key="sk-ark",
+        thinking=True,
+        reasoning_effort="max",
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_args.kwargs["reasoning_effort"] == "high"
+
+
+def test_stream_chat_resends_without_stream_options_only_when_provider_rejects_it() -> None:
+    """Provider compat: a 400 on stream_options gets one resend without it."""
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    rejected = openai.BadRequestError(
+        "stream_options is not supported",
+        response=httpx.Response(400, request=request),
+        body=None,
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = [rejected, iter([])]
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(_make_settings()).stream_chat([{"role": "user", "content": "hi"}])
+
+    calls = mock_openai.return_value.chat.completions.create.call_args_list
+    assert len(calls) == 2
+    assert "stream_options" in calls[0].kwargs
+    assert "stream_options" not in calls[1].kwargs

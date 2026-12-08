@@ -207,3 +207,49 @@ def test_prepare_stage2_for_ui_merges_predictions():
     payload = prepare_stage2_for_ui(s2)
     assert "next_bar_prediction" in payload
     assert "next_cycle_prediction" in payload
+
+
+def test_validation_retry_request_429_fails_immediately_without_backoff():
+    """A 429 on the retry request ends the retry loop at once: one call, no sleep."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import httpx
+    import openai
+    import pytest
+
+    from pa_agent.ai.json_validator import ValidationError
+    from pa_agent.orchestrator.validation_retry import validate_with_retry
+
+    class _AlwaysMissingField:
+        def validate(self, stage, content, **kwargs):
+            return ValidationError(
+                category="b", stage=stage, raw_text=content, missing_fields=["gate_trace"]
+            )
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    rate_limited = openai.RateLimitError(
+        "Error code: 429",
+        response=httpx.Response(429, request=request),
+        body=None,
+    )
+    calls: list[list[dict]] = []
+
+    def call_api(messages):
+        calls.append(messages)
+        raise rate_limited
+
+    with patch("time.sleep") as sleep:
+        with pytest.raises(openai.RateLimitError):
+            validate_with_retry(
+                stage="stage1",
+                messages=[{"role": "user", "content": "analyse"}],
+                reply=SimpleNamespace(content="{}", reasoning_content=""),
+                validator=_AlwaysMissingField(),
+                validation_settings=_Settings(),
+                validate_kwargs={},
+                call_api=call_api,
+            )
+
+    assert len(calls) == 1
+    sleep.assert_not_called()

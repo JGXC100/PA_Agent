@@ -1,112 +1,11 @@
-"""Independent regression checks for the exact-URL fast-fail boundary.
+"""Independent regression checks for the spare-lane free-model helpers.
 
-These complement tests/unit/test_spare_lane.py:
-- the SDK/backoff retry bypass must apply to the SenseNova token URL only
-- a 429 on that URL must fail fast instead of delaying the free-model fallback
-- a non-429 rejection must still allow the stream_options downgrade retry
+These complement tests/unit/test_spare_lane.py. (The LLMClient exact-URL
+fast-fail checks were removed: the client now never retries for any URL.)
 """
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import pytest
-
-from pa_agent.ai import llm_client
-from pa_agent.ai.llm_client import LLMClient
 from pa_agent.ai.spare_lane import NEUTRAL_PROGRESS_TEXT as NEUTRAL
-from pa_agent.config.settings import AIProviderSettings
-from tests.unit.test_llm_client import _make_mock_response
-
-SENSENOVA = "https://token.sensenova.cn/v1"
-
-
-def _client(base: str) -> LLMClient:
-    return LLMClient(AIProviderSettings(base_url=base, api_key="synthetic"))
-
-
-def _recording_backoff(seen: dict):
-    real = llm_client.call_with_rate_limit_backoff
-
-    def _wrapper(fn, **kwargs):
-        seen.clear()
-        seen.update(kwargs)
-        return real(fn, **kwargs)
-
-    return _wrapper
-
-
-@pytest.mark.parametrize(
-    "base,enabled",
-    [
-        (SENSENOVA, True),
-        ("https://token.sensenova.cn/v1/", True),
-        ("https://token.sensenova.cn/v2", False),
-        ("https://other.sensenova.cn/v1", False),
-        ("https://sensenova.cn.evil.invalid/v1", False),
-        ("https://api.deepseek.com", False),
-    ],
-)
-def test_exact_url_alone_disables_sdk_retry(base, enabled):
-    sdk = MagicMock()
-    sdk.return_value.chat.completions.create.return_value = _make_mock_response()
-    with patch("pa_agent.ai.llm_client._OpenAI", sdk):
-        _client(base).chat([{"role": "user", "content": "test"}])
-    kwargs = sdk.call_args.kwargs
-    assert ("max_retries" in kwargs) is enabled
-    if enabled:
-        assert kwargs["max_retries"] == 0
-
-
-@pytest.mark.parametrize(
-    "base,expected_retries",
-    [(SENSENOVA, 0), ("https://api.deepseek.com", None)],
-)
-def test_backoff_retry_bypass_only_for_sensenova(base, expected_retries):
-    seen: dict = {}
-    sdk = MagicMock()
-    sdk.return_value.chat.completions.create.return_value = _make_mock_response()
-    with patch("pa_agent.ai.llm_client._OpenAI", sdk), patch.object(
-        llm_client, "call_with_rate_limit_backoff", _recording_backoff(seen)
-    ):
-        _client(base).chat([{"role": "user", "content": "test"}])
-    if expected_retries is None:
-        assert "max_retries" not in seen
-    else:
-        assert seen["max_retries"] == expected_retries
-
-
-def test_sensenova_429_fails_fast_without_repeating_request():
-    """429 must reach the orchestrator immediately so it can rotate free models."""
-    sdk = MagicMock()
-    sdk.return_value.chat.completions.create.side_effect = RuntimeError(
-        "Error code: 429 - rate limit reached"
-    )
-    seen: dict = {}
-    with patch("pa_agent.ai.llm_client._OpenAI", sdk), patch.object(
-        llm_client, "call_with_rate_limit_backoff", _recording_backoff(seen)
-    ), pytest.raises(RuntimeError, match="429"):
-        _client(SENSENOVA).stream_chat([{"role": "user", "content": "test"}])
-    assert seen["max_retries"] == 0
-    assert sdk.return_value.chat.completions.create.call_count == 1
-
-
-def test_non_rate_limit_rejection_still_downgrades_stream_options():
-    """A provider rejecting stream_options must keep its non-429 retry path."""
-    ok_chunk = MagicMock()
-    ok_chunk.choices = []
-    ok_chunk.usage = MagicMock(
-        prompt_tokens=1, completion_tokens=1, total_tokens=2,
-        prompt_tokens_details=MagicMock(cached_tokens=0),
-    )
-    ok_chunk.id = "id-1"
-    ok_chunk.model = "m"
-    sdk = MagicMock()
-    sdk.return_value.chat.completions.create.side_effect = [
-        RuntimeError("stream_options is not supported"),
-        iter([ok_chunk]),
-    ]
-    with patch("pa_agent.ai.llm_client._OpenAI", sdk):
-        _client(SENSENOVA).stream_chat([{"role": "user", "content": "test"}])
-    assert sdk.return_value.chat.completions.create.call_count == 2
-    assert "stream_options" not in sdk.return_value.chat.completions.create.call_args.kwargs
 
 
 def test_thinking_route_is_pinned_to_lowest_effort():
