@@ -59,7 +59,7 @@ def _flush_all() -> None:
     "logger_name,level,message,expected_tokens",
     [
         (
-            "pa_agent.ai.llm_client",
+            "pa_agent.ai.provider",
             logging.ERROR,
             "LLMClient stream error after 805 ms: Error code: 429 - "
             "{'error': {'message': 'tpm exhausted', 'type': 'quota_exceeded_error', 'code': '8'}}",
@@ -120,7 +120,7 @@ def test_call_errors_mask_api_key_in_both_console_and_file(
     rotated_key = "sk-secret-rotated-9876543210"
     log_file = configured_logging(api_key=initial_key)
 
-    logger = logging.getLogger("pa_agent.ai.llm_client")
+    logger = logging.getLogger("pa_agent.ai.provider")
     logger.error("HTTP 429 rate limit for key=%s", initial_key)
     logging_module.update_api_key(rotated_key)
     logger.error("HTTP 502 bad gateway for key=%s", rotated_key)

@@ -23,10 +23,15 @@ BASELINE_DESELECTS = TESTS_DIR / "baseline_deselects.txt"
 # Add newly deepened packages here so seam encapsulation is enforced automatically.
 DEEPENED_PACKAGES: tuple[str, ...] = (
     "pa_agent.ai.adjudicator",
+    "pa_agent.ai.provider",
+)
+
+FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES: tuple[str, ...] = (
+    "pa_agent.ai.provider",
 )
 
 FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS: frozenset[str] = frozenset(
-    {"llm_client", "mimo_compat", "AIProviderSettings"}
+    {"AIProviderSettings", "LLMClient", "ProviderProfile"}
 )
 
 UPSTREAM_DOMAIN_MODULES: tuple[Path, ...] = (
@@ -121,34 +126,81 @@ def test_deepened_packages_do_not_import_external_private_symbols() -> None:
     )
 
 
+def _find_adjudicator_provider_violations(source: str, rel_path: str) -> list[str]:
+    """Inspect a Stage Adjudicator source file for forbidden provider coupling."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if any(
+                    _is_inside_package(alias.name, pkg)
+                    for pkg in FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES
+                ):
+                    violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+                    continue
+                for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
+                    if bad in alias.name:
+                        violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if any(
+                _is_inside_package(mod, pkg)
+                for pkg in FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES
+            ) or (node.level > 0 and _is_inside_package(mod, "provider")):
+                violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
+                continue
+            for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
+                if bad in mod:
+                    violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
+            for alias in node.names:
+                qualified = f"{mod}.{alias.name}" if mod else alias.name
+                if (
+                    any(
+                        _is_inside_package(qualified, pkg)
+                        for pkg in FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES
+                    )
+                    or (node.level > 0 and not mod and alias.name == "provider")
+                    or alias.name in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno} imports {alias.name} from {mod or '.'}"
+                    )
+    return violations
+
+
 def test_stage_adjudicator_remains_provider_blind() -> None:
-    """Stage Adjudicator must never import LLM client or provider-compatibility modules."""
+    """Stage Adjudicator must never import provider package or provider settings."""
     adj_dir = PA_AGENT_DIR / "ai" / "adjudicator"
     violations: list[str] = []
 
     for py_file in _iter_python_files(adj_dir):
-        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
-        rel_path = py_file.relative_to(REPO_ROOT)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
-                        if bad in alias.name:
-                            violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                for bad in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
-                    if bad in mod:
-                        violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
-                for alias in node.names:
-                    if alias.name in FORBIDDEN_ADJUDICATOR_PROVIDER_TOKENS:
-                        violations.append(
-                            f"{rel_path}:{node.lineno} imports {alias.name} from {mod}"
-                        )
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+        source = py_file.read_text(encoding="utf-8-sig")
+        violations.extend(_find_adjudicator_provider_violations(source, rel_path))
 
     assert not violations, "Provider coupling detected in Stage Adjudicator:\n" + "\n".join(
         violations
     )
+
+
+def test_provider_blindness_guardrail_catches_provider_package_and_allows_provider_errors() -> None:
+    """Guardrail flags all pa_agent.ai.provider import forms without blocking provider_errors."""
+    allowed = "from pa_agent.ai.provider_errors import classify_call_error\n"
+    assert _find_adjudicator_provider_violations(allowed, "synthetic.py") == []
+
+    for bad_import in (
+        "import pa_agent.ai.provider\n",
+        "import pa_agent.ai.provider._client\n",
+        "from pa_agent.ai.provider import LLMClient\n",
+        "from pa_agent.ai.provider._profile import resolve_provider_profile\n",
+        "from pa_agent.ai import provider\n",
+        "from .. import provider\n",
+        "from ..provider import LLMClient\n",
+        "from pa_agent.config.settings import AIProviderSettings\n",
+    ):
+        found = _find_adjudicator_provider_violations(bad_import, "synthetic.py")
+        assert found, f"Guardrail missed forbidden import: {bad_import!r}"
 
 
 def test_upstream_domain_modules_never_import_adjudicator() -> None:

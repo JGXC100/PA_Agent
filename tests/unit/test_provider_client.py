@@ -386,6 +386,23 @@ def test_sensenova_uses_enabled_disabled_and_model_caps_over_deepseek_name() -> 
 
 
 def test_bai_uses_deepseek_adaptive_clamps_max_and_caps_8192() -> None:
+    medium_kwargs = _assert_chat_stream_request_parity(
+        _settings(
+            base_url="https://api.b.ai/v1",
+            model="deepseek-v4-flash",
+            thinking=True,
+            reasoning_effort="medium",
+        ),
+        [{"role": "user", "content": "hi"}],
+    )
+    assert medium_kwargs["max_tokens"] == 8_192
+    assert medium_kwargs["extra_body"] == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+    }
+    assert medium_kwargs["reasoning_effort"] == "medium"
+    assert "temperature" not in medium_kwargs
+
     on_kwargs = _assert_chat_stream_request_parity(
         _settings(
             base_url="https://api.b.ai/v1",
