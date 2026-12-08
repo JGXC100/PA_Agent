@@ -1062,20 +1062,31 @@ class TestSlice3TurnAdaptersPlaceholderAndExceptions:
         from pathlib import Path
 
         pkg_dir = Path("pa_agent/ai/adjudicator")
-        forbidden_tokens = {"llm_client", "mimo_compat", "AIProviderSettings"}
+        forbidden_symbols = {"AIProviderSettings", "LLMClient", "ProviderProfile"}
+
+        def _is_provider_pkg(name: str) -> bool:
+            return name == "pa_agent.ai.provider" or name.startswith("pa_agent.ai.provider.")
+
         for py_file in sorted(pkg_dir.glob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        for tok in forbidden_tokens:
+                        assert not _is_provider_pkg(alias.name), f"{py_file} imports {alias.name}"
+                        for tok in forbidden_symbols:
                             assert tok not in alias.name, f"{py_file} imports {alias.name}"
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
-                    for tok in forbidden_tokens:
-                        assert tok not in mod, f"{py_file} imports from {mod}"
+                    assert not _is_provider_pkg(mod), f"{py_file} imports from {mod}"
+                    assert not (
+                        node.level > 0 and (mod == "provider" or mod.startswith("provider."))
+                    ), f"{py_file} imports from relative {mod}"
                     for alias in node.names:
-                        assert alias.name not in forbidden_tokens, f"{py_file} imports {alias.name}"
+                        qualified = f"{mod}.{alias.name}" if mod else alias.name
+                        assert not _is_provider_pkg(qualified), (
+                            f"{py_file} imports {alias.name} from {mod}"
+                        )
+                        assert alias.name not in forbidden_symbols, f"{py_file} imports {alias.name}"
 
 
 class TestSlice4RetryCheatAndSerialization:

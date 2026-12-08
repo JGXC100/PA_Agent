@@ -1943,10 +1943,6 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
         from pathlib import Path
 
         adj_dir = Path(__file__).resolve().parents[2] / "pa_agent" / "ai" / "adjudicator"
-        forbidden_modules = (
-            "pa_agent.ai.llm_client",
-            "pa_agent.ai.mimo_compat",
-        )
         for name in ("_stage2.py", "_stage2_norm.py", "_stage2_rules.py"):
             source = (adj_dir / name).read_text(encoding="utf-8")
             assert "AIProviderSettings" not in source
@@ -1957,8 +1953,12 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
                     imported.update(alias.name for alias in node.names)
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     imported.add(node.module)
-            for mod in forbidden_modules:
-                assert mod not in imported, f"{name} must not import {mod}"
+                    for alias in node.names:
+                        imported.add(f"{node.module}.{alias.name}")
+            for mod in imported:
+                assert mod != "pa_agent.ai.provider" and not mod.startswith(
+                    "pa_agent.ai.provider."
+                ), f"{name} must not import {mod}"
 
 
 

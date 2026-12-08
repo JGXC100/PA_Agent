@@ -264,26 +264,29 @@ def test_gui_status_views_contain_zero_provider_url_sniffing() -> None:
             assert host not in src, f"{rel_path} still sniffs provider host {host!r}"
 
 
-def test_no_production_caller_imports_legacy_llm_client_or_mimo_compat() -> None:
-    """Zero production files outside the two legacy modules may import llm_client/mimo_compat."""
-    legacy_paths = {
-        "pa_agent/ai/llm_client.py",
-        "pa_agent/ai/mimo_compat.py",
+def test_all_production_provider_symbols_import_from_public_provider_seam() -> None:
+    """All production callers outside pa_agent.ai.provider must import provider symbols from the public seam."""
+    provider_symbols = {
+        "LLMClient",
+        "AIReply",
+        "AIUsage",
+        "ProviderProfile",
+        "resolve_provider_profile",
+        "supports_kv_prefix_chain",
+        "format_assistant_turn",
+        "format_provider_status_label",
     }
     violations: list[tuple[str, int, str]] = []
     for py in sorted((_REPO_ROOT / "pa_agent").rglob("*.py")):
         rel = py.relative_to(_REPO_ROOT).as_posix()
-        if rel in legacy_paths:
+        if rel.startswith("pa_agent/ai/provider/"):
             continue
         tree = ast.parse(py.read_text(encoding="utf-8-sig"), filename=rel)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if any(tok in alias.name for tok in ("llm_client", "mimo_compat")):
-                        violations.append((rel, node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
+            if isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if any(tok in mod for tok in ("llm_client", "mimo_compat")):
-                    violations.append((rel, node.lineno, mod))
+                for alias in node.names:
+                    if alias.name in provider_symbols and mod != "pa_agent.ai.provider":
+                        violations.append((rel, node.lineno, f"{mod}.{alias.name}"))
 
     assert violations == []
