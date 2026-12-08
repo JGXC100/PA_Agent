@@ -4347,9 +4347,9 @@ class MainWindow(QMainWindow):
             dlg.focus_api_key_field()
         if dlg.exec():
             self._ctx.settings = settings
-            from pa_agent.ai.client_factory import create_ai_client
+            from pa_agent.ai.llm_client import LLMClient
 
-            self._ctx.client = create_ai_client(settings.provider, logger_=logger)
+            self._ctx.client = LLMClient(settings.provider, logger_=logger)
             if settings is not None:
                 key = getattr(settings.provider, "api_key", "") or ""
                 self._debug_widget._api_key = key

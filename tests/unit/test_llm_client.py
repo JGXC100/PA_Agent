@@ -12,7 +12,6 @@ from pa_agent.ai.llm_client import (
     CancelledError,
     _completion_max_tokens,
     _is_native_model,
-    _openclaw_agent_request_extra,
 )
 
 
@@ -344,44 +343,9 @@ def test_chat_returns_aireply_fields():
     assert reply.latency_ms >= 0
 
 
-def test_openclaw_is_not_treated_as_deepseek_model() -> None:
-    assert _is_native_model("openclaw") is False
+def test_non_deepseek_model_is_not_treated_as_deepseek_model() -> None:
+    assert _is_native_model("gpt-4o") is False
     assert _is_native_model("deepseek-v4-pro") is True
-
-
-def test_openclaw_agent_request_includes_tool_choice_none() -> None:
-    settings = _make_settings()
-    settings.model = "openclaw"
-    settings.base_url = "http://127.0.0.1:58579/v1"
-    with patch("pa_agent.ai.qclaw_connector.detect_qclaw", return_value=True):
-        assert _openclaw_agent_request_extra(settings) == {"tool_choice": "none"}
-
-
-def test_stream_chat_passes_tool_choice_none_for_openclaw() -> None:
-    settings = _make_settings()
-    settings.model = "openclaw"
-    settings.base_url = "http://127.0.0.1:58579/v1"
-    settings.thinking = False
-    client = LLMClient(settings)
-
-    mock_openai = MagicMock()
-    mock_stream = iter([])
-
-    def _create(**kwargs):
-        mock_openai.last_kwargs = kwargs
-        return mock_stream
-
-    mock_openai.return_value.chat.completions.create.side_effect = _create
-
-    with patch("pa_agent.ai.qclaw_connector.detect_qclaw", return_value=True):
-        with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
-            try:
-                client.stream_chat([{"role": "user", "content": "hi"}])
-            except Exception:
-                pass
-
-    extra = mock_openai.last_kwargs.get("extra_body") or {}
-    assert extra.get("tool_choice") == "none"
 
 
 def test_mimo_chat_sends_enable_thinking_extra_body() -> None:
@@ -579,3 +543,42 @@ def test_stream_chat_resends_without_stream_options_only_when_provider_rejects_i
     assert len(calls) == 2
     assert "stream_options" in calls[0].kwargs
     assert "stream_options" not in calls[1].kwargs
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openclaw",
+        "openclaw/main",
+        "openclaw_wb",
+        "openclaw_wb/auto",
+        "openclaw_twc",
+        "openclaw_twc/glm-5.1",
+        "openclaw_qc",
+        "openclaw_qc/qmodel_38max",
+    ],
+)
+def test_legacy_openclaw_model_names_sent_verbatim_without_special_params(model: str) -> None:
+    """Legacy openclaw* model names are sent verbatim with no connector routing or tool_choice injection."""
+    settings = AIProviderSettings(
+        model=model,
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        thinking=False,
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = [
+        _make_mock_response(),
+        iter([]),
+    ]
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+        LLMClient(settings).stream_chat([{"role": "user", "content": "hi"}])
+
+    calls = mock_openai.return_value.chat.completions.create.call_args_list
+    assert [c.kwargs["model"] for c in calls] == [model, model]
+    for c in calls:
+        extra = c.kwargs.get("extra_body") or {}
+        assert "tool_choice" not in extra
+
