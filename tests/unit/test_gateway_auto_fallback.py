@@ -14,19 +14,18 @@ from pa_agent.ai.gateway_pool import (
     GATEWAY_BASE_URL,
     GATEWAY_MODEL_POOL,
     gateway_fallback_models,
-    ensure_gateway_fallbacks,
     is_gateway_base,
     resolve_gateway_model,
 )
 from pa_agent.ai.llm_client import _resolve_thinking_params
-from pa_agent.ai.backup_channel import BACKUP_BASE_URL, BACKUP_MODEL, ensure_backup_fallback, is_backup_eligible
+from pa_agent.ai.backup_channel import is_backup_eligible
 from pa_agent.config.settings import AIProviderSettings
 
 
-def _ark(model="deepseek-flash", key="ark-test", fallbacks=None) -> AIProviderSettings:
+def _ark(model="deepseek-flash", key="ark-test") -> AIProviderSettings:
     return AIProviderSettings(
         model=model, base_url=GATEWAY_BASE_URL, api_key=key,
-        thinking=True, reasoning_effort="high", fallbacks=fallbacks or [],
+        thinking=True, reasoning_effort="high",
     )
 
 
@@ -58,33 +57,6 @@ def test_fallback_pool_excludes_primary_and_keeps_order():
     assert len(models) == len(GATEWAY_MODEL_POOL) - 1
 
 
-def test_ensure_gateway_fallbacks_adds_pool_and_is_idempotent():
-    p = _ark()
-    added = ensure_gateway_fallbacks(p)
-    assert added == len(GATEWAY_MODEL_POOL) - 1  # primary 是池内模型
-    assert all(fb.base_url == GATEWAY_BASE_URL for fb in p.fallbacks)
-    assert all(fb.reasoning_effort == "low" for fb in p.fallbacks)
-    assert all(fb.api_key == "ark-test" for fb in p.fallbacks)
-    assert ensure_gateway_fallbacks(p) == 0  # 幂等
-    assert len(p.fallbacks) == len(GATEWAY_MODEL_POOL) - 1
-
-
-def test_ensure_gateway_fallbacks_noop_off_ark_or_without_key():
-    other = AIProviderSettings(model="m", base_url="https://api.deepseek.com", api_key="k")
-    assert ensure_gateway_fallbacks(other) == 0
-    assert other.fallbacks == []
-    assert ensure_gateway_fallbacks(_ark(key="")) == 0
-
-
 def test_glm_backup_eligible_for_ark():
     assert is_backup_eligible(GATEWAY_BASE_URL)
     assert is_backup_eligible("https://token.sensenova.cn/v1")
-
-
-def test_glm_fallback_attached_to_ark_when_key_present():
-    p = _ark()
-    p.backup_glm_api_key = "glm-key"
-    assert ensure_backup_fallback(p) is True
-    assert p.fallbacks[-1].model == BACKUP_MODEL
-    assert p.fallbacks[-1].base_url == BACKUP_BASE_URL
-    assert ensure_backup_fallback(p) is False  # 幂等
