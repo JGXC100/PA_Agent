@@ -923,8 +923,7 @@ class LLMClient:
                 self._settings.model,
                 self._settings.base_url,
             )
-        from pa_agent.ai.lite_contract import is_lite_model
-        if _thinking_on and len(reasoning_content) < 80 and not is_lite_model(self._settings):
+        if _thinking_on and len(reasoning_content) < 80:
             self._log.warning(
                 "Thinking enabled but reasoning_content is very short (%d chars). "
                 "For KKAI/Claude use reasoning_effort (not DeepSeek extra_body); "
