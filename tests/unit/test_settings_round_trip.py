@@ -188,7 +188,7 @@ def test_legacy_settings_load_preserves_model_and_ignores_removed_fields(tmp_pat
     assert loaded.provider.context_window == 128000
     assert not hasattr(loaded.provider, "fallbacks")
     assert not hasattr(loaded.provider, "backup_glm_api_key")
-    assert loaded.provider.api_key_encrypted == ""
+    assert not hasattr(loaded.provider, "api_key_encrypted")
 
 
 def test_legacy_settings_resave_omits_fallbacks_and_backup_key(tmp_path):
@@ -223,10 +223,10 @@ def test_legacy_settings_resave_omits_fallbacks_and_backup_key(tmp_path):
     provider = saved["provider"]
     assert "fallbacks" not in provider
     assert "backup_glm_api_key" not in provider
+    assert "api_key_encrypted" not in provider
     assert provider["model"] == "deepseek-chat"
     assert provider["base_url"] == "https://api.deepseek.com"
     assert provider["api_key"] == ""
-    assert provider.get("api_key_encrypted", "") == ""
 
 
 def test_example_settings_omits_fallbacks_and_backup_key(tmp_path):
@@ -236,6 +236,7 @@ def test_example_settings_omits_fallbacks_and_backup_key(tmp_path):
     provider = raw["provider"]
     assert "fallbacks" not in provider
     assert "backup_glm_api_key" not in provider
+    assert "api_key_encrypted" not in provider
 
     copy_path = tmp_path / "settings.json"
     copy_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
