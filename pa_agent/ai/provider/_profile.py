@@ -25,8 +25,9 @@ ThinkingProtocol = Literal[
     "deepseek_native",
     "minimax_adaptive",
     "kkai_proxy",
-    "yunwu_proxy",
     "packy_anthropic",
+    "claude_adaptive",
+    "claude_budget",
     "ark",
     "sensenova",
     "bai",
@@ -45,6 +46,8 @@ _BAI_MAX_OUTPUT_TOKENS = 8_192
 _ARK_MAX_OUTPUT_TOKENS = 32_768
 _MIMO_DEFAULT_MAX_OUTPUT_TOKENS = 131_072
 _MIMO_FLASH_MAX_OUTPUT_TOKENS = 65_536
+
+_DEFAULT_REASONING_EFFORT = "medium"
 
 _CLAUDE_ADAPTIVE_TOKENS: tuple[str, ...] = (
     "claude-opus-4-7",
@@ -83,6 +86,15 @@ def _host_matches(host: str, domain: str) -> bool:
 
 def _model_uses_claude_adaptive(model_lower: str) -> bool:
     return any(token in model_lower for token in _CLAUDE_ADAPTIVE_TOKENS)
+
+
+def _claude_or_openai_protocol(model_lower: str) -> tuple[ThinkingProtocol, bool]:
+    """Resolve Claude adaptive/budget vs generic OpenAI thinking protocol."""
+    if _model_uses_claude_adaptive(model_lower):
+        return "claude_adaptive", True
+    if "claude" in model_lower:
+        return "claude_budget", False
+    return "openai_compat", False
 
 
 def _mimo_profile(model_lower: str, *, is_deepseek_model: bool) -> ProviderProfile:
@@ -201,7 +213,7 @@ def resolve_provider_profile(settings: AIProviderSettings | None) -> ProviderPro
             uses_mimo_reasoning_cache=False,
             uses_anthropic_messages_api=is_claude,
             force_zero_temperature_without_thinking=True,
-            uses_claude_adaptive_thinking=_model_uses_claude_adaptive(model),
+            uses_claude_adaptive_thinking=False,
         )
 
     if _host_matches(host, "minimax.io") or _host_matches(host, "minimax.com"):
@@ -233,17 +245,18 @@ def resolve_provider_profile(settings: AIProviderSettings | None) -> ProviderPro
         )
 
     if _host_matches(host, "yunwu.ai"):
+        protocol, uses_adaptive = _claude_or_openai_protocol(model)
         return ProviderProfile(
             provider_id="yunwu",
             display_name="云雾",
-            thinking_protocol="yunwu_proxy",
+            thinking_protocol=protocol,
             max_output_tokens=_GLOBAL_MAX_OUTPUT_TOKENS,
             supports_kv_prefix_chain=is_deepseek_model,
             preserve_assistant_reasoning=False,
             uses_mimo_reasoning_cache=False,
             uses_anthropic_messages_api=False,
             force_zero_temperature_without_thinking=True,
-            uses_claude_adaptive_thinking=_model_uses_claude_adaptive(model),
+            uses_claude_adaptive_thinking=uses_adaptive,
         )
 
     if _host_matches(host, "deepseek.com"):
@@ -259,17 +272,18 @@ def resolve_provider_profile(settings: AIProviderSettings | None) -> ProviderPro
     if is_deepseek_model:
         return _deepseek_profile()
 
+    protocol, uses_adaptive = _claude_or_openai_protocol(model)
     return ProviderProfile(
         provider_id="openai_compat",
         display_name="OpenAI",
-        thinking_protocol="openai_compat",
+        thinking_protocol=protocol,
         max_output_tokens=_GLOBAL_MAX_OUTPUT_TOKENS,
         supports_kv_prefix_chain=False,
         preserve_assistant_reasoning=False,
         uses_mimo_reasoning_cache=False,
         uses_anthropic_messages_api=False,
         force_zero_temperature_without_thinking=True,
-        uses_claude_adaptive_thinking=_model_uses_claude_adaptive(model),
+        uses_claude_adaptive_thinking=uses_adaptive,
     )
 
 
@@ -303,6 +317,12 @@ def format_assistant_turn(
     return msg
 
 
+def normalize_reasoning_effort(reasoning_effort: str | None) -> str:
+    """Normalize blank or missing reasoning_effort to the canonical default."""
+    cleaned = (reasoning_effort or "").strip().lower()
+    return cleaned or _DEFAULT_REASONING_EFFORT
+
+
 def format_provider_status_label(
     settings: AIProviderSettings | None,
     *,
@@ -317,7 +337,11 @@ def format_provider_status_label(
     profile = resolve_provider_profile(settings)
     thinking_on = bool(getattr(settings, "thinking", False))
     thinking_zh = "开" if thinking_on else "关"
-    effort = (getattr(settings, "reasoning_effort", "") or "low") if thinking_on else "—"
+    effort = (
+        normalize_reasoning_effort(getattr(settings, "reasoning_effort", None))
+        if thinking_on
+        else "—"
+    )
     model = (getattr(settings, "model", "") or "").strip()
 
     if style == "toolbar":
@@ -326,10 +350,10 @@ def format_provider_status_label(
         head = f"{profile.display_name}: 思考={thinking_zh}"
 
     parts: list[str]
-    if profile.provider_id == "minimax":
+    if profile.thinking_protocol == "minimax_adaptive":
         minimax_mode = "adaptive" if thinking_on else "disabled"
         parts = [f"{head} ({minimax_mode})"]
-    elif profile.provider_id == "kkai":
+    elif profile.thinking_protocol in ("kkai_proxy", "packy_anthropic"):
         parts = [head, f"budget≈{effort}"]
     else:
         mode = "adaptive" if profile.uses_claude_adaptive_thinking else "effort"

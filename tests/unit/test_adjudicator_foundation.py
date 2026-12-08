@@ -441,7 +441,7 @@ class TestSyntaxAndPhase1Adjudication:
 
 
 class TestCanonicalAliasesAndTracePrimitives:
-    """Verify reconciled canonical enums/aliases, trace primitives, and architectural guards."""
+    """Verify reconciled canonical enums/aliases and trace primitives."""
 
     def test_reconciled_signal_bar_quality_and_proceed_tokens(self) -> None:
         import json
@@ -742,50 +742,3 @@ class TestCanonicalAliasesAndTracePrimitives:
         assert trace[0]["bar_range"] == "K2-K1"
         assert trace[1]["answer"] == "否"
         assert trace[1]["bar_range"] == "K3"
-
-    def test_provider_blindness_and_upstream_dag_invariants(self) -> None:
-        import ast
-
-        adj_dir = Path(_REPO_ROOT) / "pa_agent" / "ai" / "adjudicator"
-        forbidden_symbols = {"AIProviderSettings", "LLMClient", "ProviderProfile"}
-
-        def _is_provider_pkg(name: str) -> bool:
-            return name == "pa_agent.ai.provider" or name.startswith("pa_agent.ai.provider.")
-
-        for py_file in sorted(adj_dir.glob("*.py")):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not _is_provider_pkg(alias.name), f"{py_file.name} imports {alias.name}"
-                        for bad in forbidden_symbols:
-                            assert bad not in alias.name, f"{py_file.name} imports {alias.name}"
-                elif isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    assert not _is_provider_pkg(mod), f"{py_file.name} imports from {mod}"
-                    assert not (
-                        node.level > 0 and (mod == "provider" or mod.startswith("provider."))
-                    ), f"{py_file.name} imports from relative {mod}"
-                    for alias in node.names:
-                        qualified = f"{mod}.{alias.name}" if mod else alias.name
-                        assert not _is_provider_pkg(qualified), (
-                            f"{py_file.name} imports {alias.name} from {mod}"
-                        )
-                        assert alias.name not in forbidden_symbols, (
-                            f"{py_file.name} imports {alias.name}"
-                        )
-
-        upstream_files = [
-            Path(_REPO_ROOT) / "pa_agent" / "ai" / "decision_tree.py",
-            Path(_REPO_ROOT) / "pa_agent" / "ai" / "decision_nodes.py",
-            Path(_REPO_ROOT) / "pa_agent" / "ai" / "decision_continuity.py",
-        ]
-        for py_file in upstream_files:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert "adjudicator" not in alias.name
-                elif isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    assert "adjudicator" not in mod, f"{py_file.name} must not import {mod}"

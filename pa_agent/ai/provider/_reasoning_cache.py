@@ -7,25 +7,12 @@ import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pa_agent.ai.provider._profile import ProviderProfile
 
 logger = logging.getLogger(__name__)
-
-_MIMO_REASONING_MODELS: tuple[str, ...] = (
-    "mimo-v2.5",
-    "mimo-v2.5-pro",
-    "mimo-v2-pro",
-    "mimo-v2-omni",
-    "mimo-v2-flash",
-    "mimo-v2.5-flash",
-)
-
-
-def _is_mimo_reasoning_model(model: str) -> bool:
-    m = (model or "").strip().lower()
-    if not m:
-        return False
-    return any(token in m for token in _MIMO_REASONING_MODELS) or "mimo" in m
 
 
 class ReasoningCache:
@@ -94,7 +81,7 @@ class ReasoningCache:
 def patch_messages_for_mimo(
     messages: list[dict[str, Any]],
     *,
-    model: str,
+    profile: ProviderProfile,
     reasoning_cache: ReasoningCache | None = None,
 ) -> list[dict[str, Any]]:
     """Patch outgoing messages for MiMo API compatibility without mutating input."""
@@ -102,7 +89,7 @@ def patch_messages_for_mimo(
         return messages
 
     patched = copy.deepcopy(messages)
-    is_reasoning = _is_mimo_reasoning_model(model)
+    preserve_reasoning = profile.preserve_assistant_reasoning
     patch_count = 0
 
     for i, msg in enumerate(patched):
@@ -128,7 +115,7 @@ def patch_messages_for_mimo(
             msg["reasoning_content"] = cached if cached is not None else ""
             patch_count += 1
 
-        if not is_reasoning and has_reasoning:
+        if not preserve_reasoning and has_reasoning:
             del msg["reasoning_content"]
             patch_count += 1
 

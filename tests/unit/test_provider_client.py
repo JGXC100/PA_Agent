@@ -15,6 +15,9 @@ from pa_agent.ai.provider import (
     ClientFactory,
     LLMClient,
     ProviderProfile,
+    format_assistant_turn,
+    format_provider_status_label,
+    resolve_provider_profile,
 )
 from pa_agent.config.settings import AIProviderSettings
 
@@ -202,6 +205,8 @@ class FakeTransport:
 
 
 def test_public_seam_exports_llm_client_and_hides_private_cache() -> None:
+    import inspect
+
     exported = set(provider_seam.__all__)
     assert {
         "ClientFactory",
@@ -214,6 +219,8 @@ def test_public_seam_exports_llm_client_and_hides_private_cache() -> None:
     assert "ReasoningCache" not in exported
     assert not hasattr(provider_seam, "ReasoningCache")
     assert not hasattr(LLMClient, "update_provider")
+    assert "context_window" not in inspect.signature(LLMClient.chat).parameters
+    assert "context_window" not in inspect.signature(LLMClient.stream_chat).parameters
     assert ClientFactory is not None
 
     client = LLMClient(_settings())
@@ -480,6 +487,84 @@ def test_ark_thinking_disabled_omits_temperature_in_chat_and_stream(model: str) 
     assert "temperature" not in kwargs
 
 
+def test_packy_claude_and_yunwu_claude_agree_across_profile_label_and_wire_payload() -> None:
+    packy_settings = _settings(
+        base_url="https://www.packyapi.com/v1",
+        model="claude-sonnet-4-6",
+        thinking=True,
+        reasoning_effort="high",
+    )
+    packy_profile = resolve_provider_profile(packy_settings)
+    assert packy_profile.thinking_protocol == "packy_anthropic"
+    assert packy_profile.uses_claude_adaptive_thinking is False
+    packy_toolbar = format_provider_status_label(packy_settings, style="toolbar")
+    packy_panel = format_provider_status_label(packy_settings, style="panel")
+    assert "adaptive=" not in packy_toolbar
+    assert "adaptive=" not in packy_panel
+    assert "budget≈high" in packy_toolbar
+    assert "budget≈high" in packy_panel
+    packy_wire = _assert_chat_stream_request_parity(
+        packy_settings, [{"role": "user", "content": "hi"}]
+    )
+    assert packy_wire["extra_body"] == {
+        "thinking": {"type": "enabled", "budget_tokens": 127_999},
+    }
+    assert "reasoning_effort" not in packy_wire
+
+    yunwu_settings = _settings(
+        base_url="https://yunwu.ai/v1",
+        model="claude-opus-4-7",
+        thinking=True,
+        reasoning_effort="high",
+    )
+    yunwu_profile = resolve_provider_profile(yunwu_settings)
+    assert yunwu_profile.thinking_protocol == "claude_adaptive"
+    assert yunwu_profile.uses_claude_adaptive_thinking is True
+    yunwu_toolbar = format_provider_status_label(yunwu_settings, style="toolbar")
+    yunwu_panel = format_provider_status_label(yunwu_settings, style="panel")
+    assert "adaptive=high" in yunwu_toolbar
+    assert "adaptive=high" in yunwu_panel
+    yunwu_wire = _assert_chat_stream_request_parity(
+        yunwu_settings, [{"role": "user", "content": "hi"}]
+    )
+    assert yunwu_wire["extra_body"] == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+    }
+    assert yunwu_wire["reasoning_effort"] == "high"
+
+
+def test_generic_proxy_claude_models_use_profile_resolved_adaptive_and_budget_protocols() -> None:
+    adaptive_kwargs = _assert_chat_stream_request_parity(
+        _settings(
+            base_url="https://api.example-proxy.com/v1",
+            model="claude-opus-4-6",
+            thinking=True,
+            reasoning_effort="high",
+        ),
+        [{"role": "user", "content": "hi"}],
+    )
+    assert adaptive_kwargs["extra_body"] == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+    }
+    assert adaptive_kwargs["reasoning_effort"] == "high"
+
+    budget_kwargs = _assert_chat_stream_request_parity(
+        _settings(
+            base_url="https://api.example-proxy.com/v1",
+            model="claude-3-5-sonnet",
+            thinking=True,
+            reasoning_effort="low",
+        ),
+        [{"role": "user", "content": "hi"}],
+    )
+    assert budget_kwargs["extra_body"] == {
+        "thinking": {"type": "enabled", "budget_tokens": 383_999},
+    }
+    assert budget_kwargs["reasoning_effort"] == "low"
+
+
 def test_packy_claude_uses_budget_tokens_and_caps_128k() -> None:
     on_kwargs = _assert_chat_stream_request_parity(
         _settings(
@@ -646,6 +731,45 @@ def test_mimo_thinking_kwargs_and_flash_vs_pro_caps() -> None:
     assert pro_off["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
     assert "reasoning_effort" not in pro_off
     assert pro_off["temperature"] == 0
+
+
+@pytest.mark.parametrize("blank_effort", ["", "   ", None])
+def test_blank_reasoning_effort_defaults_to_medium_in_both_label_and_wire_payload(
+    blank_effort: str | None,
+) -> None:
+    settings = AIProviderSettings.model_construct(
+        base_url="https://api.deepseek.com",
+        model="deepseek-v4-pro",
+        api_key="sk-test-1234abcd",
+        thinking=True,
+        reasoning_effort=blank_effort,
+    )
+    assert "effort=medium" in format_provider_status_label(settings, style="toolbar")
+    assert "effort=medium" in format_provider_status_label(settings, style="panel")
+
+    kwargs = _assert_chat_stream_request_parity(
+        settings, [{"role": "user", "content": "hi"}]
+    )
+    assert kwargs["reasoning_effort"] == "medium"
+    assert kwargs["extra_body"] == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+    }
+
+    # Per-call blank override also normalizes to "medium"
+    if blank_effort is not None:
+        override_kwargs = _assert_chat_stream_request_parity(
+            _settings(
+                base_url="https://api.deepseek.com",
+                model="deepseek-v4-pro",
+                thinking=True,
+                reasoning_effort="high",
+            ),
+            [{"role": "user", "content": "hi"}],
+            thinking=True,
+            reasoning_effort=blank_effort,
+        )
+        assert override_kwargs["reasoning_effort"] == "medium"
 
 
 def test_generic_openai_compat_and_per_call_overrides_do_not_mutate_settings() -> None:
@@ -1176,20 +1300,33 @@ def test_mimo_reasoning_cache_also_works_across_stream_chat_turns() -> None:
     assert transport.request_calls[1]["messages"][1]["reasoning_content"] == "stream-thought"
 
 
-def test_mimo_non_reasoning_model_strips_reasoning_content_and_non_mimo_leaves_tool_calls_alone() -> None:
-    # Non-reasoning model on MiMo host strips pre-existing reasoning_content
-    mimo_non_reasoning = _assert_chat_stream_request_parity(
-        _settings(
-            base_url="https://api.xiaomimimo.com/v1",
-            model="gpt-4",
-            thinking=False,
-        ),
+def test_mimo_host_with_non_mimo_model_preserves_reasoning_consistently_and_non_mimo_leaves_tool_calls_alone() -> None:
+    # MiMo host + non-"mimo" model name obeys ProviderProfile consistently in both
+    # format_assistant_turn and outbound LLMClient chat/stream_chat requests.
+    mimo_custom_model = _settings(
+        base_url="https://api.xiaomimimo.com/v1",
+        model="gpt-4",
+        thinking=False,
+    )
+    profile = resolve_provider_profile(mimo_custom_model)
+    assert profile.provider_id == "mimo"
+    assert profile.preserve_assistant_reasoning is True
+
+    assistant_turn = format_assistant_turn(mimo_custom_model, "ans", "keep-me")
+    assert assistant_turn == {
+        "role": "assistant",
+        "content": "ans",
+        "reasoning_content": "keep-me",
+    }
+
+    sent_kwargs = _assert_chat_stream_request_parity(
+        mimo_custom_model,
         [
             {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "ans", "reasoning_content": "strip-me"},
+            assistant_turn,
         ],
     )
-    assert "reasoning_content" not in mimo_non_reasoning["messages"][1]
+    assert sent_kwargs["messages"][1]["reasoning_content"] == "keep-me"
 
     # Non-MiMo provider (e.g. DeepSeek) does not synthesize empty reasoning_content
     ds_kwargs = _assert_chat_stream_request_parity(

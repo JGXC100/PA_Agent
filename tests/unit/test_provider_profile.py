@@ -53,8 +53,9 @@ def test_public_literal_identifier_sets_cover_all_closed_values() -> None:
         "deepseek_native",
         "minimax_adaptive",
         "kkai_proxy",
-        "yunwu_proxy",
         "packy_anthropic",
+        "claude_adaptive",
+        "claude_budget",
         "ark",
         "sensenova",
         "bai",
@@ -215,7 +216,7 @@ def test_resolve_packyapi_profile_for_claude_and_non_claude_models() -> None:
         uses_mimo_reasoning_cache=False,
         uses_anthropic_messages_api=True,
         force_zero_temperature_without_thinking=True,
-        uses_claude_adaptive_thinking=True,
+        uses_claude_adaptive_thinking=False,
     )
 
     claude_35 = resolve_provider_profile(
@@ -278,17 +279,17 @@ def test_resolve_kkai_profile() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "adaptive"),
+    ("model", "expected_protocol", "adaptive"),
     [
-        ("claude-opus-4-7", True),
-        ("claude-opus-4-6", True),
-        ("claude-sonnet-4-6", True),
-        ("claude-3-5-sonnet", False),
-        ("gpt-4o", False),
+        ("claude-opus-4-7", "claude_adaptive", True),
+        ("claude-opus-4-6", "claude_adaptive", True),
+        ("claude-sonnet-4-6", "claude_adaptive", True),
+        ("claude-3-5-sonnet", "claude_budget", False),
+        ("gpt-4o", "openai_compat", False),
     ],
 )
 def test_resolve_yunwu_profile_and_claude_adaptive_detection(
-    model: str, adaptive: bool
+    model: str, expected_protocol: str, adaptive: bool
 ) -> None:
     profile = resolve_provider_profile(
         _settings(base_url="https://yunwu.ai/v1", model=model)
@@ -296,7 +297,7 @@ def test_resolve_yunwu_profile_and_claude_adaptive_detection(
     assert profile == ProviderProfile(
         provider_id="yunwu",
         display_name="云雾",
-        thinking_protocol="yunwu_proxy",
+        thinking_protocol=expected_protocol,  # type: ignore[arg-type]
         max_output_tokens=384_000,
         supports_kv_prefix_chain=False,
         preserve_assistant_reasoning=False,
@@ -352,7 +353,15 @@ def test_deepseek_url_precedes_mimo_model_and_generic_proxy_recognizes_deepseek_
         _settings(base_url="https://custom.proxy.example/v1", model="claude-opus-4-7")
     )
     assert adaptive_on_generic.provider_id == "openai_compat"
+    assert adaptive_on_generic.thinking_protocol == "claude_adaptive"
     assert adaptive_on_generic.uses_claude_adaptive_thinking is True
+
+    budget_claude_on_generic = resolve_provider_profile(
+        _settings(base_url="https://custom.proxy.example/v1", model="claude-3-5-sonnet")
+    )
+    assert budget_claude_on_generic.provider_id == "openai_compat"
+    assert budget_claude_on_generic.thinking_protocol == "claude_budget"
+    assert budget_claude_on_generic.uses_claude_adaptive_thinking is False
 
 
 @pytest.mark.parametrize(
@@ -568,8 +577,8 @@ def test_format_provider_status_label_returns_empty_when_settings_missing() -> N
                 thinking=True,
                 reasoning_effort="max",
             ),
-            "PackyAPI 思考: 开 · adaptive=max · claude-sonnet-4-6",
-            "PackyAPI: 思考=开 · adaptive=max · claude-sonnet-4-6",
+            "PackyAPI 思考: 开 · budget≈max · claude-sonnet-4-6",
+            "PackyAPI: 思考=开 · budget≈max · claude-sonnet-4-6",
         ),
         (
             _settings(
@@ -578,8 +587,18 @@ def test_format_provider_status_label_returns_empty_when_settings_missing() -> N
                 thinking=False,
                 reasoning_effort="high",
             ),
-            "PackyAPI 思考: 关 · effort=— · claude-3-5-sonnet",
-            "PackyAPI: 思考=关 · effort=— · claude-3-5-sonnet",
+            "PackyAPI 思考: 关 · budget≈— · claude-3-5-sonnet",
+            "PackyAPI: 思考=关 · budget≈— · claude-3-5-sonnet",
+        ),
+        (
+            _settings(
+                base_url="https://www.packyapi.com/v1",
+                model="gpt-4o",
+                thinking=True,
+                reasoning_effort="medium",
+            ),
+            "PackyAPI 思考: 开 · effort=medium · gpt-4o",
+            "PackyAPI: 思考=开 · effort=medium · gpt-4o",
         ),
         (
             _settings(
@@ -641,6 +660,23 @@ def test_format_provider_status_label_covers_all_providers_and_styles(
     assert format_provider_status_label(settings) == expected_toolbar
     assert format_provider_status_label(settings, style="toolbar") == expected_toolbar
     assert format_provider_status_label(settings, style="panel") == expected_panel
+
+
+def test_format_provider_status_label_defaults_blank_reasoning_effort_to_medium() -> None:
+    for blank in ("", "   ", None):
+        settings = AIProviderSettings.model_construct(
+            base_url="https://api.deepseek.com",
+            model="deepseek-v4-pro",
+            api_key="sk-test",
+            thinking=True,
+            reasoning_effort=blank,
+        )
+        assert format_provider_status_label(settings, style="toolbar") == (
+            "DeepSeek 思考: 开 · effort=medium · deepseek-v4-pro"
+        )
+        assert format_provider_status_label(settings, style="panel") == (
+            "DeepSeek: 思考=开 · effort=medium · deepseek-v4-pro"
+        )
 
 
 def test_format_provider_status_label_rejects_unknown_style() -> None:

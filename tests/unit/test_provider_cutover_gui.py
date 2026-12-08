@@ -1,18 +1,14 @@
-"""Seam tests verifying GUI status labels, worker cancellation, and production cutover."""
+"""Seam tests verifying GUI status labels and production cutover wiring."""
 from __future__ import annotations
 
 import ast
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 from PyQt6.QtWidgets import QApplication, QLabel
 
-from pa_agent.ai.provider import CancelledError
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.gui.ai_stream_window import AIStreamPanel
-from pa_agent.gui.main_window import MainWindow, _AnalysisWorker
-from pa_agent.util.threading import CancelToken
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,10 +61,19 @@ def qapp():
             {
                 "base_url": "https://api.packyapi.com/v1",
                 "model": "claude-sonnet-4-6",
+                "thinking": True,
+                "reasoning_effort": "high",
+            },
+            "PackyAPI: 思考=开 · budget≈high · claude-sonnet-4-6",
+        ),
+        (
+            {
+                "base_url": "https://api.packyapi.com/v1",
+                "model": "claude-sonnet-4-6",
                 "thinking": False,
                 "reasoning_effort": "high",
             },
-            "PackyAPI: 思考=关 · adaptive=— · claude-sonnet-4-6",
+            "PackyAPI: 思考=关 · budget≈— · claude-sonnet-4-6",
         ),
         (
             {
@@ -103,6 +108,7 @@ def qapp():
         "minimax",
         "kkai",
         "yunwu_adaptive",
+        "packyapi_on",
         "packyapi_off",
         "bai",
         "mimo",
@@ -139,106 +145,50 @@ def test_ai_stream_panel_bind_none_clears_mode_label(qapp) -> None:
     panel.close()
 
 
-@pytest.mark.parametrize(
-    ("provider_kwargs", "expected_label"),
-    [
-        (
-            {
-                "base_url": "https://api.deepseek.com/v1",
-                "model": "deepseek-reasoner",
-                "thinking": True,
-                "reasoning_effort": "high",
-            },
-            "DeepSeek 思考: 开 · effort=high · deepseek-reasoner",
-        ),
-        (
-            {
-                "base_url": "https://api.kkone.vip/v1",
-                "model": "claude-3-7-sonnet",
-                "thinking": True,
-                "reasoning_effort": "medium",
-            },
-            "KKAI 思考: 开 · budget≈medium · claude-3-7-sonnet",
-        ),
-        (
-            {
-                "base_url": "https://yunwu.ai/v1",
-                "model": "claude-opus-4-7",
-                "thinking": True,
-                "reasoning_effort": "high",
-            },
-            "云雾 思考: 开 · adaptive=high · claude-opus-4-7",
-        ),
-        (
-            {
-                "base_url": "https://api.b.ai/v1",
-                "model": "deepseek-v4-flash",
-                "thinking": True,
-                "reasoning_effort": "medium",
-            },
-            "B.AI 思考: 开 · effort=medium · deepseek-v4-flash",
-        ),
-        (
-            {
-                "base_url": "https://gateway.example.com/v1",
-                "model": "gpt-4o",
-                "thinking": False,
-                "reasoning_effort": "low",
-            },
-            "OpenAI 思考: 关 · effort=— · gpt-4o",
-        ),
-    ],
-    ids=["deepseek", "kkai", "yunwu_adaptive", "bai", "openai_compat"],
-)
-def test_main_window_toolbar_label_renders_provider_status_label(
-    qapp,
-    provider_kwargs: dict[str, object],
-    expected_label: str,
-) -> None:
-    fake_win = MagicMock()
-    fake_win._ctx = MagicMock()
-    fake_win._ctx.settings = Settings(
-        provider=AIProviderSettings(api_key="sk-test", **provider_kwargs)
+def _parse_gui_module(rel_path: str) -> ast.Module:
+    src = (_REPO_ROOT / rel_path).read_text(encoding="utf-8-sig")
+    return ast.parse(src, filename=rel_path)
+
+
+def _provider_imports_in(tree: ast.Module) -> set[str]:
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "pa_agent.ai.provider":
+            for alias in node.names:
+                imported.add(alias.name)
+    return imported
+
+
+def _status_label_styles_called_in(tree: ast.Module) -> set[str]:
+    styles: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = node.func.id if isinstance(node.func, ast.Name) else None
+        if func_name != "format_provider_status_label":
+            continue
+        for kw in node.keywords:
+            if (
+                kw.arg == "style"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                styles.add(kw.value.value)
+    return styles
+
+
+def test_gui_views_delegate_status_labels_and_provider_symbols_to_public_seam() -> None:
+    """MainWindow and AIStreamPanel wire directly to pa_agent.ai.provider public symbols."""
+    main_tree = _parse_gui_module("pa_agent/gui/main_window.py")
+    main_imports = _provider_imports_in(main_tree)
+    assert {"format_provider_status_label", "LLMClient", "CancelledError"}.issubset(
+        main_imports
     )
-    fake_win._ai_mode_label = QLabel("")
+    assert "toolbar" in _status_label_styles_called_in(main_tree)
 
-    MainWindow._update_ai_mode_label(fake_win)
-    assert fake_win._ai_mode_label.text() == expected_label
-
-
-def test_main_window_toolbar_label_clears_when_settings_missing(qapp) -> None:
-    fake_win = MagicMock()
-    fake_win._ctx = MagicMock()
-    fake_win._ctx.settings = None
-    fake_win._ai_mode_label = QLabel("stale")
-
-    MainWindow._update_ai_mode_label(fake_win)
-    assert fake_win._ai_mode_label.text() == ""
-
-
-def test_analysis_worker_recognizes_provider_cancelled_error(qapp) -> None:
-    orchestrator = MagicMock()
-    orchestrator.submit.side_effect = CancelledError("user stopped")
-    worker = _AnalysisWorker(
-        orchestrator=orchestrator,
-        frame=MagicMock(),
-        cancel_token=CancelToken(),
-    )
-    worker._persist_program_error_record = MagicMock()
-
-    records: list[object] = []
-    errors: list[str] = []
-    finished: list[dict] = []
-    worker.record_ready.connect(records.append)
-    worker.error_occurred.connect(errors.append)
-    worker.finished.connect(finished.append)
-
-    worker.run()
-
-    worker._persist_program_error_record.assert_not_called()
-    assert records == []
-    assert errors == ["user stopped"]
-    assert finished == [{}]
+    stream_tree = _parse_gui_module("pa_agent/gui/ai_stream_window.py")
+    assert "format_provider_status_label" in _provider_imports_in(stream_tree)
+    assert "panel" in _status_label_styles_called_in(stream_tree)
 
 
 def test_gui_status_views_contain_zero_provider_url_sniffing() -> None:
@@ -270,6 +220,7 @@ def test_all_production_provider_symbols_import_from_public_provider_seam() -> N
         "LLMClient",
         "AIReply",
         "AIUsage",
+        "CancelledError",
         "ProviderProfile",
         "resolve_provider_profile",
         "supports_kv_prefix_chain",

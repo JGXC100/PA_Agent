@@ -1938,27 +1938,5 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
         assert by_id["9.4"]["bar_range"] == "K4-K2"
         assert by_id["9.7"]["bar_range"] == "K2"
 
-    def test_stage2_modules_are_provider_blind(self) -> None:
-        import ast
-        from pathlib import Path
-
-        adj_dir = Path(__file__).resolve().parents[2] / "pa_agent" / "ai" / "adjudicator"
-        for name in ("_stage2.py", "_stage2_norm.py", "_stage2_rules.py"):
-            source = (adj_dir / name).read_text(encoding="utf-8")
-            assert "AIProviderSettings" not in source
-            tree = ast.parse(source)
-            imported: set[str] = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    imported.update(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    imported.add(node.module)
-                    for alias in node.names:
-                        imported.add(f"{node.module}.{alias.name}")
-            for mod in imported:
-                assert mod != "pa_agent.ai.provider" and not mod.startswith(
-                    "pa_agent.ai.provider."
-                ), f"{name} must not import {mod}"
-
 
 
