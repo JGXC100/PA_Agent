@@ -44,26 +44,4 @@ jobs:
 
       - name: Run pytest (default non-e2e, non-live suite)
         shell: bash
-        run: |
-          # Pre-existing failures tracked in docs/agents/testing.md; remove each
-          # --deselect line as its test is fixed.
-          DESELECT=(
-            --deselect=tests/unit/test_mt5_clock_skew.py::test_mt5_server_time_ms_prefers_time_msc
-            --deselect=tests/unit/test_mt5_clock_skew.py::test_mt5_server_time_ms_falls_back_to_time_seconds
-            --deselect=tests/unit/test_tradingview_connectivity.py::test_check_tradingview_connectivity_ok
-            --deselect=tests/unit/test_tradingview_connectivity.py::test_check_tradingview_connectivity_empty_data
-            --deselect=tests/unit/test_tradingview_connectivity.py::test_check_tradingview_connectivity_retries_then_succeeds
-            --deselect=tests/unit/test_tradingview_connectivity.py::test_check_tradingview_connectivity_exhausts_retries
-            --deselect=tests/property/test_json_validator_categories.py::test_no_order_with_non_null_price_is_category_c
-            --deselect=tests/property/test_json_validator_categories.py::test_truncated_stage1_after_bar_by_bar_summary_fails_by_default
-            --deselect=tests/property/test_json_validator_categories.py::test_truncated_stage1_can_repair_when_lenient_config
-            --deselect=tests/property/test_logs_have_no_plaintext_key.py::test_log_file_never_contains_plaintext_key
-            --deselect=tests/property/test_next_bar_prediction.py::test_p2_direction_equals_argmax
-            --deselect=tests/property/test_snapshot_bijection.py::test_live_frame_forming_bar_is_seq1
-            --deselect=tests/property/test_stage2_no_order_invariant.py::test_no_order_with_non_null_price_rejected
-            --deselect=tests/property/test_stage2_no_order_invariant.py::test_breakout_order_requires_extreme_basis
-            --deselect=tests/integration/test_next_bar_prediction.py::test_orchestrator_passes_through_prediction
-            --deselect=tests/integration/test_next_bar_prediction.py::test_save_full_round_trip
-            --deselect=tests/integration/test_two_stage_no_order_with_prices.py::test_no_order_with_non_null_price_fails_stage2
-          )
-          python -m pytest -p no:cacheprovider "${DESELECT[@]}"
+        run: bash scripts/ci_test.sh

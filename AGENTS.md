@@ -14,7 +14,7 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 
 ### Testing & standards
 
-Run `QT_QPA_PLATFORM=offscreen uv run pytest` (default excludes `e2e` and `live`); for headless gotchas, opt-in suites, and tracked baseline failures, see `docs/agents/testing.md`. Code-review standards live in `CODING_STANDARDS.md`.
+Run `./scripts/ci_test.sh` for the CI-parity baseline suite (works in git worktrees with `QT_QPA_PLATFORM=offscreen` and `tests/baseline_deselects.txt`; pass pytest paths to run targeted tests). For headless gotchas and opt-in suites, see `docs/agents/testing.md`. Code-review standards live in `CODING_STANDARDS.md`.
 
 ## Git workflow
 
