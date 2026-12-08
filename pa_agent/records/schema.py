@@ -4,6 +4,7 @@ Defines the canonical schema for analysis records, followup turns,
 alarm payloads, and experience entries.
 """
 
+from datetime import datetime, timezone
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict
@@ -41,6 +42,25 @@ class AnalysisRecord(BaseModel):
     experience_loaded: list[dict]
     exception: Optional[dict]           # If error occurred: category + debug info
     usage_total: dict                   # Cumulative usage for audit
+
+    @property
+    def record_id(self) -> str:
+        """Canonical Record ID derived from local timestamp, symbol, and timeframe."""
+        return derive_record_id(self)
+
+
+def derive_record_id(record: AnalysisRecord) -> str:
+    """Derive the canonical Record ID stem for an AnalysisRecord.
+
+    Formats ``record.meta.timestamp_local_ms`` in local time as
+    ``YYYY-MM-DD_HH-MM-SS`` combined with ``meta.symbol`` and ``meta.timeframe``.
+    """
+    dt = datetime.fromtimestamp(
+        record.meta.timestamp_local_ms / 1000,
+        tz=timezone.utc,
+    ).astimezone()
+    ts_str = dt.strftime("%Y-%m-%d_%H-%M-%S")
+    return f"{ts_str}_{record.meta.symbol}_{record.meta.timeframe}"
 
 
 class FollowupTurn(BaseModel):

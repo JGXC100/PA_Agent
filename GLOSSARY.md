@@ -28,3 +28,7 @@ _Avoid_: Field drift, retry regression
 The resolved capability and protocol description for the user's single configured OpenAI-compatible AI provider — governing thinking parameters, output token limits, temperature defaults, KV-prefix chaining, multi-turn reasoning-content replay, and status-bar display labeling.
 _Avoid_: URL sniffer, gateway flags, provider quirks
 
+**Record ID**:
+The canonical identifier for a single analysis run, combining its local submission timestamp, trading symbol, and chart timeframe, used consistently to correlate the persisted analysis record with its post-analysis follow-up conversation.
+_Avoid_: record basename, file stem, sidecar prefix
+
