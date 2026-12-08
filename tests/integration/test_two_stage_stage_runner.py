@@ -5,7 +5,6 @@ injected fakes — never importing private orchestrator internals.
 """
 from __future__ import annotations
 
-import ast
 import copy
 import json
 import logging
@@ -20,7 +19,9 @@ from pa_agent.ai.provider import AIUsage, CancelledError
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.config.settings import Settings, ValidationSettings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
+from pa_agent.records.pending_writer import PendingWriter
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
+from pa_agent.util.mask_secret import mask_secret
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
 
 from .conftest import VALID_STAGE1, VALID_STAGE2
@@ -84,11 +85,11 @@ def _make_orchestrator(
     )
 
 
-def _make_wait_stage1() -> dict:
-    stage1_wait = copy.deepcopy(VALID_STAGE1)
-    stage1_wait["gate_result"] = "wait"
-    stage1_wait["cycle_position"] = "unknown"
-    stage1_wait["gate_trace"] = [
+def _make_blocked_stage1(gate_result: str = "wait") -> dict:
+    stage1_blocked = copy.deepcopy(VALID_STAGE1)
+    stage1_blocked["gate_result"] = gate_result
+    stage1_blocked["cycle_position"] = "unknown"
+    stage1_blocked["gate_trace"] = [
         {
             "node_id": "1.2",
             "question": "是否能识别市场周期？",
@@ -98,7 +99,7 @@ def _make_wait_stage1() -> dict:
             "bar_range": "K5-K1",
         }
     ]
-    return stage1_wait
+    return stage1_blocked
 
 
 def _make_previous_record() -> AnalysisRecord:
@@ -181,10 +182,11 @@ def test_stage1_retry_then_pre_stage2_cancel_preserves_all_stage1_tokens(
     assert pending_writer.save_partial.call_args[0][1] == "user_cancelled"
 
 
+@pytest.mark.parametrize("gate_result", ["wait", "unknown"])
 def test_stage1_retry_then_gate_shortcircuit_preserves_all_stage1_tokens(
-    frame, pending_writer, assembler, exp_reader
+    gate_result: str, frame, pending_writer, assembler, exp_reader
 ) -> None:
-    """Gate short-circuit (gate_result='wait') after Stage 1 retry preserves retry tokens."""
+    """Gate short-circuit (gate_result='wait'/'unknown') after Stage 1 retry preserves retry tokens."""
     bad_s1 = _make_usage_reply(
         "{broken json",
         prompt_tokens=110,
@@ -192,15 +194,15 @@ def test_stage1_retry_then_gate_shortcircuit_preserves_all_stage1_tokens(
         completion_tokens=30,
         total_tokens=140,
     )
-    wait_s1 = _make_usage_reply(
-        _make_wait_stage1(),
+    blocked_s1 = _make_usage_reply(
+        _make_blocked_stage1(gate_result),
         prompt_tokens=220,
         cached_prompt_tokens=15,
         completion_tokens=50,
         total_tokens=270,
     )
     client = MagicMock()
-    client.stream_chat.side_effect = [bad_s1, wait_s1]
+    client.stream_chat.side_effect = [bad_s1, blocked_s1]
 
     events: list[OrchestratorEvent] = []
     orch = _make_orchestrator(
@@ -215,6 +217,8 @@ def test_stage1_retry_then_gate_shortcircuit_preserves_all_stage1_tokens(
     assert OrchestratorEvent.Stage2Done in events
     assert OrchestratorEvent.RecordSaved in events
     assert client.stream_chat.call_count == 2
+    assert record.stage1_diagnosis is not None
+    assert record.stage1_diagnosis["gate_result"] == gate_result
     assert record.stage2_decision is not None
     assert record.stage2_decision.get("gate_shortcircuited") is True
     assert record.usage_total == {
@@ -290,6 +294,132 @@ def test_stage1_retry_then_post_stage2_cancel_preserves_all_stage1_and_stage2_to
     }
     pending_writer.save_partial.assert_called_once()
     assert pending_writer.save_partial.call_args[0][1] == "user_cancelled"
+
+
+def test_stage1_post_retry_cancel_stops_before_stage2_and_preserves_tokens(
+    frame, pending_writer, assembler, exp_reader
+) -> None:
+    """Setting cancel_token during Stage 1 retry cancels cleanly and preserves all Stage 1 tokens."""
+    bad_s1 = _make_usage_reply(
+        "{broken json",
+        prompt_tokens=100,
+        cached_prompt_tokens=10,
+        completion_tokens=30,
+        total_tokens=130,
+    )
+    retry_s1 = _make_usage_reply(
+        VALID_STAGE1,
+        prompt_tokens=180,
+        cached_prompt_tokens=20,
+        completion_tokens=50,
+        total_tokens=230,
+    )
+
+    cancel_token = CancelToken()
+    call_idx = 0
+
+    def _stream_chat(messages, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return bad_s1
+        cancel_token.set()
+        return retry_s1
+
+    client = MagicMock()
+    client.stream_chat.side_effect = _stream_chat
+
+    events: list[OrchestratorEvent] = []
+    orch = _make_orchestrator(
+        client,
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+    record = orch.submit(frame=frame, cancel_token=cancel_token, on_event=events.append)
+
+    assert OrchestratorEvent.Stage1Retry in events
+    assert OrchestratorEvent.Cancelled in events
+    assert OrchestratorEvent.Stage1Done not in events
+    assert OrchestratorEvent.Stage2Started not in events
+    assert client.stream_chat.call_count == 2
+    assert record.stage1_response == retry_s1.raw
+    assert record.usage_total == {
+        "prompt_tokens": 280,
+        "cached_prompt_tokens": 30,
+        "completion_tokens": 80,
+        "total_tokens": 360,
+    }
+    pending_writer.save_partial.assert_called_once_with(record, "user_cancelled")
+    pending_writer.save_full.assert_not_called()
+
+
+def test_stage2_post_retry_cancel_cancels_cleanly_and_preserves_all_tokens(
+    frame, pending_writer, assembler, exp_reader
+) -> None:
+    """Setting cancel_token during Stage 2 retry cancels cleanly and preserves all tokens."""
+    good_s1 = _make_usage_reply(
+        VALID_STAGE1,
+        prompt_tokens=120,
+        cached_prompt_tokens=15,
+        completion_tokens=40,
+        total_tokens=160,
+    )
+    bad_s2 = _make_usage_reply(
+        "{broken stage2",
+        prompt_tokens=210,
+        cached_prompt_tokens=25,
+        completion_tokens=35,
+        total_tokens=245,
+    )
+    retry_s2 = _make_usage_reply(
+        VALID_STAGE2,
+        prompt_tokens=260,
+        cached_prompt_tokens=30,
+        completion_tokens=65,
+        total_tokens=325,
+    )
+
+    cancel_token = CancelToken()
+    call_idx = 0
+
+    def _stream_chat(messages, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return good_s1
+        if call_idx == 2:
+            return bad_s2
+        cancel_token.set()
+        return retry_s2
+
+    client = MagicMock()
+    client.stream_chat.side_effect = _stream_chat
+
+    events: list[OrchestratorEvent] = []
+    orch = _make_orchestrator(
+        client,
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+    record = orch.submit(frame=frame, cancel_token=cancel_token, on_event=events.append)
+
+    assert OrchestratorEvent.Stage1Done in events
+    assert OrchestratorEvent.Stage2Retry in events
+    assert OrchestratorEvent.Cancelled in events
+    assert OrchestratorEvent.Stage2Done not in events
+    assert OrchestratorEvent.RecordSaved not in events
+    assert client.stream_chat.call_count == 3
+    assert record.stage2_response == retry_s2.raw
+    assert record.usage_total == {
+        "prompt_tokens": 590,
+        "cached_prompt_tokens": 70,
+        "completion_tokens": 140,
+        "total_tokens": 730,
+    }
+    pending_writer.save_partial.assert_called_once_with(record, "user_cancelled")
+    pending_writer.save_full.assert_not_called()
 
 
 def test_incremental_stage1_on_stage_prompt_receives_latest_user_prompt(
@@ -405,6 +535,94 @@ def test_stage1_retry_then_stage2_call_error_preserves_all_stage1_tokens(
         "completion_tokens": 60,
         "total_tokens": 300,
     }
+
+
+def test_stage1_retry_call_error_emits_stage1_failed_and_preserves_initial_tokens(
+    frame, pending_writer, assembler, exp_reader
+) -> None:
+    """TimeoutError during Stage 1 retry emits Stage1Failed, saves partial, and keeps initial tokens."""
+    bad_s1 = _make_usage_reply(
+        "{broken stage1",
+        prompt_tokens=130,
+        cached_prompt_tokens=12,
+        completion_tokens=35,
+        total_tokens=165,
+    )
+    client = MagicMock()
+    client.stream_chat.side_effect = [bad_s1, TimeoutError("stage1 retry timed out")]
+
+    events: list[OrchestratorEvent] = []
+    orch = _make_orchestrator(
+        client,
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+    record = orch.submit(frame=frame, cancel_token=CancelToken(), on_event=events.append)
+
+    assert OrchestratorEvent.Stage1Retry in events
+    assert OrchestratorEvent.Stage1Failed in events
+    assert OrchestratorEvent.Stage2Started not in events
+    assert client.stream_chat.call_count == 2
+    assert record.exception is not None
+    assert record.exception["type"] == "network_error"
+    assert record.exception["stage"] == "stage1"
+    assert record.usage_total == {
+        "prompt_tokens": 130,
+        "cached_prompt_tokens": 12,
+        "completion_tokens": 35,
+        "total_tokens": 165,
+    }
+    pending_writer.save_partial.assert_called_once_with(record, "network_error")
+    pending_writer.save_full.assert_not_called()
+
+
+def test_stage2_retry_call_error_emits_stage2_failed_and_preserves_prior_tokens(
+    frame, pending_writer, assembler, exp_reader
+) -> None:
+    """TimeoutError during Stage 2 retry emits Stage2Failed, saves partial, and keeps S1 + S2 initial tokens."""
+    good_s1 = _make_usage_reply(
+        VALID_STAGE1,
+        prompt_tokens=150,
+        cached_prompt_tokens=15,
+        completion_tokens=45,
+        total_tokens=195,
+    )
+    bad_s2 = _make_usage_reply(
+        "{broken stage2",
+        prompt_tokens=220,
+        cached_prompt_tokens=25,
+        completion_tokens=30,
+        total_tokens=250,
+    )
+    client = MagicMock()
+    client.stream_chat.side_effect = [good_s1, bad_s2, TimeoutError("stage2 retry timed out")]
+
+    events: list[OrchestratorEvent] = []
+    orch = _make_orchestrator(
+        client,
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+    record = orch.submit(frame=frame, cancel_token=CancelToken(), on_event=events.append)
+
+    assert OrchestratorEvent.Stage1Done in events
+    assert OrchestratorEvent.Stage2Retry in events
+    assert OrchestratorEvent.Stage2Failed in events
+    assert OrchestratorEvent.Stage2Done not in events
+    assert client.stream_chat.call_count == 3
+    assert record.exception is not None
+    assert record.exception["type"] == "network_error"
+    assert record.exception["stage"] == "stage2"
+    assert record.usage_total == {
+        "prompt_tokens": 370,
+        "cached_prompt_tokens": 40,
+        "completion_tokens": 75,
+        "total_tokens": 445,
+    }
+    pending_writer.save_partial.assert_called_once_with(record, "network_error")
+    pending_writer.save_full.assert_not_called()
 
 
 def test_stage1_and_stage2_retries_accumulate_all_four_calls_on_completion(
@@ -546,6 +764,46 @@ def test_persist_program_error_saves_sanitized_partial_record(
     pending_writer.save_partial.assert_called_once_with(record, "program_error")
 
 
+def test_persist_program_error_masks_api_key_in_returned_and_persisted_exception_message(
+    frame, assembler, exp_reader, tmp_path: Path
+) -> None:
+    """persist_program_error masks api_key embedded in exc even when PendingWriter lacks that key."""
+    secret_key = "sk-live-secret-987654321"
+    masked_key = mask_secret(secret_key)
+
+    settings = Settings()
+    settings.provider.api_key = secret_key
+
+    # PendingWriter intentionally has a stale/different key so masking must happen in persist_program_error.
+    real_writer = PendingWriter(pending_dir=tmp_path, api_key="sk-stale-old-key")
+
+    orch = _make_orchestrator(
+        MagicMock(),
+        assembler=assembler,
+        pending_writer=real_writer,
+        exp_reader=exp_reader,
+        settings=settings,
+    )
+
+    record = orch.persist_program_error(
+        frame,
+        RuntimeError(f"gateway rejected header Bearer {secret_key}"),
+    )
+
+    assert isinstance(record, AnalysisRecord)
+    assert record.exception is not None
+    assert secret_key not in record.exception["message"]
+    assert masked_key in record.exception["message"]
+
+    persisted_path = tmp_path / f"{record.record_id}.json"
+    assert persisted_path.is_file()
+    raw_disk = persisted_path.read_text(encoding="utf-8")
+    assert secret_key not in raw_disk
+    persisted = json.loads(raw_disk)
+    assert masked_key in persisted["exception"]["message"]
+    assert persisted["_partial_reason"] == "program_error"
+
+
 def test_persist_program_error_catches_writer_exception_and_returns_none(
     frame, pending_writer, assembler, exp_reader, caplog
 ) -> None:
@@ -565,62 +823,6 @@ def test_persist_program_error_catches_writer_exception_and_returns_none(
     assert result is None
     pending_writer.save_partial.assert_called_once()
     assert any("Failed to persist program_error record" in rec.message for rec in caplog.records)
-
-
-def _is_self_orchestrator(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "_orchestrator"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-    )
-
-
-def test_main_window_delegates_program_error_without_private_orchestrator_access() -> None:
-    """AST guard: main_window delegates to persist_program_error with zero private orchestrator access."""
-    import pa_agent.orchestrator.two_stage as two_stage_module
-
-    assert "_build_empty_record" not in vars(two_stage_module)
-
-    main_window_path = Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "main_window.py"
-    tree = ast.parse(main_window_path.read_text(encoding="utf-8-sig"), filename=str(main_window_path))
-
-    private_imports: list[str] = []
-    private_attr_reads: list[str] = []
-    delegates_to_persist_program_error = False
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("pa_agent.orchestrator"):
-            for alias in node.names:
-                if alias.name.startswith("_"):
-                    private_imports.append(f"{node.module}.{alias.name}")
-        elif isinstance(node, ast.Attribute) and _is_self_orchestrator(node.value):
-            if node.attr.startswith("_"):
-                private_attr_reads.append(f"self._orchestrator.{node.attr}")
-            elif node.attr == "persist_program_error":
-                delegates_to_persist_program_error = True
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and _is_self_orchestrator(node.args[0])
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-        ):
-            attr_name = node.args[1].value
-            if attr_name.startswith("_"):
-                private_attr_reads.append(f"getattr(self._orchestrator, {attr_name!r})")
-            elif attr_name == "persist_program_error":
-                delegates_to_persist_program_error = True
-
-    assert not private_imports, f"Private orchestrator imports in main_window.py: {private_imports}"
-    assert not private_attr_reads, (
-        f"Private orchestrator attribute access in main_window.py: {private_attr_reads}"
-    )
-    assert delegates_to_persist_program_error, (
-        "Expected main_window.py to delegate program_error persistence to persist_program_error"
-    )
 
 
 

@@ -31,12 +31,14 @@ if TYPE_CHECKING:
     from pa_agent.records.experience_reader import ExperienceReader
     from pa_agent.records.pending_writer import PendingWriter
 
-from pa_agent.ai.adjudicator import Stage1Request, Stage2Request, StageAdjudicator
+from pa_agent.ai.adjudicator import Stage1Request, Stage2Request, StageAdjudicator, StageName
+from pa_agent.config.settings import ReasoningEffort
 from pa_agent.data.base import KlineFrame
 from pa_agent.orchestrator._stage_runner import (
     StageRunAccepted,
     StageRunCallError,
     StageRunCancelled,
+    StageRunContext,
     StageRunRejected,
     StageSpec,
     accumulate_usage_calls,
@@ -45,6 +47,7 @@ from pa_agent.orchestrator._stage_runner import (
     run_stage,
 )
 from pa_agent.records.schema import AnalysisRecord
+from pa_agent.util.mask_secret import mask_secret
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
 
 logger = logging.getLogger(__name__)
@@ -103,7 +106,7 @@ class TwoStageOrchestrator:
         on_stage1_content: Callable[[str], None] | None = None,
         on_stage2_reasoning: Callable[[str], None] | None = None,
         on_stage2_content: Callable[[str], None] | None = None,
-        on_stage_prompt: Callable[[str, str, str], None] | None = None,
+        on_stage_prompt: Callable[[StageName, str, str], None] | None = None,
         on_stage2_files: Callable[[list[str]], None] | None = None,
         previous_record: AnalysisRecord | None = None,
         incremental_new_bar_count: int | None = None,
@@ -184,22 +187,7 @@ class TwoStageOrchestrator:
             prev_s1 = previous_record.stage1_diagnosis
 
         thinking, effort = self._thinking_params()
-        stage1_spec = StageSpec(
-            stage="stage1",
-            retry_event=OrchestratorEvent.Stage1Retry,
-            failed_event=OrchestratorEvent.Stage1Failed,
-            on_reasoning=on_stage1_reasoning,
-            on_content=on_stage1_content,
-            on_stage_prompt=on_stage_prompt,
-        )
-        stage1_outcome = run_stage(
-            spec=stage1_spec,
-            messages=messages_s1,
-            request=Stage1Request(
-                kline_frame=frame,
-                incremental_new_bar_count=inc_count,
-                previous_stage1=prev_s1,
-            ),
+        stage_ctx = StageRunContext(
             client=self._client,
             adjudicator=self._adjudicator,
             cancel_token=cancel_token,
@@ -207,6 +195,27 @@ class TwoStageOrchestrator:
             thinking=thinking,
             reasoning_effort=effort,
             settings=self._settings,
+        )
+        stage1_spec = StageSpec(
+            stage="stage1",
+            log_title="Stage 1",
+            messages_field="stage1_messages",
+            response_field="stage1_response",
+            retry_event=OrchestratorEvent.Stage1Retry,
+            failed_event=OrchestratorEvent.Stage1Failed,
+            on_reasoning=on_stage1_reasoning,
+            on_content=on_stage1_content,
+            on_stage_prompt=on_stage_prompt,
+        )
+        stage1_outcome = run_stage(
+            stage_ctx,
+            stage1_spec,
+            messages_s1,
+            Stage1Request(
+                kline_frame=frame,
+                incremental_new_bar_count=inc_count,
+                previous_stage1=prev_s1,
+            ),
         )
         usage_calls.extend(stage1_outcome.usage_calls)
 
@@ -322,6 +331,9 @@ class TwoStageOrchestrator:
 
         stage2_spec = StageSpec(
             stage="stage2",
+            log_title="Stage 2",
+            messages_field="stage2_messages",
+            response_field="stage2_response",
             retry_event=OrchestratorEvent.Stage2Retry,
             failed_event=OrchestratorEvent.Stage2Failed,
             on_reasoning=on_stage2_reasoning,
@@ -329,9 +341,10 @@ class TwoStageOrchestrator:
             on_stage_prompt=on_stage_prompt,
         )
         stage2_outcome = run_stage(
-            spec=stage2_spec,
-            messages=messages_s2,
-            request=Stage2Request(
+            stage_ctx,
+            stage2_spec,
+            messages_s2,
+            Stage2Request(
                 stage1_diagnosis=stage1_json,
                 kline_frame=frame,
                 decision_stance=record.meta.decision_stance,
@@ -339,13 +352,6 @@ class TwoStageOrchestrator:
                 previous_record=previous_record,
                 structure_flip_cooldown_bars=flip_cooldown,
             ),
-            client=self._client,
-            adjudicator=self._adjudicator,
-            cancel_token=cancel_token,
-            on_event=on_event,
-            thinking=thinking,
-            reasoning_effort=effort,
-            settings=self._settings,
         )
         usage_calls.extend(stage2_outcome.usage_calls)
 
@@ -393,12 +399,16 @@ class TwoStageOrchestrator:
         """
         try:
             record = build_initial_record(frame, self._settings)
+            message = str(exc)
+            api_key = str(getattr(getattr(self._settings, "provider", None), "api_key", "") or "")
+            if api_key:
+                message = message.replace(api_key, mask_secret(api_key))
             record = record.model_copy(
                 update={
                     "exception": {
                         "type": "program_error",
                         "stage": "unknown",
-                        "message": str(exc),
+                        "message": message,
                     }
                 }
             )
@@ -410,7 +420,7 @@ class TwoStageOrchestrator:
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
-    def _thinking_params(self) -> tuple[bool, str]:
+    def _thinking_params(self) -> tuple[bool, ReasoningEffort]:
         """Return (thinking, reasoning_effort) from the configured provider."""
         p = getattr(self._settings, "provider", None)
         if p is None:
@@ -450,16 +460,14 @@ class TwoStageOrchestrator:
         on_event: Callable[[OrchestratorEvent], None],
     ) -> AnalysisRecord:
         """Persist a partial record and emit the terminal event for a non-accepted stage."""
-        msg_key = "stage1_messages" if spec.stage == "stage1" else "stage2_messages"
-        resp_key = "stage1_response" if spec.stage == "stage1" else "stage2_response"
         usage_total = accumulate_usage_calls(record.usage_total, usage_calls)
 
         if isinstance(outcome, StageRunCancelled):
             partial = record.model_copy(
                 update={
                     **update,
-                    msg_key: outcome.messages,
-                    resp_key: outcome.reply.raw,
+                    spec.messages_field: outcome.messages,
+                    spec.response_field: outcome.reply.raw,
                     "usage_total": usage_total,
                 }
             )
@@ -471,7 +479,7 @@ class TwoStageOrchestrator:
             partial = record.model_copy(
                 update={
                     **update,
-                    msg_key: outcome.messages,
+                    spec.messages_field: outcome.messages,
                     "usage_total": usage_total,
                     "exception": outcome.error_fields,
                 }
@@ -483,13 +491,13 @@ class TwoStageOrchestrator:
         partial = record.model_copy(
             update={
                 **update,
-                msg_key: outcome.messages,
-                resp_key: outcome.reply.raw if outcome.reply is not None else {},
+                spec.messages_field: outcome.messages,
+                spec.response_field: outcome.reply.raw if outcome.reply is not None else {},
                 "usage_total": usage_total,
-                "exception": outcome.outcome.to_record_exception(),
+                "exception": outcome.rejected.to_record_exception(),
             }
         )
-        self._pending_writer.save_partial(partial, outcome.outcome.partial_record_reason)
+        self._pending_writer.save_partial(partial, outcome.rejected.partial_record_reason)
         on_event(spec.failed_event)
         return partial
 

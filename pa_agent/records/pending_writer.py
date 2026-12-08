@@ -98,7 +98,7 @@ class PendingWriter:
     def append_followup(self, record_id: str, turn: FollowupTurn) -> None:
         """Append a single followup turn to the JSONL sidecar file.
 
-        ``record_id`` is the basename (without extension) of the record file,
+        ``record_id`` is the canonical Record ID of the analysis record,
         e.g. ``"2026-05-18_14-00-13_XAUUSD_1h"``.
         """
         path = self._pending_dir / f"{record_id}.followups.jsonl"

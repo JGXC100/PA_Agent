@@ -153,14 +153,14 @@ class _AnalysisWorker(QThread):
         self._incremental_new_bar_count = incremental_new_bar_count
 
     def _persist_program_error_record(self, exc: Exception) -> Any:
-        """Write a minimal failed record to pending when submit() raises unexpectedly."""
+        """Delegate unexpected-error persistence to the orchestrator seam."""
+        persist = getattr(self._orchestrator, "persist_program_error", None)
+        if not callable(persist):
+            return None
         try:
-            persist = getattr(self._orchestrator, "persist_program_error", None)
-            if not callable(persist):
-                return None
             return persist(self._frame, exc)
-        except Exception as save_exc:  # noqa: BLE001
-            logger.warning("Failed to persist program_error record: %s", save_exc)
+        except Exception:  # noqa: BLE001
+            logger.debug("Orchestrator persist_program_error raised unexpectedly", exc_info=True)
             return None
 
     def run(self) -> None:
