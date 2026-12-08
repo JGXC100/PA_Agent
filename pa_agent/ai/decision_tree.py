@@ -1,12 +1,15 @@
 """Binary decision tree loader and trace helpers (方案 A)."""
 from __future__ import annotations
 
+import logging
 import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from pa_agent.config.paths import PROMPT_DIR
+
+logger = logging.getLogger(__name__)
 
 _BINARY_DECISION_FILE = "二元决策.txt"
 
@@ -228,14 +231,97 @@ def load_decision_tree(path: Path | None = None) -> dict[str, Any]:
     }
 
 
+_BAR_RANGE_ALIASES = frozenset({"全局", "全图", "整体", "全部", "all"})
+_PENDING_BAR_RANGE_VALUES = frozenset(
+    {
+        "pending",
+        "tbd",
+        "n/a",
+        "na",
+        "等待触发",
+        "待触发",
+        "未触发",
+        "尚无",
+        "等待",
+    }
+)
+
+
+def _cap_bar_seq(seq: int, max_seq: int | None) -> int:
+    if max_seq is not None and max_seq >= 1:
+        return max(1, min(seq, max_seq))
+    return seq
+
+
+def _comma_separated_bar_range(compact: str) -> str | None:
+    """Turn K7,K1 or K1、K7 into K7-K1 when two or more K refs are comma/顿号-separated."""
+    if "," not in compact and "、" not in compact:
+        return None
+    parts = re.split(r"[,，、]", compact)
+    seqs: list[int] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        m = _SINGLE_BAR_RE.match(part)
+        if m:
+            seqs.append(int(m.group(1)))
+    if len(seqs) < 2:
+        return None
+    older, newer = max(seqs), min(seqs)
+    return f"K{older}" if older == newer else f"K{older}-K{newer}"
+
+
+def fix_bar_range_string(text: str, *, default_max_seq: int | None = None) -> str:
+    """Canonicalize bar_range: order, aliases, spacing."""
+    raw = str(text).strip()
+    if not raw:
+        return ""
+
+    if raw.lower() in _PENDING_BAR_RANGE_VALUES:
+        return ""
+
+    if raw in _BAR_RANGE_ALIASES or raw.lower() in {"global", "all"}:
+        if default_max_seq and default_max_seq > 1:
+            return f"K{default_max_seq}-K1"
+        return "不适用"
+
+    compact = raw.upper().replace(" ", "")
+    comma_range = _comma_separated_bar_range(compact)
+    if comma_range:
+        compact = comma_range.replace(" ", "")
+    m = _BAR_RANGE_RE.match(compact)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a == b:
+            capped = _cap_bar_seq(a, default_max_seq)
+            return f"K{capped}"
+        if a < b:
+            logger.debug(
+                "bar_range=%r has reversed order (K%d before K%d); "
+                "K1=newest, K{N}=older. Auto-fixing to K%d-K%d.",
+                text, a, b, b, a,
+            )
+            a, b = b, a
+        a = _cap_bar_seq(a, default_max_seq)
+        b = _cap_bar_seq(b, default_max_seq)
+        if a == b:
+            return f"K{a}"
+        return f"K{a}-K{b}"
+
+    single = _SINGLE_BAR_RE.match(compact)
+    if single:
+        return f"K{_cap_bar_seq(int(single.group(1)), default_max_seq)}"
+
+    return raw
+
+
 def normalize_bar_range(item: dict[str, Any], *, default_max_seq: int | None = None) -> str:
     """Return display token like ``K50-K1`` or ``K1`` from a trace item.
 
     When *default_max_seq* is provided, K0 references (unclosed bar) are
     automatically capped to K1 so that downstream validators see valid seqs.
     """
-    from pa_agent.ai.trace_normalize import fix_bar_range_string
-
     raw = item.get("bar_range")
     if raw is not None and str(raw).strip():
         return fix_bar_range_string(str(raw), default_max_seq=default_max_seq)
