@@ -5,14 +5,32 @@ from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
 from pa_agent.util.trade_metrics import validate_take_profit_2_geometry
 
 
-def test_single_target_exception_is_explicit_and_primary_remains_strict():
-    d = {"order_direction": "做多", "entry_price": 100, "stop_loss_price": 98,
-         "take_profit_price": 104, "take_profit_price_2": 104,
-         "target_2_source": "same_as_target_1_compatibility"}
-    assert validate_take_profit_2_geometry(d)
-    assert not validate_take_profit_2_geometry(d, allow_single_target=True)
-    d["stop_loss_price"] = 101
-    assert validate_take_profit_2_geometry(d, allow_single_target=True)
+def test_tp2_geometry_is_always_strict_without_allow_single_target():
+    import inspect
+    from pa_agent.util.trade_metrics import validate_order_trade_metrics
+
+    assert "allow_single_target" not in inspect.signature(validate_take_profit_2_geometry).parameters
+    assert "allow_single_target" not in inspect.signature(validate_order_trade_metrics).parameters
+
+    same_tp = {
+        "order_direction": "做多",
+        "entry_price": 100,
+        "stop_loss_price": 98,
+        "take_profit_price": 104,
+        "take_profit_price_2": 104,
+        "target_2_source": "same_as_target_1_compatibility",
+    }
+    assert validate_take_profit_2_geometry(same_tp)
+
+    missing_tp2 = {
+        "order_direction": "做多",
+        "entry_price": 100,
+        "stop_loss_price": 98,
+        "take_profit_price": 104,
+    }
+    assert validate_take_profit_2_geometry(missing_tp2)
+    assert "take_profit_price_2" not in missing_tp2
+    assert "target_2_source" not in missing_tp2
 
 
 def test_decision_display_has_no_lite_reconcile_or_min_rr_helpers():
@@ -108,25 +126,61 @@ def test_pure_entry_instruction_still_gets_placeholder():
     assert "该历史记录未保留具体调整原因" in shown["reasoning"]
 
 
-def test_compact_decision_details_and_no_fabricated_default_score():
+def test_decision_panel_renders_legacy_local_rules_record_without_lite_bypass():
     from PyQt6.QtWidgets import QApplication
     from pa_agent.gui.decision_panel import DecisionPanel
+
     app = QApplication.instance() or QApplication([])
     panel = DecisionPanel()
-    data = {"trace_source": "local_rules", "order_type": "不下单", "reasoning": "当前不下单，等待确认。",
-        "diagnosis_confidence": 50, "trade_confidence": 50,
-        "diagnosis_confidence_reasoning": "本地规则示意（非模型推理，非逐节点验证）",
-        "model_decision": {"reasoning": "模型原文"}}
-    panel.set_decision(data)
-    assert panel._diag_conf_bar.isHidden()
-    assert panel._trade_conf_inline_label.isHidden()
-    assert panel._analysis_details.body.isHidden()
-    panel._analysis_details.button.click()
-    assert not panel._analysis_details.body.isHidden()
-    assert "未经统计校准" in panel._analysis_details.body.text()
-    assert "模型原文" in panel._analysis_details.body.text()
+    # Legacy no-order record renders without crashing
+    panel.set_decision({
+        "trace_source": "local_rules",
+        "order_type": "不下单",
+        "reasoning": "当前不下单，等待确认。",
+        "diagnosis_confidence": 50,
+        "trade_confidence": 50,
+    })
+    assert panel._conclusion_label.text() == "不下单"
+
+    # Legacy order record still runs RR / trader-equation checks (no lite bypass)
+    panel.set_decision({
+        "trace_source": "local_rules",
+        "order_type": "限价单",
+        "order_direction": "做多",
+        "entry_price": 100.0,
+        "stop_loss_price": 98.0,
+        "take_profit_price": 101.0,
+        "take_profit_price_2": 102.0,
+        "estimated_win_rate": 40,
+        "reasoning": "历史记录",
+    })
+    assert "方程不通过" in panel._rr_inline_label.text()
+    assert "#f85149" in panel._rr_inline_label.styleSheet()
     panel.clear()
-    assert panel._analysis_details.isHidden()
+    panel.close()
+    app.processEvents()
+
+
+def test_future_trend_panel_renders_legacy_local_rules_without_synthesizing_probs():
+    from PyQt6.QtWidgets import QApplication
+    from pa_agent.gui.future_trend_panel import FutureTrendPanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = FutureTrendPanel()
+    legacy = {
+        "trace_source": "local_rules",
+        "next_bar_prediction": {"direction": "bullish", "reasoning": "旧记录下一根"},
+        "next_cycle_prediction": {"direction": "bullish", "reasoning": "旧记录周期"},
+    }
+    before = copy.deepcopy(legacy)
+    panel.set_prediction(legacy)
+    assert legacy == before
+    # No fabricated local_cycle_forecast percentages or lite-only banner
+    assert all("%" not in lbl.text() for lbl in panel._chip_labels)
+    assert panel._chip_labels[0].text() == "—"
+    assert panel._bar_direction_label.text() == "—"
+    assert panel._cycle_reasoning_edit.toPlainText() == "旧记录周期"
+    panel.clear()
     panel.close()
     app.processEvents()
 

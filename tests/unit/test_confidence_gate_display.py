@@ -30,12 +30,11 @@ def _panel():
     return DecisionPanel()
 
 
-def test_lite_route_ignores_confidence_threshold(qapp):
+def test_legacy_local_rules_record_obeys_confidence_threshold(qapp):
     p = _panel()
     p.set_decision(dict(PLAN, trace_source="local_rules"), confidence_threshold=50)
-    assert "不下单" not in p._conclusion_label.text()
-    assert "限价单" in p._conclusion_label.text()
-    assert "置信度" not in p._reasoning_edit.toPlainText()
+    assert "不下单" in p._conclusion_label.text()
+    assert "置信度 48 低于阈值 50" in p._reasoning_edit.toPlainText()
     p.close()
 
 
