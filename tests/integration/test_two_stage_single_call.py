@@ -176,3 +176,96 @@ def test_call_failure_summary_masks_the_api_key(
     assert key not in record.exception["error_summary"]
     assert key not in record.exception["message"]
     assert key[-4:] in record.exception["error_summary"]
+
+
+@pytest.mark.parametrize(("error", "kind", "status", "provider_text"), CALL_FAILURES)
+def test_stage2_call_failure_ends_analysis_without_retry(
+    error, kind, status, provider_text,
+    frame, pending_writer, assembler, exp_reader, config_dir,
+):
+    settings = _settings()
+    before = settings.model_dump()
+    client = MagicMock()
+    client.stream_chat.side_effect = [make_reply(VALID_STAGE1), error]
+    events: list[OrchestratorEvent] = []
+
+    record = _orchestrator(
+        client, settings,
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=events.append)
+
+    assert client.stream_chat.call_count == 2
+    assert OrchestratorEvent.Stage2Failed in events
+    assert record.stage1_diagnosis is not None
+    exc = record.exception
+    assert set(exc) == EXCEPTION_KEYS
+    assert exc["type"] == kind
+    assert exc["stage"] == "stage2"
+    assert exc["status_code"] == status
+    assert provider_text in exc["error_summary"]
+    client.update_provider.assert_not_called()
+    assert settings.model_dump() == before
+    assert list(config_dir.iterdir()) == []
+
+
+def _invalid_reply():
+    reply = make_reply({})
+    reply.content = "{not json"
+    reply.raw = {"content": reply.content}
+    return reply
+
+
+@pytest.mark.parametrize("stage", ["stage1", "stage2"])
+def test_validation_retry_goes_to_same_client_and_its_failure_ends_analysis(
+    stage, frame, pending_writer, assembler, exp_reader, config_dir
+):
+    settings = _settings()
+    settings.validation.retry_enabled = True
+    settings.validation.retry_max = 3
+    settings.validation.retry_stage2 = True
+    before = settings.model_dump()
+    retry_error = httpx.ReadError("connection reset during retry")
+    client = MagicMock()
+    if stage == "stage1":
+        client.stream_chat.side_effect = [_invalid_reply(), retry_error]
+    else:
+        client.stream_chat.side_effect = [make_reply(VALID_STAGE1), _invalid_reply(), retry_error]
+    events: list[OrchestratorEvent] = []
+
+    record = _orchestrator(
+        client, settings,
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=events.append)
+
+    retry_event = (
+        OrchestratorEvent.Stage1Retry if stage == "stage1" else OrchestratorEvent.Stage2Retry
+    )
+    assert events.count(retry_event) == 1
+    assert client.stream_chat.call_count == (2 if stage == "stage1" else 3)
+    assert record.exception["type"] == "network_error"
+    assert record.exception["stage"] == stage
+    assert "connection reset during retry" in record.exception["error_summary"]
+    client.update_provider.assert_not_called()
+    assert settings.model_dump() == before
+    assert list(config_dir.iterdir()) == []
+
+
+def test_small_model_uses_the_full_two_stage_prompts(
+    frame, pending_writer, assembler, exp_reader, config_dir
+):
+    """glm-4-flash used to get a lite prompt and a locally faked Stage 1."""
+    settings = _settings(model="glm-4-flash", base_url="https://open.bigmodel.cn/api/paas/v4")
+    client = MagicMock()
+    client.stream_chat.side_effect = [make_reply(VALID_STAGE1), make_reply(VALID_STAGE2)]
+
+    record = _orchestrator(
+        client, settings,
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=lambda _e: None)
+
+    assert record.exception is None
+    assert client.stream_chat.call_count == 2
+    assert client.stream_chat.call_args_list[0].args[0] == assembler.build_stage1.return_value
+    assert client.stream_chat.call_args_list[1].args[0] == (
+        assembler.build_stage2_continuation.return_value
+    )

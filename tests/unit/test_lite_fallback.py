@@ -16,7 +16,6 @@ from pa_agent.ai import lite_fallback
 from pa_agent.ai.llm_client import CancelledError
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.free_chat import FreeChatSession
-from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 from pa_agent.util.threading import CancelToken
 
@@ -238,76 +237,6 @@ class TestTryLiteStage:
 # ---------------------------------------------------------------------------
 # Wiring — two-stage pipeline
 # ---------------------------------------------------------------------------
-
-def _orchestrator(*, base_url: str = SENSENOVA, api_key: str = "sk-sn", exc: BaseException) -> TwoStageOrchestrator:
-    provider = AIProviderSettings(model="deepseek-flash", base_url=base_url, api_key=api_key)
-    settings = Settings()
-    settings.provider = provider
-    client = MagicMock()
-    client.stream_chat.side_effect = exc
-    return TwoStageOrchestrator(
-        client=client,
-        assembler=MagicMock(),
-        router=MagicMock(),
-        validator=MagicMock(),
-        pending_writer=MagicMock(),
-        exp_reader=MagicMock(),
-        settings=settings,
-    )
-
-
-class TestOrchestratorWiring:
-    def test_rate_limit_tries_the_spare_model_first(self, monkeypatch):
-        orch = _orchestrator(exc=RuntimeError("429 rate limit exceeded"))
-        spare_reply = MagicMock()
-        calls: list[dict] = []
-
-        def fake_try(messages, **kwargs):
-            calls.append(kwargs)
-            return spare_reply
-
-        monkeypatch.setattr("pa_agent.ai.lite_fallback.try_lite_stage", fake_try)
-
-        progress: list[str] = []
-        out = orch._stream_chat_resilient(
-            [{"role": "user", "content": "hi"}],
-            on_reasoning_token=None,
-            on_content_token=None,
-            cancel_token=CancelToken(),
-            thinking=True,
-            reasoning_effort="low",
-            stage_label="Stage 1",
-            on_progress=progress.append,
-        )
-
-        assert out is spare_reply
-        assert len(calls) == 1
-        assert calls[0]["base_url"] == SENSENOVA
-        assert calls[0]["api_key"] == "sk-sn"
-        # The stage's content callback is forwarded so progress can be shown.
-        assert "on_progress" in calls[0]
-
-    def test_non_rate_limit_error_skips_the_spare_model(self, monkeypatch):
-        orch = _orchestrator(exc=RuntimeError("connection refused"))
-        calls: list[dict] = []
-
-        def fake_try(messages, **kwargs):  # pragma: no cover - must not run
-            calls.append(kwargs)
-            return MagicMock()
-
-        monkeypatch.setattr("pa_agent.ai.lite_fallback.try_lite_stage", fake_try)
-
-        with pytest.raises(RuntimeError, match="connection refused"):
-            orch._stream_chat_resilient(
-                [{"role": "user", "content": "hi"}],
-                on_reasoning_token=None,
-                on_content_token=None,
-                cancel_token=CancelToken(),
-                thinking=True,
-                reasoning_effort="low",
-                stage_label="Stage 1",
-            )
-        assert calls == []
 
 
 # ---------------------------------------------------------------------------
