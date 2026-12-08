@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-PROVIDER_QUOTA_USER_MESSAGE = "OpenClaw 积分不足，请充值或更换 API"
+PROVIDER_QUOTA_USER_MESSAGE = "当前 API 额度不足，请充值或更换 API"
 
 _QUOTA_MARKERS: tuple[str, ...] = (
     "402",
@@ -19,7 +19,7 @@ _QUOTA_MARKERS: tuple[str, ...] = (
 
 
 def is_provider_quota_exhausted(text: str | None) -> bool:
-    """True when *text* looks like an OpenClaw / gateway 402 quota response."""
+    """True when *text* looks like a provider 402 quota / billing response."""
     raw = (text or "").strip()
     if not raw:
         return False

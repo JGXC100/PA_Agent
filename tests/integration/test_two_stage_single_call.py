@@ -269,3 +269,24 @@ def test_small_model_uses_the_full_two_stage_prompts(
     assert client.stream_chat.call_args_list[1].args[0] == (
         assembler.build_stage2_continuation.return_value
     )
+
+
+def test_quota_text_in_model_output_is_reported_as_generic_quota_error(
+    frame, pending_writer, assembler, exp_reader, config_dir
+):
+    client = MagicMock()
+    quota = make_reply({})
+    quota.content = "错误码: 402 积分已用完"
+    quota.raw = {"content": quota.content}
+    client.stream_chat.side_effect = [quota]
+
+    record = _orchestrator(
+        client, _settings(),
+        assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+    ).submit(frame=frame, cancel_token=CancelToken(), on_event=lambda _e: None)
+
+    assert client.stream_chat.call_count == 1
+    assert record.exception["type"] == "quota_exhausted"
+    assert record.exception["stage"] == "stage1"
+    assert "当前 API 额度不足" in record.exception["message"]
+    assert "OpenClaw" not in record.exception["message"]

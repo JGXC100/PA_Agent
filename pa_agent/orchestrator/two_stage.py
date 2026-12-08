@@ -208,7 +208,7 @@ def _validation_exception_fields(
 ) -> dict[str, Any]:
     """Exception fields for model output that failed validation."""
     return {
-        "type": "provider_error" if err.category == "e" else "validation_error",
+        "type": "quota_exhausted" if err.category == "e" else "validation_error",
         "stage": stage,
         "message": message,
         "category": err.category,
