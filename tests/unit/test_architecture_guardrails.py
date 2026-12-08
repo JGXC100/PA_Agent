@@ -24,6 +24,7 @@ BASELINE_DESELECTS = TESTS_DIR / "baseline_deselects.txt"
 DEEPENED_PACKAGES: tuple[str, ...] = (
     "pa_agent.ai.adjudicator",
     "pa_agent.ai.provider",
+    "pa_agent.orchestrator",
 )
 
 FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES: tuple[str, ...] = (
@@ -60,6 +61,53 @@ def _is_inside_package(module_name: str, package: str) -> bool:
     return module_name == package or module_name.startswith(f"{package}.")
 
 
+def _has_private_submodule_segment(module_name: str, package: str) -> bool:
+    if not module_name.startswith(f"{package}."):
+        return False
+    suffix = module_name[len(package) + 1 :]
+    return any(part.startswith("_") for part in suffix.split("."))
+
+
+def _find_private_seam_import_violations(
+    source: str,
+    rel_path: str,
+    caller_mod: str,
+) -> list[str]:
+    """Inspect a Python module for external imports bypassing deepened package seams."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                for pkg in DEEPENED_PACKAGES:
+                    if _is_inside_package(caller_mod, pkg):
+                        continue
+                    if _has_private_submodule_segment(alias.name, pkg):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports private submodule {alias.name}"
+                        )
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mod = node.module
+            for pkg in DEEPENED_PACKAGES:
+                if _is_inside_package(caller_mod, pkg):
+                    continue
+                if not _is_inside_package(mod, pkg):
+                    continue
+                if _has_private_submodule_segment(mod, pkg):
+                    violations.append(
+                        f"{rel_path}:{node.lineno} imports from private submodule {mod}"
+                    )
+                else:
+                    for alias in node.names:
+                        if alias.name.startswith("_"):
+                            violations.append(
+                                f"{rel_path}:{node.lineno} imports private symbol "
+                                f"{mod}.{alias.name}"
+                            )
+    return violations
+
+
 def test_no_private_imports_across_deepened_package_seams() -> None:
     """Tests and external pa_agent modules must use deepened packages' public seams."""
     violations: list[str] = []
@@ -67,37 +115,52 @@ def test_no_private_imports_across_deepened_package_seams() -> None:
 
     for py_file in scan_files:
         caller_mod = _module_name_for_path(py_file)
-        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
-        rel_path = py_file.relative_to(REPO_ROOT)
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    for pkg in DEEPENED_PACKAGES:
-                        if _is_inside_package(caller_mod, pkg):
-                            continue
-                        if alias.name.startswith(f"{pkg}._"):
-                            violations.append(
-                                f"{rel_path}:{node.lineno} imports private submodule {alias.name}"
-                            )
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                mod = node.module
-                for pkg in DEEPENED_PACKAGES:
-                    if _is_inside_package(caller_mod, pkg):
-                        continue
-                    if mod.startswith(f"{pkg}._"):
-                        violations.append(
-                            f"{rel_path}:{node.lineno} imports from private submodule {mod}"
-                        )
-                    elif mod == pkg:
-                        for alias in node.names:
-                            if alias.name.startswith("_"):
-                                violations.append(
-                                    f"{rel_path}:{node.lineno} imports private symbol "
-                                    f"{pkg}.{alias.name}"
-                                )
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+        source = py_file.read_text(encoding="utf-8-sig")
+        violations.extend(_find_private_seam_import_violations(source, rel_path, caller_mod))
 
     assert not violations, "Private seam imports detected:\n" + "\n".join(violations)
+
+
+def test_private_seam_guardrail_catches_orchestrator_private_imports_and_allows_public() -> None:
+    """Tightened guardrail catches private submodule & private symbol imports across submodules."""
+    assert "pa_agent.orchestrator" in DEEPENED_PACKAGES
+
+    for allowed in (
+        "from pa_agent.orchestrator.two_stage import TwoStageOrchestrator\n",
+        "from pa_agent.orchestrator import FreeChatSession, TwoStageOrchestrator\n",
+    ):
+        assert (
+            _find_private_seam_import_violations(
+                allowed,
+                "pa_agent/gui/main_window.py",
+                "pa_agent.gui.main_window",
+            )
+            == []
+        )
+
+    # Intra-package imports inside pa_agent.orchestrator remain allowed.
+    assert (
+        _find_private_seam_import_violations(
+            "from pa_agent.orchestrator._stage_runner import run_stage\n",
+            "pa_agent/orchestrator/two_stage.py",
+            "pa_agent.orchestrator.two_stage",
+        )
+        == []
+    )
+
+    for forbidden in (
+        "from pa_agent.orchestrator.two_stage import _build_empty_record\n",
+        "from pa_agent.orchestrator._stage_runner import run_stage\n",
+        "import pa_agent.orchestrator._stage_runner\n",
+        "from pa_agent.orchestrator import _stage_runner\n",
+    ):
+        found = _find_private_seam_import_violations(
+            forbidden,
+            "pa_agent/gui/main_window.py",
+            "pa_agent.gui.main_window",
+        )
+        assert found, f"Guardrail missed forbidden orchestrator import: {forbidden!r}"
 
 
 def test_deepened_packages_do_not_import_external_private_symbols() -> None:

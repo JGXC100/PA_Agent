@@ -5,8 +5,11 @@ injected fakes — never importing private orchestrator internals.
 """
 from __future__ import annotations
 
+import ast
 import copy
 import json
+import logging
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
@@ -496,4 +499,128 @@ def test_buffered_fallback_emits_only_when_provider_did_not_stream_tokens(
     assert "".join(s1_content) == s1_reply.content
     assert "".join(s2_reasoning) == "stage2 streamed reasoning"
     assert "".join(s2_content) == s2_reply.content
+
+
+def test_persist_program_error_saves_sanitized_partial_record(
+    frame, pending_writer, assembler, exp_reader
+) -> None:
+    """persist_program_error writes a sanitized program_error partial record via pending_writer."""
+    settings = Settings()
+    settings.provider.api_key = "sk-secret-key-should-not-leak"
+    settings.provider.base_url = "https://private.gateway.example/v1"
+    settings.provider.model = "secret-model-id"
+    settings.provider.thinking = True
+    settings.provider.reasoning_effort = "high"
+    settings.provider.context_window = 65536
+    settings.general.decision_stance = "aggressive"
+
+    orch = _make_orchestrator(
+        MagicMock(),
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+        settings=settings,
+    )
+
+    record = orch.persist_program_error(frame, RuntimeError("unexpected crash"))
+
+    assert isinstance(record, AnalysisRecord)
+    assert record.exception == {
+        "type": "program_error",
+        "stage": "unknown",
+        "message": "unexpected crash",
+    }
+    assert record.meta.symbol == frame.symbol
+    assert record.meta.timeframe == frame.timeframe
+    assert record.meta.bar_count == len(frame.bars)
+    assert record.meta.decision_stance == "aggressive"
+    assert record.meta.ai_provider == {
+        "thinking": True,
+        "reasoning_effort": "high",
+        "context_window": 65536,
+    }
+    assert "api_key" not in record.meta.ai_provider
+    assert "base_url" not in record.meta.ai_provider
+    assert "model" not in record.meta.ai_provider
+    assert "sk-secret-key-should-not-leak" not in json.dumps(record.model_dump())
+    pending_writer.save_partial.assert_called_once_with(record, "program_error")
+
+
+def test_persist_program_error_catches_writer_exception_and_returns_none(
+    frame, pending_writer, assembler, exp_reader, caplog
+) -> None:
+    """persist_program_error logs a warning and returns None when save_partial raises."""
+    pending_writer.save_partial.side_effect = OSError("disk full")
+
+    orch = _make_orchestrator(
+        MagicMock(),
+        assembler=assembler,
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="pa_agent.orchestrator.two_stage"):
+        result = orch.persist_program_error(frame, RuntimeError("boom"))
+
+    assert result is None
+    pending_writer.save_partial.assert_called_once()
+    assert any("Failed to persist program_error record" in rec.message for rec in caplog.records)
+
+
+def _is_self_orchestrator(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "_orchestrator"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def test_main_window_delegates_program_error_without_private_orchestrator_access() -> None:
+    """AST guard: main_window delegates to persist_program_error with zero private orchestrator access."""
+    import pa_agent.orchestrator.two_stage as two_stage_module
+
+    assert "_build_empty_record" not in vars(two_stage_module)
+
+    main_window_path = Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "main_window.py"
+    tree = ast.parse(main_window_path.read_text(encoding="utf-8-sig"), filename=str(main_window_path))
+
+    private_imports: list[str] = []
+    private_attr_reads: list[str] = []
+    delegates_to_persist_program_error = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("pa_agent.orchestrator"):
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    private_imports.append(f"{node.module}.{alias.name}")
+        elif isinstance(node, ast.Attribute) and _is_self_orchestrator(node.value):
+            if node.attr.startswith("_"):
+                private_attr_reads.append(f"self._orchestrator.{node.attr}")
+            elif node.attr == "persist_program_error":
+                delegates_to_persist_program_error = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and _is_self_orchestrator(node.args[0])
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            attr_name = node.args[1].value
+            if attr_name.startswith("_"):
+                private_attr_reads.append(f"getattr(self._orchestrator, {attr_name!r})")
+            elif attr_name == "persist_program_error":
+                delegates_to_persist_program_error = True
+
+    assert not private_imports, f"Private orchestrator imports in main_window.py: {private_imports}"
+    assert not private_attr_reads, (
+        f"Private orchestrator attribute access in main_window.py: {private_attr_reads}"
+    )
+    assert delegates_to_persist_program_error, (
+        "Expected main_window.py to delegate program_error persistence to persist_program_error"
+    )
+
+
 

@@ -155,24 +155,10 @@ class _AnalysisWorker(QThread):
     def _persist_program_error_record(self, exc: Exception) -> Any:
         """Write a minimal failed record to pending when submit() raises unexpectedly."""
         try:
-            from pa_agent.orchestrator.two_stage import _build_empty_record
-
-            settings = getattr(self._orchestrator, "_settings", None)
-            pending_writer = getattr(self._orchestrator, "_pending_writer", None)
-            if pending_writer is None:
+            persist = getattr(self._orchestrator, "persist_program_error", None)
+            if not callable(persist):
                 return None
-            record = _build_empty_record(self._frame, settings)
-            record = record.model_copy(
-                update={
-                    "exception": {
-                        "type": "program_error",
-                        "stage": "unknown",
-                        "message": str(exc),
-                    }
-                }
-            )
-            pending_writer.save_partial(record, "program_error")
-            return record
+            return persist(self._frame, exc)
         except Exception as save_exc:  # noqa: BLE001
             logger.warning("Failed to persist program_error record: %s", save_exc)
             return None
