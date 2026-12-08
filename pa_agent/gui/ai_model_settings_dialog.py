@@ -1,8 +1,6 @@
 """AI 模型设置对话框 — 只包含 AI 提供商相关字段."""
 from __future__ import annotations
 
-from typing import Any
-
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
@@ -67,14 +65,6 @@ class AIModelSettingsDialog(QDialog):
         api_key_row.addWidget(self._show_key_btn)
         form.addRow("API Key:", api_key_row)
 
-        # 备用链路 Key：由主通道类型决定是否显示。
-        self._glm_key_label = QLabel("GLM 备用 Key:")
-        self._glm_key_edit = QLineEdit()
-        self._glm_key_edit.setPlaceholderText("输入 GLM Key")
-        self._glm_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        form.addRow(self._glm_key_label, self._glm_key_edit)
-        self._base_url_edit.textChanged.connect(self._refresh_glm_key_row)
-
         self._thinking_check = QCheckBox("启用 Thinking")
         form.addRow("Thinking:", self._thinking_check)
 
@@ -118,8 +108,6 @@ class AIModelSettingsDialog(QDialog):
         self._model_edit.setText(p.model)
         self._base_url_edit.setText(p.base_url)
         self._api_key_edit.setText(p.api_key)
-        self._glm_key_edit.setText(str(getattr(p, "backup_glm_api_key", "") or ""))
-        self._refresh_glm_key_row()
         self._thinking_check.setChecked(p.thinking)
         idx = self._reasoning_effort_combo.findText(p.reasoning_effort)
         if idx >= 0:
@@ -142,32 +130,8 @@ class AIModelSettingsDialog(QDialog):
         p.thinking = self._thinking_check.isChecked()
         p.reasoning_effort = self._reasoning_effort_combo.currentText()  # type: ignore[assignment]
 
-        self._apply_glm_backup_key(p)
-
         save_settings(self._settings, SETTINGS_JSON_PATH)
         self.accept()
-
-    def _refresh_glm_key_row(self) -> None:
-        """备用 备用 Key 在主通道为 备用通道 或主网关时显示。"""
-        from pa_agent.ai.backup_channel import is_backup_eligible
-
-        visible = is_backup_eligible(self._base_url_edit.text().strip())
-        self._glm_key_label.setVisible(visible)
-        self._glm_key_edit.setVisible(visible)
-
-    def _apply_glm_backup_key(self, p: Any) -> None:
-        """保存 备用 Key，并同步维护 fallbacks 里的 备用模型 条目。"""
-        from pa_agent.ai.backup_channel import BACKUP_BASE_URL, BACKUP_MODEL, ensure_backup_fallback
-
-        p.backup_glm_api_key = self._glm_key_edit.text().strip()
-        if p.backup_glm_api_key:
-            ensure_backup_fallback(p)
-            return
-        p.fallbacks = [
-            fb for fb in (getattr(p, "fallbacks", None) or [])
-            if not (str(getattr(fb, "model", "")) == BACKUP_MODEL
-                    and str(getattr(fb, "base_url", "")) == BACKUP_BASE_URL)
-        ]
 
     # ── 辅助 ──────────────────────────────────────────────────────────────────
 
