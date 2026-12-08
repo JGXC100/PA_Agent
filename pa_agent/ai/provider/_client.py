@@ -6,7 +6,11 @@ import logging
 import time
 from typing import Any, Callable, TYPE_CHECKING
 
-from pa_agent.ai.provider._profile import ProviderProfile, resolve_provider_profile
+from pa_agent.ai.provider._profile import (
+    ProviderProfile,
+    normalize_reasoning_effort,
+    resolve_provider_profile,
+)
 from pa_agent.ai.provider._reasoning_cache import (
     ReasoningCache,
     accumulate_stream_tool_calls,
@@ -46,7 +50,7 @@ _PRACTICAL_UNLIMITED_THINKING_BUDGET = 384_000 - 1
 
 
 def _adaptive_output_effort(reasoning_effort: str | None) -> str:
-    key = (reasoning_effort or "medium").strip().lower()
+    key = normalize_reasoning_effort(reasoning_effort)
     return _EFFORT_TO_ADAPTIVE_OUTPUT.get(key, "medium")
 
 
@@ -65,21 +69,21 @@ def _thinking_enabled(extra_body: dict[str, Any], effort: str | None) -> bool:
 
 def _resolve_thinking_params(
     profile: ProviderProfile,
-    model: str,
     *,
     thinking: bool,
     reasoning_effort: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     """Build (extra_body, reasoning_effort) solely from the resolved ProviderProfile."""
     protocol = profile.thinking_protocol
+    normalized_effort = normalize_reasoning_effort(reasoning_effort)
 
     if protocol == "sensenova":
         if thinking:
-            return {"thinking": {"type": "enabled"}}, reasoning_effort or "medium"
+            return {"thinking": {"type": "enabled"}}, normalized_effort
         return {"thinking": {"type": "disabled"}}, None
 
     if protocol == "bai":
-        effort = _adaptive_output_effort(reasoning_effort)
+        effort = _adaptive_output_effort(normalized_effort)
         if effort == "max":
             effort = "high"
         if thinking:
@@ -94,7 +98,7 @@ def _resolve_thinking_params(
 
     if protocol == "ark":
         if thinking:
-            effort = _adaptive_output_effort(reasoning_effort)
+            effort = _adaptive_output_effort(normalized_effort)
             if effort == "max":
                 effort = "high"
             return {"thinking": {"type": "enabled"}}, effort
@@ -105,9 +109,9 @@ def _resolve_thinking_params(
             return (
                 {
                     "thinking": {"type": "adaptive"},
-                    "output_config": {"effort": _adaptive_output_effort(reasoning_effort)},
+                    "output_config": {"effort": _adaptive_output_effort(normalized_effort)},
                 },
-                reasoning_effort or "medium",
+                normalized_effort,
             )
         return {"thinking": {"type": "disabled"}}, None
 
@@ -123,7 +127,7 @@ def _resolve_thinking_params(
     if protocol == "mimo":
         return (
             {"chat_template_kwargs": {"enable_thinking": bool(thinking)}},
-            (reasoning_effort or "medium") if thinking else None,
+            normalized_effort if thinking else None,
         )
 
     if not thinking:
@@ -134,22 +138,22 @@ def _resolve_thinking_params(
     if protocol in ("packy_anthropic", "kkai_proxy"):
         return {"thinking": {"type": "enabled", "budget_tokens": budget}}, None
 
-    if profile.uses_claude_adaptive_thinking:
+    if protocol == "claude_adaptive":
         return (
             {
                 "thinking": {"type": "adaptive"},
-                "output_config": {"effort": _adaptive_output_effort(reasoning_effort)},
+                "output_config": {"effort": _adaptive_output_effort(normalized_effort)},
             },
-            reasoning_effort or "medium",
+            normalized_effort,
         )
 
-    if "claude" in (model or "").lower():
+    if protocol == "claude_budget":
         return (
             {"thinking": {"type": "enabled", "budget_tokens": budget}},
-            reasoning_effort or "medium",
+            normalized_effort,
         )
 
-    return {}, reasoning_effort or "medium"
+    return {}, normalized_effort
 
 
 @dataclass
@@ -317,7 +321,6 @@ class LLMClient:
         )
         thinking_extra, effort = _resolve_thinking_params(
             self._profile,
-            self._settings.model or "",
             thinking=want_thinking,
             reasoning_effort=raw_effort,
         )
@@ -330,7 +333,7 @@ class LLMClient:
         if self._mimo_cache is not None:
             api_messages = patch_messages_for_mimo(
                 api_messages,
-                model=self._settings.model or "",
+                profile=self._profile,
                 reasoning_cache=self._mimo_cache,
             )
 
@@ -418,12 +421,10 @@ class LLMClient:
         *,
         thinking: bool | None = None,
         reasoning_effort: str | None = None,
-        context_window: int | None = None,
         cancel_token: CancelToken | None = None,
         timeout_s: float = 600.0,
     ) -> AIReply:
         """Send messages to the configured provider and return a structured reply."""
-        del context_window
         if cancel_token is not None and cancel_token.is_set():
             raise CancelledError("Request cancelled before API call")
 

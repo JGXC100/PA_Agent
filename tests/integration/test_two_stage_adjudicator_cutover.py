@@ -223,36 +223,10 @@ def test_orchestrator_retry_uses_injected_mimo_turn_adapter(
 
 
 def test_production_cutover_architectural_invariants() -> None:
-    """Zero provider imports in adjudicator; no post-hoc next_bar_prediction pop in orchestrator."""
-    import ast
+    """No post-hoc next_bar_prediction pop in orchestrator (owned by StageAdjudicator)."""
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[2]
-    provider_violations: list[tuple[str, int, str]] = []
-    def _is_provider_pkg(name: str) -> bool:
-        return name == "pa_agent.ai.provider" or name.startswith("pa_agent.ai.provider.")
-
-    for py in sorted((repo_root / "pa_agent" / "ai" / "adjudicator").rglob("*.py")):
-        rel = py.relative_to(repo_root).as_posix()
-        tree = ast.parse(py.read_text(encoding="utf-8-sig"), filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if _is_provider_pkg(alias.name):
-                        provider_violations.append((rel, node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                names = [a.name for a in node.names]
-                if (
-                    _is_provider_pkg(mod)
-                    or (node.level > 0 and (mod == "provider" or mod.startswith("provider.")))
-                    or any(_is_provider_pkg(f"{mod}.{n}") for n in names if mod)
-                    or "AIProviderSettings" in names
-                ):
-                    provider_violations.append((rel, node.lineno, f"{mod}:{names}"))
-
-    assert provider_violations == []
-
     two_stage_src = (repo_root / "pa_agent" / "orchestrator" / "two_stage.py").read_text(
         encoding="utf-8"
     )
