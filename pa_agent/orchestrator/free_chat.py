@@ -100,7 +100,7 @@ class FreeChatSession:
 
     @property
     def record_id(self) -> str:
-        """The record basename used for the JSONL sidecar file."""
+        """The canonical Record ID used to correlate the JSONL sidecar file."""
         return self._record_id
 
     @staticmethod

@@ -50,7 +50,7 @@ class AnalysisRecord(BaseModel):
 
 
 def derive_record_id(record: AnalysisRecord) -> str:
-    """Derive the canonical Record ID stem for an AnalysisRecord.
+    """Derive the canonical Record ID for an AnalysisRecord.
 
     Formats ``record.meta.timestamp_local_ms`` in local time as
     ``YYYY-MM-DD_HH-MM-SS`` combined with ``meta.symbol`` and ``meta.timeframe``.

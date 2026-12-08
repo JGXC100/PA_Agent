@@ -12,7 +12,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from pa_agent.ai.adjudicator import (
     RetrySession,
@@ -26,6 +26,7 @@ from pa_agent.ai.adjudicator import (
 from pa_agent.ai.decision_stance import normalize_stance
 from pa_agent.ai.provider import CancelledError
 from pa_agent.ai.provider_errors import classify_call_error
+from pa_agent.config.settings import ReasoningEffort
 from pa_agent.data.base import KlineFrame
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -170,15 +171,31 @@ def classify_stage_call_error(
 
 
 @dataclass(frozen=True, slots=True)
+class StageRunContext:
+    """Shared per-submission execution context passed into ``run_stage``."""
+
+    client: "LLMClient"
+    adjudicator: StageAdjudicator
+    cancel_token: CancelToken
+    on_event: Callable[[OrchestratorEvent], None]
+    thinking: bool
+    reasoning_effort: ReasoningEffort
+    settings: Optional["Settings"] = None
+
+
+@dataclass(frozen=True, slots=True)
 class StageSpec:
     """Configuration for executing a single pipeline stage."""
 
     stage: StageName
+    log_title: str
+    messages_field: Literal["stage1_messages", "stage2_messages"]
+    response_field: Literal["stage1_response", "stage2_response"]
     retry_event: OrchestratorEvent
     failed_event: OrchestratorEvent
     on_reasoning: Callable[[str], None] | None = None
     on_content: Callable[[str], None] | None = None
-    on_stage_prompt: Callable[[str, str, str], None] | None = None
+    on_stage_prompt: Callable[[StageName, str, str], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +213,7 @@ class StageRunAccepted:
 class StageRunRejected:
     """Stage adjudication rejected the model output after any allowed retries."""
 
-    outcome: StageRejected
+    rejected: StageRejected
     messages: list[dict[str, Any]]
     reply: Any
     usage_calls: tuple[Any, ...]
@@ -204,7 +221,7 @@ class StageRunRejected:
 
 @dataclass(frozen=True, slots=True)
 class StageRunCancelled:
-    """Cancellation token became set after the initial stage call completed."""
+    """Cancellation token became set after an initial or retry stage call completed."""
 
     messages: list[dict[str, Any]]
     reply: Any
@@ -220,6 +237,15 @@ class StageRunCallError:
     usage_calls: tuple[Any, ...]
 
 
+class _RetryCancelled(Exception):
+    """Internal control-flow signal when cancel_token is set during a retry call."""
+
+    def __init__(self, *, messages: list[dict[str, Any]], reply: Any) -> None:
+        super().__init__("retry cancelled")
+        self.messages = messages
+        self.reply = reply
+
+
 StageRunOutcome = (
     StageRunAccepted
     | StageRunRejected
@@ -229,23 +255,14 @@ StageRunOutcome = (
 
 
 def run_stage(
-    *,
+    ctx: StageRunContext,
     spec: StageSpec,
     messages: list[dict[str, Any]],
     request: Stage1Request | Stage2Request,
-    client: "LLMClient",
-    adjudicator: StageAdjudicator,
-    cancel_token: CancelToken,
-    on_event: Callable[[OrchestratorEvent], None],
-    thinking: bool,
-    reasoning_effort: str,
-    settings: Optional["Settings"] = None,
 ) -> StageRunOutcome:
     """Execute one complete analysis stage (prompt log, stream, cancel check, adjudicate)."""
-    stage_label = "Stage 1" if spec.stage == "stage1" else "Stage 2"
-
     logger.debug("\n" + "=" * 80)
-    logger.debug("【%s 发送的完整 Prompt】", stage_label)
+    logger.debug("【%s 发送的完整 Prompt】", spec.log_title)
     logger.debug("=" * 80)
     for msg in messages:
         role = msg.get("role", "?").upper()
@@ -286,13 +303,13 @@ def run_stage(
         nonlocal streamed_reasoning, streamed_content
         streamed_reasoning = False
         streamed_content = False
-        reply_obj = client.stream_chat(
+        reply_obj = ctx.client.stream_chat(
             call_messages,
             on_reasoning_token=_on_reasoning,
             on_content_token=_on_content,
-            cancel_token=cancel_token,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
+            cancel_token=ctx.cancel_token,
+            thinking=ctx.thinking,
+            reasoning_effort=ctx.reasoning_effort,
         )
         if not streamed_reasoning and reply_obj.reasoning_content:
             emit_buffered_stream(reply_obj.reasoning_content, spec.on_reasoning)
@@ -306,14 +323,14 @@ def run_stage(
     except CancelledError:
         raise
     except Exception as exc:
-        logger.warning("%s call failed: %s", stage_label, exc)
+        logger.warning("%s call failed: %s", spec.log_title, exc)
         return StageRunCallError(
-            error_fields=classify_stage_call_error(exc, stage=spec.stage, settings=settings),
+            error_fields=classify_stage_call_error(exc, stage=spec.stage, settings=ctx.settings),
             messages=messages,
             usage_calls=tuple(usage_calls),
         )
 
-    if cancel_token.is_set():
+    if ctx.cancel_token.is_set():
         return StageRunCancelled(
             messages=messages,
             reply=reply,
@@ -321,7 +338,7 @@ def run_stage(
         )
 
     logger.debug("\n" + "=" * 80)
-    logger.debug("【%s AI 完整响应】", stage_label)
+    logger.debug("【%s AI 完整响应】", spec.log_title)
     logger.debug("=" * 80)
     logger.debug(reply.content)
     if reply.reasoning_content:
@@ -339,12 +356,15 @@ def run_stage(
 
     def _call_retry(msgs: list[dict[str, Any]]) -> Any:
         nonlocal retry_messages
-        on_event(spec.retry_event)
+        ctx.on_event(spec.retry_event)
         retry_messages = msgs
-        return _invoke_stream(msgs)
+        retry_reply = _invoke_stream(msgs)
+        if ctx.cancel_token.is_set():
+            raise _RetryCancelled(messages=msgs, reply=retry_reply)
+        return retry_reply
 
     try:
-        outcome = adjudicator.adjudicate(
+        outcome = ctx.adjudicator.adjudicate(
             reply,
             request,
             retry=RetrySession(
@@ -352,12 +372,18 @@ def run_stage(
                 call_model=_call_retry,
             ),
         )
+    except _RetryCancelled as cancelled:
+        return StageRunCancelled(
+            messages=cancelled.messages,
+            reply=cancelled.reply,
+            usage_calls=tuple(usage_calls),
+        )
     except CancelledError:
         raise
     except Exception as exc:
-        logger.warning("%s validation retry call failed: %s", stage_label, exc)
+        logger.warning("%s validation retry call failed: %s", spec.log_title, exc)
         return StageRunCallError(
-            error_fields=classify_stage_call_error(exc, stage=spec.stage, settings=settings),
+            error_fields=classify_stage_call_error(exc, stage=spec.stage, settings=ctx.settings),
             messages=retry_messages,
             usage_calls=tuple(usage_calls),
         )
@@ -367,19 +393,19 @@ def run_stage(
     if outcome.attempts > 1:
         logger.info(
             "%s adjudication finished after %d attempt(s)",
-            stage_label,
+            spec.log_title,
             outcome.attempts,
         )
 
     if isinstance(outcome, StageRejected):
         logger.warning(
             "%s validation failed: category=%s message=%s",
-            stage_label,
+            spec.log_title,
             outcome.category,
             outcome.user_message,
         )
         return StageRunRejected(
-            outcome=outcome,
+            rejected=outcome,
             messages=final_messages,
             reply=final_reply,
             usage_calls=tuple(usage_calls),
