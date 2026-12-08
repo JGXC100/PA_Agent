@@ -110,11 +110,6 @@ def _extract_cached_prompt_tokens(usage: Any) -> int:
     return 0
 
 
-def _effective_api_model(settings: AIProviderSettings) -> str:
-    """Model id sent to the upstream API: the user's configured model, verbatim."""
-    return settings.model
-
-
 def _is_kkai_openai_proxy(base_url: str) -> bool:
     """KKAI (api.kkone.vip) OpenAI-compatible gateway."""
     url = (base_url or "").lower()
@@ -469,10 +464,6 @@ class LLMClient:
         self._settings = settings
         self._log = logger_ or logger
 
-    def update_provider(self, settings: AIProviderSettings) -> None:
-        """Replace in-memory provider settings."""
-        self._settings = settings
-
     def _new_sdk_client(self) -> Any:
         """OpenAI SDK client that sends exactly one HTTP request per call.
 
@@ -534,7 +525,7 @@ class LLMClient:
 
         t0 = time.monotonic()
         create_kwargs: dict[str, Any] = {
-            "model": _effective_api_model(self._settings),
+            "model": self._settings.model,
             "messages": api_messages,
             "timeout": timeout_s,
             "max_tokens": _max_tokens,
@@ -707,7 +698,7 @@ class LLMClient:
             # Some providers may not support it; if the create() call itself
             # rejects stream_options we retry without it.
             stream_kwargs: dict[str, Any] = {
-                "model": _effective_api_model(self._settings),
+                "model": self._settings.model,
                 "messages": api_messages,
                 "timeout": timeout_s,
                 "max_tokens": _max_tokens,

@@ -582,3 +582,10 @@ def test_legacy_openclaw_model_names_sent_verbatim_without_special_params(model:
         extra = c.kwargs.get("extra_body") or {}
         assert "tool_choice" not in extra
 
+
+def test_llm_client_does_not_expose_update_provider() -> None:
+    """Provider switching at runtime is removed; rebuild LLMClient on settings save."""
+    assert not hasattr(LLMClient, "update_provider")
+    assert not hasattr(LLMClient(_make_settings()), "update_provider")
+
+

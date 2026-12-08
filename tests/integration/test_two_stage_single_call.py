@@ -12,6 +12,7 @@ import httpx
 import openai
 import pytest
 
+from pa_agent.ai.llm_client import LLMClient
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
@@ -65,7 +66,7 @@ def test_happy_path_calls_configured_client_once_per_stage(
 ):
     settings = _settings()
     before = settings.model_dump()
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     client.stream_chat.side_effect = [make_reply(VALID_STAGE1), make_reply(VALID_STAGE2)]
 
     record = _orchestrator(
@@ -79,7 +80,6 @@ def test_happy_path_calls_configured_client_once_per_stage(
     for call in client.stream_chat.call_args_list:
         assert call.kwargs["thinking"] is True
         assert call.kwargs["reasoning_effort"] == "high"
-    client.update_provider.assert_not_called()
     assert settings.model_dump() == before
     assert list(config_dir.iterdir()) == []
 
@@ -136,7 +136,7 @@ def test_stage1_call_failure_ends_analysis_without_retry(
 ):
     settings = _settings()
     before = settings.model_dump()
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     client.stream_chat.side_effect = error
     events: list[OrchestratorEvent] = []
 
@@ -155,7 +155,6 @@ def test_stage1_call_failure_ends_analysis_without_retry(
     assert exc["status_code"] == status
     assert provider_text in exc["error_summary"]
     assert pending_writer.save_partial.call_args[0][1] == kind
-    client.update_provider.assert_not_called()
     assert settings.model_dump() == before
     assert list(config_dir.iterdir()) == []
 
@@ -165,7 +164,7 @@ def test_call_failure_summary_masks_the_api_key(
 ):
     settings = _settings()
     key = settings.provider.api_key
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     client.stream_chat.side_effect = _status_error(401, f"invalid api key {key}")
 
     record = _orchestrator(
@@ -185,7 +184,7 @@ def test_stage2_call_failure_ends_analysis_without_retry(
 ):
     settings = _settings()
     before = settings.model_dump()
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     client.stream_chat.side_effect = [make_reply(VALID_STAGE1), error]
     events: list[OrchestratorEvent] = []
 
@@ -203,7 +202,6 @@ def test_stage2_call_failure_ends_analysis_without_retry(
     assert exc["stage"] == "stage2"
     assert exc["status_code"] == status
     assert provider_text in exc["error_summary"]
-    client.update_provider.assert_not_called()
     assert settings.model_dump() == before
     assert list(config_dir.iterdir()) == []
 
@@ -225,7 +223,7 @@ def test_validation_retry_goes_to_same_client_and_its_failure_ends_analysis(
     settings.validation.retry_stage2 = True
     before = settings.model_dump()
     retry_error = httpx.ReadError("connection reset during retry")
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     if stage == "stage1":
         client.stream_chat.side_effect = [_invalid_reply(), retry_error]
     else:
@@ -245,7 +243,6 @@ def test_validation_retry_goes_to_same_client_and_its_failure_ends_analysis(
     assert record.exception["type"] == "network_error"
     assert record.exception["stage"] == stage
     assert "connection reset during retry" in record.exception["error_summary"]
-    client.update_provider.assert_not_called()
     assert settings.model_dump() == before
     assert list(config_dir.iterdir()) == []
 
@@ -255,7 +252,7 @@ def test_small_model_uses_the_full_two_stage_prompts(
 ):
     """glm-4-flash used to get a lite prompt and a locally faked Stage 1."""
     settings = _settings(model="glm-4-flash", base_url="https://open.bigmodel.cn/api/paas/v4")
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     client.stream_chat.side_effect = [make_reply(VALID_STAGE1), make_reply(VALID_STAGE2)]
 
     record = _orchestrator(
@@ -274,7 +271,7 @@ def test_small_model_uses_the_full_two_stage_prompts(
 def test_quota_text_in_model_output_is_reported_as_generic_quota_error(
     frame, pending_writer, assembler, exp_reader, config_dir
 ):
-    client = MagicMock()
+    client = MagicMock(spec=LLMClient)
     quota = make_reply({})
     quota.content = "错误码: 402 积分已用完"
     quota.raw = {"content": quota.content}
