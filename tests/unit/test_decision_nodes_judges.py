@@ -4,22 +4,14 @@ Covers Properties 2-10 and override Properties 15-22.
 """
 from __future__ import annotations
 
-import math
-from unittest.mock import MagicMock
-
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from pa_agent.ai.decision_nodes import (
-    ALWAYS_IN_SAME_SIDE_RATIO,
-    BAR_COUNT_THRESHOLD,
     SIGNAL_BAR_LONG_ATR_RATIO,
     DecisionNodeEngine,
-    NodeFill,
     apply_overrides,
     judge_always_in,
-    judge_data_sufficiency,
     judge_direction,
     judge_follow_through,
     judge_signal_bar_closed,
@@ -628,8 +620,10 @@ def test_is_planned_limit_order_detects_weak_boundary_limit() -> None:
     assert is_planned_limit_order(obj) is True
 
 
-def test_normalize_stage2_upgrades_9_0_for_planned_limit() -> None:
-    from pa_agent.ai.stage2_normalizer import normalize_stage2
+def test_adjudicate_stage2_upgrades_9_0_for_planned_limit() -> None:
+    import json
+
+    from pa_agent.ai.adjudicator import Stage2Request, StageAccepted, StageAdjudicator
 
     obj = {
         "decision": {
@@ -637,6 +631,7 @@ def test_normalize_stage2_upgrades_9_0_for_planned_limit() -> None:
             "order_direction": "做空",
             "entry_price": 101.0,
             "take_profit_price": 98.0,
+            "take_profit_price_2": 95.0,
             "stop_loss_price": 103.0,
             "reasoning": "test",
             "diagnosis_confidence": 60,
@@ -702,8 +697,16 @@ def test_normalize_stage2_upgrades_9_0_for_planned_limit() -> None:
         indicators=IndicatorBundle(ema20=(100.0, 100.0), atr14=(2.0, 2.0)),
         snapshot_ts_local_ms=1,
     )
-    out = normalize_stage2(obj, kline_frame=frame, stage1_json=obj["diagnosis_summary"])
-    node_90 = next(n for n in out["decision_trace"] if n["node_id"] == "9.0")
+    outcome = StageAdjudicator().adjudicate(
+        json.dumps(obj, ensure_ascii=False),
+        Stage2Request(
+            stage1_diagnosis=obj["diagnosis_summary"],
+            kline_frame=frame,
+            include_next_bar_prediction=False,
+        ),
+    )
+    assert isinstance(outcome, StageAccepted), outcome
+    node_90 = next(n for n in outcome.payload["decision_trace"] if n["node_id"] == "9.0")
     assert node_90["answer"] == "是"
 
 

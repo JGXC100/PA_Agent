@@ -1,8 +1,7 @@
 """Single canonical source of truth for enums, model-output aliases, and trace tokens.
 
-Reconciles previously duplicated/drifted tables from Stage 1 normalizer, Stage 2
-normalizer, trace normalizer, trace semantic checks, coherence checks, and
-json_validator.
+Consolidates all Stage 1 and Stage 2 canonical enums, alias maps, and trace
+semantic token sets for Stage Adjudicator.
 """
 from __future__ import annotations
 
@@ -506,7 +505,7 @@ GENERIC_TRACE_ANSWER_ALIASES: dict[str, str] = {
 
 # ── Reconciled token sets ─────────────────────────────────────────────────────
 
-# Reconciled union of trace_normalize and trace_semantic_checks proceed tokens
+# Canonical proceed-rationale tokens shared between Stage 1 normalization and trace rules
 PROCEED_FINAL_TOKENS: tuple[str, ...] = (
     "进入阶段二",
     "可进入阶段二",

@@ -1637,8 +1637,8 @@ class PromptAssembler:
                 stage1_reply_content,
             )
             chain = [dict(m) for m in stage1_messages]
-            # stage1_messages already ends with the assistant turn (validate_with_retry
-            # appends it via append_assistant_turn). Appending another assistant
+            # stage1_messages already ends with the assistant turn (StageAdjudicator
+            # appends it during retry adjudication). Appending another assistant
             # message would produce two consecutive assistant turns, which breaks
             # the chat alternation contract and some providers reject outright.
             # Replace the trailing assistant content with the normalised JSON

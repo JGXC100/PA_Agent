@@ -196,9 +196,11 @@ def test_gate_unknown_response_contains_unpredictable_prediction() -> None:
 
 
 def test_gate_wait_prediction_passes_schema() -> None:
-    """Short-circuit response with unpredictable prediction must pass full Stage 2 validation."""
-    from pa_agent.ai.json_validator import Ok
-    from tests.fixtures.validators import schema_test_validator
+    """Short-circuit response with unpredictable prediction must pass full Stage 2 adjudication."""
+    import json
+
+    from pa_agent.ai.adjudicator import Stage2Request, StageAccepted
+    from tests.fixtures.adjudicators import schema_test_adjudicator
 
     stage1 = {
         "cycle_position": "unknown",
@@ -217,6 +219,8 @@ def test_gate_wait_prediction_passes_schema() -> None:
         "risk_warning": "诊断不清",
     }
     s2 = build_stage2_gate_wait_response(stage1)
-    import json
-    result = schema_test_validator().validate("stage2", json.dumps(s2, ensure_ascii=False))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = schema_test_adjudicator().adjudicate(
+        json.dumps(s2, ensure_ascii=False),
+        Stage2Request(include_next_bar_prediction=True),
+    )
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"

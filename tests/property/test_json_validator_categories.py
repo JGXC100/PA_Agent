@@ -1,16 +1,21 @@
-"""Property-based tests for JsonValidator category classification (task 8.4 / PR7)."""
+"""Property-based tests for StageAdjudicator category classification (task 8.4 / PR7)."""
 from __future__ import annotations
 
 import json
-import pytest
-from pa_agent.ai.json_validator import JsonValidator, Ok, ValidationError
+
+from pa_agent.ai.adjudicator import (
+    Stage1Request,
+    Stage2Request,
+    StageAccepted,
+    StageAdjudicator,
+    StageRejected,
+)
 from pa_agent.config.settings import ValidationSettings
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from tests.fixtures.gate_trace import make_bar_by_bar_summary, make_mandatory_gate_trace_proceed
 
-from tests.fixtures.validators import schema_test_validator, strict_test_validator
-
-validator = strict_test_validator()
-lenient_validator = schema_test_validator()
+adjudicator = StageAdjudicator(ValidationSettings())
+lenient_adjudicator = schema_test_adjudicator()
 
 # ── Minimal valid Stage 1 object ──────────────────────────────────────────────
 
@@ -98,39 +103,39 @@ def _valid_stage2() -> dict:
 # ── Category tests ────────────────────────────────────────────────────────────
 
 def test_valid_stage1_returns_ok():
-    """Valid Stage 1 JSON returns Ok.
+    """Valid Stage 1 JSON returns StageAccepted.
 
     **Validates: Requirements PR7.1**
     """
-    result = validator.validate("stage1", json.dumps(_valid_stage1()))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = adjudicator.adjudicate(json.dumps(_valid_stage1()), Stage1Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
 
 
 def test_stage1_diagnosis_confidence_score_accepted():
     """0–100 score (integer) for diagnosis_confidence must pass schema validation."""
     obj = _valid_stage1()
     obj["diagnosis_confidence"] = 70
-    result = validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
 
 
 def test_stage1_diagnosis_confidence_legacy_string_rejected():
     """high/medium/low strings are no longer accepted."""
     obj = _valid_stage1()
     obj["diagnosis_confidence"] = "high"
-    result = validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "c"
-    assert "diagnosis_confidence" in result.invalid_fields
+    assert "diagnosis_confidence" in result.to_record_exception()["invalid_fields"]
 
 
 def test_valid_stage2_no_order_returns_ok():
-    """Valid Stage 2 JSON with 不下单 returns Ok.
+    """Valid Stage 2 JSON with 不下单 returns StageAccepted.
 
     **Validates: Requirements PR7.1**
     """
-    result = validator.validate("stage2", json.dumps(_valid_stage2()))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = adjudicator.adjudicate(json.dumps(_valid_stage2()), Stage2Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
 
 
 def test_syntax_error_is_category_a():
@@ -138,8 +143,8 @@ def test_syntax_error_is_category_a():
 
     **Validates: Requirements PR7.1**
     """
-    result = validator.validate("stage1", "{not valid json")
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate("{not valid json", Stage1Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "a"
 
 
@@ -150,10 +155,10 @@ def test_missing_required_field_is_category_b():
     """
     obj = _valid_stage1()
     del obj["cycle_position"]
-    result = validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "b"
-    assert "cycle_position" in result.missing_fields
+    assert "cycle_position" in result.to_record_exception()["missing_fields"]
 
 
 def test_invalid_enum_value_is_category_c():
@@ -163,8 +168,8 @@ def test_invalid_enum_value_is_category_c():
     """
     obj = _valid_stage1()
     obj["direction"] = "sideways"  # not in enum
-    result = validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "c"
 
 
@@ -172,18 +177,18 @@ def test_stage1_bar_role_reversal_attempt_is_normalized():
     """reversal_attempt in bar_by_bar_summary.role maps to signal before schema check."""
     obj = _valid_stage1()
     obj["bar_by_bar_summary"][0]["role"] = "reversal_attempt"
-    result = lenient_validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
-    assert result.obj["bar_by_bar_summary"][0]["role"] == "signal"
+    result = lenient_adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
+    assert result.payload["bar_by_bar_summary"][0]["role"] == "signal"
 
 
 def test_stage1_bar_role_alias_is_normalized():
     """Common bar_by_bar_summary role aliases are accepted and normalized."""
     obj = _valid_stage1()
     obj["bar_by_bar_summary"][0]["role"] = "continuation"
-    result = lenient_validator.validate("stage1", json.dumps(obj))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
-    assert result.obj["bar_by_bar_summary"][0]["role"] == "confirmation"
+    result = lenient_adjudicator.adjudicate(json.dumps(obj), Stage1Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
+    assert result.payload["bar_by_bar_summary"][0]["role"] == "confirmation"
 
 
 def test_plain_text_is_category_d():
@@ -191,8 +196,11 @@ def test_plain_text_is_category_d():
 
     **Validates: Requirements PR7.1**
     """
-    result = validator.validate("stage1", "I cannot provide a JSON response at this time.")
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(
+        "I cannot provide a JSON response at this time.",
+        Stage1Request(),
+    )
+    assert isinstance(result, StageRejected)
     assert result.category == "d"
 
 
@@ -203,8 +211,8 @@ def test_stage2_plain_text_is_category_d_not_stub():
         "| 问题 | 错误值 | 修正值 |\n"
         "如需进入阶段二决策，随时告诉我。"
     )
-    result = validator.validate("stage2", prose)
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(prose, Stage2Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "d"
 
 
@@ -215,16 +223,16 @@ def test_no_order_with_non_null_price_is_category_c():
     """
     obj = _valid_stage2()
     obj["decision"]["entry_price"] = 2650.0  # must be null for 不下单
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "c"
 
 
 def test_markdown_fenced_json_is_accepted():
     """JSON wrapped in markdown fences is accepted."""
     raw = f"```json\n{json.dumps(_valid_stage1())}\n```"
-    result = validator.validate("stage1", raw)
-    assert isinstance(result, Ok)
+    result = adjudicator.adjudicate(raw, Stage1Request())
+    assert isinstance(result, StageAccepted)
 
 
 def test_truncated_stage1_after_bar_by_bar_summary_fails_by_default():
@@ -233,8 +241,8 @@ def test_truncated_stage1_after_bar_by_bar_summary_fails_by_default():
     del obj["gate_trace"]
     del obj["gate_result"]
     truncated = json.dumps(obj, ensure_ascii=False)[:-1] + ","
-    result = validator.validate("stage1", truncated)
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(truncated, Stage1Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "a"
 
 
@@ -244,14 +252,14 @@ def test_truncated_stage1_can_repair_when_lenient_config():
     del obj["gate_trace"]
     del obj["gate_result"]
     truncated = json.dumps(obj, ensure_ascii=False)[:-1] + ","
-    result = lenient_validator.validate("stage1", truncated)
-    assert isinstance(result, Ok), result
-    assert result.obj["gate_result"] == "unknown"
-    assert len(result.obj["gate_trace"]) >= 1
+    result = lenient_adjudicator.adjudicate(truncated, Stage1Request())
+    assert isinstance(result, StageAccepted), result
+    assert result.payload["gate_result"] == "unknown"
+    assert len(result.payload["gate_trace"]) >= 1
 
 
 def test_stage2_json_with_trailing_fence_only_is_accepted():
     """Bare JSON followed by closing ``` must not trigger Extra data (category a)."""
     raw = json.dumps(_valid_stage2(), ensure_ascii=False, indent=2) + "\n```"
-    result = validator.validate("stage2", raw)
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = adjudicator.adjudicate(raw, Stage2Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"

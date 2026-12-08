@@ -1,7 +1,9 @@
 """Tests for deterministic Stage 1 support/resistance refresh."""
 from __future__ import annotations
 
-from pa_agent.ai.stage1_normalizer import normalize_stage1
+import json
+
+from pa_agent.ai.adjudicator import Stage1Request, StageAccepted, StageAdjudicator
 from pa_agent.ai.structure_levels import refresh_stage1_support_resistance
 from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
 
@@ -42,13 +44,14 @@ def test_refresh_drops_broken_resistance_and_refills() -> None:
     assert "64353" not in stage1["resistance_levels"]
 
 
-def test_normalize_stage1_applies_support_resistance_refresh() -> None:
+def test_adjudicate_stage1_applies_support_resistance_refresh() -> None:
     frame = _frame_from_closes([64360.0, 64340.0, 64320.0, 64300.0, 64280.0])
     obj = {
         "cycle_position": "trading_range",
         "direction": "neutral",
         "diagnosis_confidence": 55,
         "market_phase": "stable",
+        "detected_patterns": [],
         "key_signals": [],
         "htf_context": "",
         "entry_setup": "",
@@ -64,7 +67,17 @@ def test_normalize_stage1_applies_support_resistance_refresh() -> None:
             "entry_setup_type": "none",
             "follow_through": "pending",
         },
-        "bar_by_bar_summary": [],
+        "bar_by_bar_summary": [
+            {
+                "bar": "K1",
+                "role": "structure",
+                "bar_type": "doji",
+                "context_effect": "neutral",
+                "follow_through": "pending",
+                "trapped_side": "none",
+                "reason": "K1 十字星",
+            }
+        ],
         "gate_trace": [
             {
                 "node_id": "1.2",
@@ -78,7 +91,12 @@ def test_normalize_stage1_applies_support_resistance_refresh() -> None:
         ],
         "gate_result": "proceed",
     }
-    out = normalize_stage1(obj, kline_frame=frame)
+    outcome = StageAdjudicator().adjudicate(
+        json.dumps(obj, ensure_ascii=False),
+        Stage1Request(kline_frame=frame),
+    )
+    assert isinstance(outcome, StageAccepted), outcome
+    out = outcome.payload
     assert "64353" not in (out.get("resistance_levels") or [])
     assert out["resistance_levels"]
     assert out["support_levels"]

@@ -1762,7 +1762,80 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
             for d in out_103.diagnostics
         )
 
-    def test_stage2_modules_are_provider_blind_and_free_of_legacy_imports(self) -> None:
+    def test_lenient_expired_pending_freshness_action_outcome_and_trace_bar_range_expansion(
+        self,
+    ) -> None:
+        # Expired freshness on a pending limit entry normalizes to pending; terminal outcome "action" -> "trade";
+        # §9.4 citing an older K bar expands bar_range and §9.7 pending bar_range infers K{n} from reason.
+        payload = _valid_stage2_trade(
+            order_type="限价单",
+            order_direction="做空",
+            entry_price=103.5,
+            take_profit_price=100.5,
+            take_profit_price_2=97.0,
+            stop_loss_price=105.5,
+            estimated_win_rate=55,
+            entry_basis_bar=None,
+            entry_basis_extreme=None,
+            entry_rule=None,
+        )
+        payload["diagnosis_summary"]["direction"] = "bearish"
+        payload["bar_analysis"]["always_in"] = "short"
+        payload["bar_analysis"]["entry_bar"] = {
+            "bar": None,
+            "strength": "not_triggered",
+            "follow_through": "pending",
+            "still_valid": True,
+            "freshness": "expired",
+        }
+        payload["decision_trace"] = [
+            {
+                "node_id": "9.4",
+                "question": "是否二次入场？",
+                "answer": "是",
+                "reason": "K4之后形成二次做空信号",
+                "bar_range": "K2",
+            },
+            {
+                "node_id": "9.7",
+                "question": "入场棒是否仍有效？",
+                "answer": "待确认",
+                "reason": "挂单等待价格触及K2上沿",
+                "bar_range": "pending",
+            },
+            {
+                "node_id": "10.3",
+                "question": "交易者方程是否通过？",
+                "answer": "是",
+                "reason": "盈亏比 1.5:1，胜率 55%，方程为正",
+                "bar_range": "K2-K1",
+            },
+            {
+                "node_id": "11.1",
+                "question": "趋势？",
+                "answer": "是",
+                "reason": "空头通道延续",
+                "bar_range": "K2-K1",
+            },
+        ]
+        payload["terminal"] = {"node_id": "11.1", "outcome": "action", "label": "限价做空"}
+
+        out = StageAdjudicator(ValidationSettings(normalization_mode="lenient")).adjudicate(
+            json.dumps(payload, ensure_ascii=False),
+            Stage2Request(
+                decision_stance="aggressive",
+                kline_frame=_trade_frame(),
+                include_next_bar_prediction=False,
+            ),
+        )
+        assert isinstance(out, StageAccepted), out
+        assert out.payload["bar_analysis"]["entry_bar"]["freshness"] == "pending"
+        assert out.payload["terminal"]["outcome"] == "trade"
+        by_id = {t["node_id"]: t for t in out.payload["decision_trace"]}
+        assert by_id["9.4"]["bar_range"] == "K4-K2"
+        assert by_id["9.7"]["bar_range"] == "K2"
+
+    def test_stage2_modules_are_provider_blind(self) -> None:
         import ast
         from pathlib import Path
 
@@ -1770,13 +1843,6 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
         forbidden_modules = (
             "pa_agent.ai.llm_client",
             "pa_agent.ai.mimo_compat",
-            "pa_agent.ai.stage2_normalizer",
-            "pa_agent.ai.trace_normalize",
-            "pa_agent.ai.coherence_checks",
-            "pa_agent.ai.trace_semantic_checks",
-            "pa_agent.ai.json_validator",
-            "pa_agent.ai.retry_policy",
-            "pa_agent.ai.retry_feedback",
         )
         for name in ("_stage2.py", "_stage2_norm.py", "_stage2_rules.py"):
             source = (adj_dir / name).read_text(encoding="utf-8")

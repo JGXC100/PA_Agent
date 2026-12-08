@@ -1,8 +1,9 @@
 """Tests for breakout tick inference and entry_price normalization."""
 from __future__ import annotations
 
-from pa_agent.ai.json_validator import JsonValidator
-from pa_agent.ai.stage2_normalizer import normalize_stage2
+import json
+
+from pa_agent.ai.adjudicator import Stage2Request, StageAccepted
 from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
 from pa_agent.util.price_tick import (
     infer_price_tick_from_frame,
@@ -10,9 +11,7 @@ from pa_agent.util.price_tick import (
     normalize_breakout_entry_price,
     round_to_tick,
 )
-from tests.fixtures.validators import schema_test_validator
-
-import json
+from tests.fixtures.adjudicators import schema_test_adjudicator
 
 
 def _frame(high: float = 104.0) -> KlineFrame:
@@ -66,27 +65,80 @@ def test_normalize_short_breakout_extreme_high_to_low() -> None:
     assert decision["entry_basis_extreme"] == "low"
 
 
-def test_stage2_normalizer_passes_breakout_price_check() -> None:
+def test_stage2_adjudicator_passes_breakout_price_check() -> None:
     frame = _frame(high=104.0)
-    obj = normalize_stage2(
-        {
-            "decision": {
-                "order_type": "突破单",
-                "order_direction": "做多",
-                "entry_basis_bar": "K1",
-                "entry_basis_extreme": "high",
-                "entry_price": 104.0,
-                "take_profit_price": 120.0,
-                # TP2 is mandatory for any order (prompt: 有下单时 tp 与 tp2 均必填);
-                # omitting it would trip validate_take_profit_2_geometry and the whole
-                # decision would be coerced to 不下单, masking the assertion below.
-                "take_profit_price_2": 130.0,
-                "stop_loss_price": 99.0,
-                "estimated_win_rate": 55,
-            },
+    payload = {
+        "decision": {
+            "order_type": "突破单",
+            "order_direction": "做多",
+            "entry_basis_bar": "K1",
+            "entry_basis_extreme": "high",
+            "entry_rule": "做多突破单挂在K1高点上方1跳动",
+            "entry_price": 104.0,
+            "take_profit_price": 120.0,
+            "take_profit_price_2": 130.0,
+            "stop_loss_price": 99.0,
+            "estimated_win_rate": 55,
+            "reasoning": "顺势突破",
+            "diagnosis_confidence": 70,
+            "diagnosis_confidence_reasoning": "趋势明确",
+            "trade_confidence": 65,
+            "trade_confidence_reasoning": "信号清晰",
+            "estimated_win_rate_reasoning": "方程通过",
+            "key_factors": ["突破前高"],
+            "watch_points": ["关注跟进"],
+            "risk_assessment": "止损在低点下方",
+            "invalidation_condition": "跌破99.0",
         },
-        kline_frame=frame,
+        "diagnosis_summary": {
+            "cycle_position": "normal_channel",
+            "direction": "bullish",
+            "key_signals": ["强阳线"],
+        },
+        "bar_analysis": {
+            "always_in": "long",
+            "last_closed_bar": "K1",
+            "bar_type": "trend_bull",
+            "signal_bar": {
+                "bar": "K1",
+                "quality": "strong",
+                "pattern": "H1",
+                "reason": "强趋势棒",
+            },
+            "entry_bar": {
+                "bar": None,
+                "strength": "not_triggered",
+                "follow_through": "pending",
+                "still_valid": True,
+                "freshness": "pending",
+            },
+            "second_entry": {"is_second_entry": False, "type": "none"},
+        },
+        "decision_trace": [
+            {
+                "node_id": "10.3",
+                "question": "交易者方程是否通过？",
+                "answer": "是",
+                "reason": "盈亏比和胜率满足要求",
+                "bar_range": "K1",
+            },
+            {
+                "node_id": "11.1",
+                "question": "是否趋势状态？",
+                "answer": "是",
+                "reason": "趋势通道延续",
+                "bar_range": "K1",
+            },
+        ],
+        "terminal": {"node_id": "11.1", "outcome": "trade", "label": "突破入场"},
+    }
+    outcome = schema_test_adjudicator().adjudicate(
+        json.dumps(payload, ensure_ascii=False),
+        Stage2Request(
+            decision_stance="aggressive",
+            kline_frame=frame,
+            include_next_bar_prediction=False,
+        ),
     )
-    assert obj["decision"]["entry_price"] > 104.0
-    msgs = JsonValidator._check_breakout_price_extreme(obj, frame)
-    assert msgs == []
+    assert isinstance(outcome, StageAccepted), outcome
+    assert outcome.payload["decision"]["entry_price"] > 104.0

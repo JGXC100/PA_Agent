@@ -1,7 +1,7 @@
 """Pydantic v2 data models for PA Agent records persistence.
 
 Defines the canonical schema for analysis records, followup turns,
-alarm payloads, validation errors, and experience entries.
+alarm payloads, and experience entries.
 """
 
 from typing import Optional
@@ -71,22 +71,6 @@ class AlarmPayload(BaseModel):
     invalid_fields: list[str]
     consecutive_count: int
     history_excerpt: list[dict]
-
-
-class ValidationError(BaseModel):
-    """Structured validation error produced by JsonValidator.
-
-    Note: this is a Pydantic model, not the built-in exception class.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    category: str                       # 'a', 'b', 'c', or 'd'
-    missing_fields: list[str] = []
-    invalid_fields: list[str] = []
-    raw_text: str
-    parse_position: Optional[str] = None
-    allowed_values: dict = {}
 
 
 class ExperienceEntry(BaseModel):
