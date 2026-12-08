@@ -12,6 +12,7 @@ from pa_agent.ai.adjudicator._aliases import (
     BAR_BY_BAR_TARGET_COUNT,
     BOILERPLATE_TRACE_REASONS,
     GATE_RESULTS,
+    OPPOSITE_BAR_TYPES,
     PROCEED_FINAL_TOKENS,
     RANGE_CYCLES,
     STAGE1_MANDATORY_GATE_NODES,
@@ -29,6 +30,7 @@ from pa_agent.ai.adjudicator._trace_common import (
     trace_node_ids,
 )
 from pa_agent.ai.adjudicator._types import (
+    HintKey,
     Retryability,
     Stage1Request,
     StageDiagnostic,
@@ -70,14 +72,6 @@ _THRESHOLD_SENSITIVE_BAR_TYPES: frozenset[str] = frozenset(
 _ALL_CHECKED_BAR_TYPES: frozenset[str] = (
     _STRUCTURAL_BAR_TYPES | _THRESHOLD_SENSITIVE_BAR_TYPES
 )
-_OPPOSITE_BAR_PAIRS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("trend_bull", "trend_bear"),
-        ("trend_bear", "trend_bull"),
-        ("outside_bull", "outside_bear"),
-        ("outside_bear", "outside_bull"),
-    }
-)
 _COMPATIBLE_BAR_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
         ("outside_bull", "trend_bull"),
@@ -99,7 +93,7 @@ def _schema_retryability(field_path: str) -> Retryability:
     return "never"
 
 
-def _schema_hint_key(field_path: str) -> str | None:
+def _schema_hint_key(field_path: str) -> HintKey | None:
     if "gate_trace" in field_path and "answer" in field_path:
         return "stage1_gate_trace_answer"
     if "node_overrides" in field_path and "answer" in field_path:
@@ -462,7 +456,7 @@ def _evaluate_bar_by_bar_vs_features(
         if declared not in _ALL_CHECKED_BAR_TYPES or computed not in _ALL_CHECKED_BAR_TYPES:
             continue
 
-        if (declared, computed) in _OPPOSITE_BAR_PAIRS:
+        if OPPOSITE_BAR_TYPES.get(declared) == computed:
             diagnostics.append(
                 StageDiagnostic(
                     kind="stage1_coherence",

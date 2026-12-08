@@ -11,7 +11,7 @@ from pa_agent.ai.adjudicator._aliases import (
     NODE_ANSWER_BY_ID,
 )
 from pa_agent.ai.decision_tree import (
-    _PENDING_BAR_RANGE_VALUES,
+    PENDING_BAR_RANGE_VALUES,
     fix_bar_range_string,
     load_decision_tree,
 )
@@ -171,7 +171,7 @@ def coerce_bar_range(
 
     br = item.get("bar_range")
     br_text = str(br or "").strip()
-    if br_text.lower() in _PENDING_BAR_RANGE_VALUES:
+    if br_text.lower() in PENDING_BAR_RANGE_VALUES:
         inferred = bar_range_from_reason(item, default_max_seq=default_max_seq)
         if inferred:
             item["bar_range"] = inferred

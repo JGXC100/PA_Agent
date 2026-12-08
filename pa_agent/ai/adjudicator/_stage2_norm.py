@@ -36,7 +36,6 @@ from pa_agent.ai.adjudicator._aliases import (
 )
 from pa_agent.ai.adjudicator._trace_common import (
     canonical_tree_questions,
-    max_bar_seq_from_frame,
     normalize_trace_list,
     parse_k_seq,
 )
@@ -1397,8 +1396,6 @@ def normalize_stage2(
     normalization_mode = str(getattr(settings, "normalization_mode", "strict") or "strict")
     repairs: list[str] = []
 
-    frame_max = max_bar_seq_from_frame(request.kline_frame)
-
     if _unwrap_flat_stage2_decision(out):
         repairs.append("unwrapped_flat_decision")
     if _hoist_terminal_from_decision(out):
@@ -1465,7 +1462,7 @@ def normalize_stage2(
     _normalize_stage2_traces(
         out,
         normalization_mode=normalization_mode,
-        default_max_seq=frame_max,
+        default_max_seq=None,
     )
 
     decision = out.get("decision")

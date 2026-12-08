@@ -5,9 +5,20 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from pa_agent.config.settings import DecisionStance
+
 StageName = Literal["stage1", "stage2"]
 FailureCategory = Literal["a", "b", "c", "d", "e"]
 Retryability = Literal["never", "format", "semantic"]
+HintKey = Literal[
+    "stage1_gate_trace_answer",
+    "stage1_node_overrides_answer",
+    "stage1_bar_role",
+    "stage1_bar_trapped_side",
+    "stage1_bar_context_effect",
+    "decision_reasoning_length",
+    "decision_trace_answer",
+]
 DiagnosticKind = Literal[
     "syntax",
     "plain_text",
@@ -50,6 +61,17 @@ _VALID_DIAGNOSTIC_KINDS: frozenset[str] = frozenset(
     }
 )
 _VALID_RETRYABILITIES: frozenset[str] = frozenset({"never", "format", "semantic"})
+_VALID_HINT_KEYS: frozenset[str] = frozenset(
+    {
+        "stage1_gate_trace_answer",
+        "stage1_node_overrides_answer",
+        "stage1_bar_role",
+        "stage1_bar_trapped_side",
+        "stage1_bar_context_effect",
+        "decision_reasoning_length",
+        "decision_trace_answer",
+    }
+)
 
 
 @runtime_checkable
@@ -92,7 +114,7 @@ class Stage2Request:
 
     stage1_diagnosis: Mapping[str, Any] | None = None
     kline_frame: Any | None = None
-    decision_stance: str | None = None
+    decision_stance: DecisionStance | None = None
     include_next_bar_prediction: bool = False
     previous_record: Any | None = None
     structure_flip_cooldown_bars: int = 3
@@ -136,7 +158,7 @@ class StageDiagnostic:
     field_path: str | None = None
     missing: bool = False
     allowed_values: tuple[Any, ...] = ()
-    hint_key: str | None = None
+    hint_key: HintKey | None = None
     feedback_target: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -167,7 +189,11 @@ class StageDiagnostic:
         else:
             allowed = ()
         field_path = data.get("field_path")
-        hint_key = data.get("hint_key")
+        raw_hint = data.get("hint_key")
+        hint_str = str(raw_hint) if raw_hint is not None else None
+        valid_hint: HintKey | None = (
+            hint_str if hint_str in _VALID_HINT_KEYS else None  # type: ignore[assignment]
+        )
         feedback_target = data.get("feedback_target")
         return cls(
             kind=kind,
@@ -176,7 +202,7 @@ class StageDiagnostic:
             field_path=str(field_path) if field_path is not None else None,
             missing=bool(data.get("missing", False)),
             allowed_values=allowed,
-            hint_key=str(hint_key) if hint_key is not None else None,
+            hint_key=valid_hint,
             feedback_target=str(feedback_target) if feedback_target is not None else None,
         )
 

@@ -544,22 +544,159 @@ class TestSlice1RetryBudgetsAndNonRetryableHalt:
         assert out_s1.attempts == 1
         assert len(m_s1.calls) == 0
 
-        # 6. Mixed format + never diagnostics (node_overrides format error + invalid direction never) -> halts immediately
-        mixed_s1 = _valid_stage1(
-            direction="sideways_invalid",
-            node_overrides=[{"node_id": "2.3", "answer": "空头", "override_reason": "bad"}],
+        # 6. Non-schema "never" diagnostics still hard-veto even when paired with
+        #    missing_field / format diagnostics.
+        # 6a. trade_metrics (never) + decision_trace answer format error -> 0 retries
+        mixed_metrics = copy.deepcopy(bad_metrics)
+        mixed_metrics["decision_trace"][0]["answer"] = "未知回答XYZ"
+        m_mixed_metrics = _ScriptedModel([])
+        out_mixed_metrics = adj.adjudicate(
+            _FakeReply(content=json.dumps(mixed_metrics, ensure_ascii=False)),
+            Stage2Request(
+                stage1_diagnosis={"cycle_position": "normal_channel", "direction": "bullish"},
+                kline_frame=_sample_frame(),
+                decision_stance="aggressive",
+                include_next_bar_prediction=False,
+            ),
+            retry=RetrySession(
+                messages=[{"role": "user", "content": "s2"}], call_model=m_mixed_metrics
+            ),
         )
-        m_mixed = _ScriptedModel([])
-        out_mixed = adj.adjudicate(
-            _FakeReply(content=json.dumps(mixed_s1, ensure_ascii=False)),
+        assert isinstance(out_mixed_metrics, StageRejected)
+        assert any(d.retryability == "format" for d in out_mixed_metrics.diagnostics)
+        assert any(
+            d.kind == "trade_metrics" and d.retryability == "never"
+            for d in out_mixed_metrics.diagnostics
+        )
+        assert out_mixed_metrics.attempts == 1
+        assert len(m_mixed_metrics.calls) == 0
+
+        # 6b. §14 trace_structure (never) + missing required field (format) -> 0 retries
+        mixed_s14 = copy.deepcopy(bad_s14)
+        del mixed_s14["next_cycle_prediction"]
+        m_mixed_s14 = _ScriptedModel([])
+        out_mixed_s14 = adj.adjudicate(
+            _FakeReply(content=json.dumps(mixed_s14, ensure_ascii=False)),
+            Stage2Request(
+                stage1_diagnosis={"cycle_position": "normal_channel", "direction": "bullish"},
+                kline_frame=_sample_frame(),
+                decision_stance="aggressive",
+                include_next_bar_prediction=False,
+            ),
+            retry=RetrySession(
+                messages=[{"role": "user", "content": "s2"}], call_model=m_mixed_s14
+            ),
+        )
+        assert isinstance(out_mixed_s14, StageRejected)
+        assert any(d.kind == "trace_structure" and d.retryability == "never" for d in out_mixed_s14.diagnostics)
+        assert out_mixed_s14.attempts == 1
+        assert len(m_mixed_s14.calls) == 0
+
+        # 6c. order_direction conflict (never) + decision_trace answer format error -> 0 retries
+        mixed_dir = copy.deepcopy(bad_dir)
+        mixed_dir["decision_trace"][-1]["answer"] = "未知回答XYZ"
+        m_mixed_dir = _ScriptedModel([])
+        out_mixed_dir = adj.adjudicate(
+            _FakeReply(content=json.dumps(mixed_dir, ensure_ascii=False)),
+            Stage2Request(
+                stage1_diagnosis={"cycle_position": "normal_channel", "direction": "bullish"},
+                kline_frame=_sample_frame(),
+                decision_stance="aggressive",
+                include_next_bar_prediction=False,
+            ),
+            retry=RetrySession(
+                messages=[{"role": "user", "content": "s2"}], call_model=m_mixed_dir
+            ),
+        )
+        assert isinstance(out_mixed_dir, StageRejected)
+        assert any(d.retryability == "format" for d in out_mixed_dir.diagnostics)
+        assert any(
+            d.kind == "stage2_coherence"
+            and d.field_path == "decision.order_direction"
+            and d.retryability == "never"
+            for d in out_mixed_dir.diagnostics
+        )
+        assert out_mixed_dir.attempts == 1
+        assert len(m_mixed_dir.calls) == 0
+
+    def test_schema_never_does_not_retry_alone_and_does_not_veto_retryable_diagnostics(
+        self,
+    ) -> None:
+        settings = ValidationSettings(
+            retry_enabled=True,
+            retry_max=3,
+            retry_max_semantic=1,
+            stage1_coherence_checks=True,
+        )
+        adj = StageAdjudicator(settings)
+
+        # (a) Standalone invalid non-format schema field (decision.trade_confidence="ultra") -> 0 retries
+        bad_conf = _valid_stage2_no_order()
+        bad_conf["decision"]["trade_confidence"] = "ultra"
+        m_conf = _ScriptedModel([])
+        out_conf = adj.adjudicate(
+            _FakeReply(content=json.dumps(bad_conf, ensure_ascii=False)),
+            Stage2Request(include_next_bar_prediction=False),
+            retry=RetrySession(messages=[{"role": "user", "content": "s2"}], call_model=m_conf),
+        )
+        assert isinstance(out_conf, StageRejected)
+        assert any(
+            d.kind == "schema"
+            and d.field_path == "decision.trade_confidence"
+            and d.retryability == "never"
+            for d in out_conf.diagnostics
+        )
+        assert out_conf.attempts == 1
+        assert len(m_conf.calls) == 0
+
+        # (b) Invalid gate_result emits BOTH kind="schema" (never) AND kind="gate" (semantic)
+        #     -> schema diagnostic must NOT veto the semantic retry!
+        bad_gate = _valid_stage1(gate_result="invalid_gate")
+        fixed_gate = _valid_stage1(gate_result="proceed")
+        m_gate = _ScriptedModel([_FakeReply(content=json.dumps(fixed_gate, ensure_ascii=False))])
+        out_gate = adj.adjudicate(
+            _FakeReply(content=json.dumps(bad_gate, ensure_ascii=False)),
             Stage1Request(),
-            retry=RetrySession(messages=[{"role": "user", "content": "s1"}], call_model=m_mixed),
+            retry=RetrySession(messages=[{"role": "user", "content": "s1"}], call_model=m_gate),
         )
-        assert isinstance(out_mixed, StageRejected)
-        assert any(d.retryability == "format" for d in out_mixed.diagnostics)
-        assert any(d.retryability == "never" for d in out_mixed.diagnostics)
-        assert out_mixed.attempts == 1
-        assert len(m_mixed.calls) == 0
+        assert isinstance(out_gate, StageAccepted)
+        assert out_gate.attempts == 2
+        assert len(m_gate.calls) == 1
+        assert out_gate.payload["gate_result"] == "proceed"
+
+        # Verify semantic budget cap (retry_max_semantic=1) still applies when invalid gate_result repeats
+        m_gate_exhaust = _ScriptedModel(
+            [_FakeReply(content=json.dumps(bad_gate, ensure_ascii=False))]
+        )
+        out_gate_exhaust = adj.adjudicate(
+            _FakeReply(content=json.dumps(bad_gate, ensure_ascii=False)),
+            Stage1Request(),
+            retry=RetrySession(
+                messages=[{"role": "user", "content": "s1"}], call_model=m_gate_exhaust
+            ),
+        )
+        assert isinstance(out_gate_exhaust, StageRejected)
+        assert any(d.kind == "schema" and d.retryability == "never" for d in out_gate_exhaust.diagnostics)
+        assert any(d.kind == "gate" and d.retryability == "semantic" for d in out_gate_exhaust.diagnostics)
+        assert out_gate_exhaust.attempts == 2
+        assert len(m_gate_exhaust.calls) == 1
+
+        # (c) Non-format schema error paired with missing_field (format) -> retries instead of vetoing
+        mixed_s2 = _valid_stage2_no_order()
+        mixed_s2["decision"]["trade_confidence"] = "ultra"
+        del mixed_s2["terminal"]
+        fixed_s2 = _valid_stage2_no_order()
+        m_mixed_s2 = _ScriptedModel(
+            [_FakeReply(content=json.dumps(fixed_s2, ensure_ascii=False))]
+        )
+        out_mixed_s2 = adj.adjudicate(
+            _FakeReply(content=json.dumps(mixed_s2, ensure_ascii=False)),
+            Stage2Request(include_next_bar_prediction=False),
+            retry=RetrySession(messages=[{"role": "user", "content": "s2"}], call_model=m_mixed_s2),
+        )
+        assert isinstance(out_mixed_s2, StageAccepted)
+        assert out_mixed_s2.attempts == 2
+        assert len(m_mixed_s2.calls) == 1
 
 
 class TestSlice2StructuredRetryFeedback:
@@ -800,7 +937,7 @@ class TestSlice3TurnAdaptersPlaceholderAndExceptions:
         assert override_spy == [(valid_raw, "r")]
         assert out_override.messages[-1]["custom_tag"] == "override"
 
-    def test_accepted_turn_append_is_idempotent_and_skips_empty_content(self) -> None:
+    def test_accepted_turn_append_is_idempotent_and_preserves_reasoning_only_json(self) -> None:
         adj = StageAdjudicator()
         valid_raw = json.dumps(_valid_stage1(), ensure_ascii=False)
 
@@ -832,7 +969,8 @@ class TestSlice3TurnAdaptersPlaceholderAndExceptions:
         assert out_str.reply is None
         assert out_str.messages[-1] == {"role": "assistant", "content": valid_raw}
 
-        # JSON came solely from reasoning_content (content is empty) -> do not append blank turn
+        # JSON came solely from reasoning_content (content is empty) -> winning assistant turn
+        # is preserved using coalesced raw_text while still forwarding reasoning_content.
         out_reasoning_only = adj.adjudicate(
             _FakeReply(content="", reasoning_content=valid_raw),
             Stage1Request(),
@@ -842,7 +980,35 @@ class TestSlice3TurnAdaptersPlaceholderAndExceptions:
             ),
         )
         assert isinstance(out_reasoning_only, StageAccepted)
-        assert out_reasoning_only.messages == [{"role": "user", "content": "s1"}]
+        assert out_reasoning_only.messages == [
+            {"role": "user", "content": "s1"},
+            {"role": "assistant", "content": valid_raw},
+        ]
+
+        # Custom format_assistant_turn receives coalesced raw_text AND original reasoning_content
+        reasoning_prose = f"深度思考后给出JSON：\n```json\n{valid_raw}\n```"
+        seen_turn: list[tuple[str, str]] = []
+
+        def reasoning_adapter(content: str, reasoning: str) -> dict[str, Any]:
+            seen_turn.append((content, reasoning))
+            return {"role": "assistant", "content": content, "reasoning_content": reasoning}
+
+        out_reasoning_custom = adj.adjudicate(
+            _FakeReply(content="   ", reasoning_content=reasoning_prose),
+            Stage1Request(),
+            retry=RetrySession(
+                messages=[{"role": "user", "content": "s1"}],
+                call_model=_ScriptedModel([]),
+                format_assistant_turn=reasoning_adapter,
+            ),
+        )
+        assert isinstance(out_reasoning_custom, StageAccepted)
+        assert seen_turn == [(valid_raw, reasoning_prose)]
+        assert out_reasoning_custom.messages[-1] == {
+            "role": "assistant",
+            "content": valid_raw,
+            "reasoning_content": reasoning_prose,
+        }
 
     def test_call_model_exceptions_propagate_untouched_without_sleep_or_extra_calls(self) -> None:
         from unittest.mock import patch

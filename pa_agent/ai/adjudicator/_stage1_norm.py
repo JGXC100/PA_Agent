@@ -13,6 +13,7 @@ from pa_agent.ai.adjudicator._aliases import (
     GATE_12_GENERIC_BRANCHES,
     GATE_END_NODE_IDS,
     GATE_RESULT_ANSWER_ALIASES,
+    OPPOSITE_BAR_TYPES,
     PATTERN_MISPLACED_AS_CYCLE,
     PROCEED_FINAL_TOKENS,
     STRATEGY_FILE_ALIASES,
@@ -39,15 +40,6 @@ logger = logging.getLogger(__name__)
 
 _PROG_REF_BLOCK_RE = re.compile(r"【程序参考数据（[^】]*）：.*?】", re.DOTALL)
 _SCALE_CONFLICT_CONF_CAP = 55
-
-_OPPOSITE_BAR_TYPES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("trend_bull", "trend_bear"),
-        ("trend_bear", "trend_bull"),
-        ("outside_bull", "outside_bear"),
-        ("outside_bear", "outside_bull"),
-    }
-)
 
 _INCREMENTAL_TRACKED_FIELDS: tuple[str, ...] = (
     "cycle_position",
@@ -679,7 +671,7 @@ def _auto_fix_bar_by_bar_types(
             continue
         declared = str(item.get("bar_type", "") or "").strip().lower()
         computed = str(feat.bar_type or "").strip().lower()
-        if declared and computed and (declared, computed) in _OPPOSITE_BAR_TYPES:
+        if declared and computed and OPPOSITE_BAR_TYPES.get(declared) == computed:
             item["bar_type"] = computed
             repairs.append(f"auto_fixed_bar_type:K{seq}:{declared}->{computed}")
             logger.info(

@@ -23,9 +23,6 @@ mutations of immutable thesis fields across retries.
 """
 from __future__ import annotations
 
-# Legacy flag kept for tests/docs; retry is governed by ValidationSettings.
-STAGE2_VALIDATION_AUTO_RETRY = False
-
 import dataclasses
 import logging
 from datetime import datetime

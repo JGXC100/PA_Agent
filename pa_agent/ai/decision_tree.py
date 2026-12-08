@@ -232,7 +232,7 @@ def load_decision_tree(path: Path | None = None) -> dict[str, Any]:
 
 
 _BAR_RANGE_ALIASES = frozenset({"全局", "全图", "整体", "全部", "all"})
-_PENDING_BAR_RANGE_VALUES = frozenset(
+PENDING_BAR_RANGE_VALUES = frozenset(
     {
         "pending",
         "tbd",
@@ -245,6 +245,7 @@ _PENDING_BAR_RANGE_VALUES = frozenset(
         "等待",
     }
 )
+_PENDING_BAR_RANGE_VALUES = PENDING_BAR_RANGE_VALUES
 
 
 def _cap_bar_seq(seq: int, max_seq: int | None) -> int:
