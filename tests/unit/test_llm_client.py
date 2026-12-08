@@ -518,3 +518,41 @@ def test_configured_model_name_is_sent_verbatim_on_gateway(model: str) -> None:
 
     sent = [c.kwargs["model"] for c in mock_openai.return_value.chat.completions.create.call_args_list]
     assert sent == [model, model]
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_gateway_thinking_effort_comes_from_user_config(effort: str) -> None:
+    settings = AIProviderSettings(
+        model="doubao-seed-2-1-lite-260915",
+        base_url=ARK_BASE_URL,
+        api_key="sk-ark",
+        thinking=True,
+        reasoning_effort=effort,
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+
+    kwargs = mock_openai.return_value.chat.completions.create.call_args.kwargs
+    assert kwargs["reasoning_effort"] == effort
+    assert kwargs["extra_body"]["thinking"]["type"] == "enabled"
+
+
+def test_gateway_max_effort_is_clamped_to_high() -> None:
+    """The gateway only accepts low/medium/high; protocol compat clamps max."""
+    settings = AIProviderSettings(
+        model="doubao-seed-2-1-lite-260915",
+        base_url=ARK_BASE_URL,
+        api_key="sk-ark",
+        thinking=True,
+        reasoning_effort="max",
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+
+    assert mock_openai.return_value.chat.completions.create.call_args.kwargs["reasoning_effort"] == "high"

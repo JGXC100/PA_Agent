@@ -69,17 +69,6 @@ def test_ark_thinking_enabled_uses_enabled_not_adaptive():
     assert effort == "low"
 
 
-def test_ark_effort_always_low():
-    """主网关一律使用 low（用户要求：不论设置里选什么）。"""
-    extra, effort = _resolve_thinking_params(
-        _settings("glm-5-3-flash-260828", thinking=True, effort="max"),
-        thinking=None,
-        reasoning_effort=None,
-    )
-    assert extra["thinking"]["type"] == "enabled"
-    assert effort == "low"
-
-
 def test_ark_thinking_disabled():
     extra, effort = _resolve_thinking_params(
         _settings("kimi-k3-1-pro-261024", thinking=False),

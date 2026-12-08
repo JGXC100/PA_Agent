@@ -435,13 +435,13 @@ def _resolve_thinking_params(
 
     if _is_ark(settings.base_url):
         # 主网关：thinking.type 只认 enabled/disabled（不接受 adaptive），
-        # 强度用 reasoning_effort；上游只支持 low/medium/high。
-        # 不论设置里选的是什么，主网关一律用 low（实测 low 比 high/max 快数倍，
-        # 且关闭思考时正文冗长、反而更慢）。
+        # 强度用 reasoning_effort，取自用户配置；上游只支持 low/medium/high，
+        # 因此把 max 夹到 high 以免 400。
         if _thinking:
-            from pa_agent.ai.gateway_pool import GATEWAY_THINKING_EFFORT
-
-            return {"thinking": {"type": "enabled"}}, GATEWAY_THINKING_EFFORT
+            _effort = _adaptive_output_effort(_effort)
+            if _effort == "max":
+                _effort = "high"
+            return {"thinking": {"type": "enabled"}}, _effort
         return {"thinking": {"type": "disabled"}}, None
 
     if _is_native_api(settings.base_url) or _is_native_model(model):

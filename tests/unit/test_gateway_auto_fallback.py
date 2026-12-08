@@ -15,7 +15,6 @@ import pytest
 from pa_agent.ai.gateway_pool import (
     GATEWAY_BASE_URL,
     GATEWAY_MODEL_POOL,
-    GATEWAY_THINKING_EFFORT,
     gateway_fallback_models,
     ensure_gateway_fallbacks,
     is_gateway_base,
@@ -45,15 +44,6 @@ def test_alias_maps_to_real_model_id():
     assert resolve_gateway_model("deepseek-flash") == "deepseek-v4-1-flash-economy-261017"
     assert resolve_gateway_model("DeepSeek-Flash") == "deepseek-v4-1-flash-economy-261017"
     assert resolve_gateway_model("doubao-seed-evolving") == "doubao-seed-evolving"
-
-
-def test_ark_always_uses_low_effort():
-    for effort in ("low", "medium", "high", "max"):
-        p = _ark()
-        p.reasoning_effort = effort
-        body, sent_effort = _resolve_thinking_params(p, thinking=None, reasoning_effort=None)
-        assert body["thinking"]["type"] == "enabled"
-        assert sent_effort == GATEWAY_THINKING_EFFORT == "low"
 
 
 def test_ark_thinking_off_sends_disabled():
