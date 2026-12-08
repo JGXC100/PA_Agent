@@ -79,63 +79,14 @@ def _is_native_api(base_url: str) -> bool:
 
 
 def _is_native_model(model: str) -> bool:
-    """True for 上游 model ids; excludes QClaw/WorkBuddy/TRAE/Qoder Agent aliases."""
-    m = (model or "").lower()
-    if m in ("openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc"):
-        return False
-    if m.startswith("openclaw/") or m.startswith("openclaw_wb/") or m.startswith("openclaw_twc/") or m.startswith("openclaw_qc/"):
-        return False
-    return "deepseek" in m
-
-
-def _is_qclaw_openclaw_agent(settings: AIProviderSettings) -> bool:
-    """True when requests go through QClaw's public-gateway OpenClaw Agent."""
-    from pa_agent.ai.qclaw_connector import detect_qclaw, is_openclaw_model
-
-    if not detect_qclaw():
-        return False
-    model = settings.model or ""
-    return is_openclaw_model(model)
-
-
-def _openclaw_agent_request_extra(settings: AIProviderSettings) -> dict[str, Any]:
-    """Ask QClaw/WorkBuddy Agent to answer in-chat only (no exec/write tool loop)."""
-    if _is_qclaw_openclaw_agent(settings) or _is_workbuddy_agent(settings):
-        return {"tool_choice": "none"}
-    return {}
-
-
-def _is_workbuddy_agent(settings: AIProviderSettings) -> bool:
-    """True when requests go through WorkBuddy's model route."""
-    from pa_agent.ai.workbuddy_connector import is_workbuddy_route
-
-    return is_workbuddy_route(settings)
-
-
-def _is_openclaw_agent_model(model: str) -> bool:
-    """True for QClaw/WorkBuddy/TRAE/Qoder OpenClaw Agent model aliases."""
-    m = (model or "").lower()
-    return (
-        m in ("openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc")
-        or m.startswith("openclaw/")
-        or m.startswith("openclaw_wb/")
-        or m.startswith("openclaw_twc/")
-        or m.startswith("openclaw_qc/")
-    )
+    """True for 上游 model ids."""
+    return "deepseek" in (model or "").lower()
 
 
 def supports_kv_prefix_chain(settings: AIProviderSettings | None) -> bool:
-    """Whether Stage 2 may chain after Stage 1 messages for 上游 KV prefix cache.
-
-    OpenClaw Agent routes misread ``system + stage1_user + stage2_user`` as a
-    finished chat and reply with prose menus; those providers stay standalone.
-    """
+    """Whether Stage 2 may chain after Stage 1 messages for 上游 KV prefix cache."""
     if settings is None:
         return True
-    if _is_qclaw_openclaw_agent(settings) or _is_workbuddy_agent(settings):
-        return False
-    if _is_openclaw_agent_model(settings.model):
-        return False
     # 第三方网关 代理真实 上游 模型，同样支持 KV prefix cache（两级推理链）。
     return (
         _is_native_api(settings.base_url)
@@ -160,25 +111,8 @@ def _extract_cached_prompt_tokens(usage: Any) -> int:
 
 
 def _effective_api_model(settings: AIProviderSettings) -> str:
-    """Model id sent to the upstream API: the user's configured model, verbatim.
-
-    Only the WorkBuddy agent route still resolves its own model ids (removed
-    together with the local AI tool connectors).
-    """
-    if _is_workbuddy_agent(settings):
-        from pa_agent.ai.workbuddy_connector import resolve_workbuddy_api_model
-
-        return resolve_workbuddy_api_model(settings.model)
+    """Model id sent to the upstream API: the user's configured model, verbatim."""
     return settings.model
-
-
-def _workbuddy_agent_request_extra(settings: AIProviderSettings) -> dict[str, Any]:
-    """Add WorkBuddy-specific request parameters.
-
-    Returns empty dict if not using WorkBuddy agent route.
-    WorkBuddy uses the same tool_choice: none strategy as QClaw.
-    """
-    return _openclaw_agent_request_extra(settings)
 
 
 def _is_kkai_openai_proxy(base_url: str) -> bool:
@@ -447,7 +381,7 @@ def _resolve_thinking_params(
     if _is_native_api(settings.base_url) or _is_native_model(model):
         # 上游 v4+ requires thinking.type=adaptive + output_config.effort;
         # the old "enabled"/"disabled" values are no longer accepted.
-        # Also covers 上游 models proxied through non-native gateways (e.g. QClaw).
+        # Also covers 上游 models proxied through non-native gateways.
         if _thinking:
             extra_body: dict[str, Any] = {
                 "thinking": {"type": "adaptive"},
@@ -536,7 +470,7 @@ class LLMClient:
         self._log = logger_ or logger
 
     def update_provider(self, settings: AIProviderSettings) -> None:
-        """Replace in-memory provider settings (e.g. after QClaw auto-fallback)."""
+        """Replace in-memory provider settings."""
         self._settings = settings
 
     def _new_sdk_client(self) -> Any:
@@ -575,7 +509,6 @@ class LLMClient:
         extra_body, _effort = _resolve_thinking_params(
             self._settings, thinking=thinking, reasoning_effort=reasoning_effort
         )
-        extra_body = {**extra_body, **_openclaw_agent_request_extra(self._settings)}
         api_messages, system_param = _prepare_api_messages(self._settings, messages)
         if system_param:
             extra_body = {**extra_body, "system": system_param}
@@ -735,24 +668,9 @@ class LLMClient:
         if cancel_token is not None and cancel_token.is_set():
             raise CancelledError("Request cancelled before API call")
 
-        from pa_agent.ai.qoder_connector import is_openclaw_qc_model
-        from pa_agent.ai.trae_connector import is_openclaw_twc_model
-
-        if is_openclaw_twc_model(self._settings.model):
-            raise RuntimeError(
-                "模型 openclaw_twc 必须使用 TRAE Work CN 路由，但当前仍在使用 LLMClient。"
-                "请在「AI 模型」设置中重新保存，或重启应用后再分析。"
-            )
-        if is_openclaw_qc_model(self._settings.model):
-            raise RuntimeError(
-                "模型 openclaw_qc 必须使用 Qoder CN 路由，但当前仍在使用 LLMClient。"
-                "请在「AI 模型」设置中重新保存，或重启应用后再分析。"
-            )
-
         extra_body, _effort = _resolve_thinking_params(
             self._settings, thinking=thinking, reasoning_effort=reasoning_effort
         )
-        extra_body = {**extra_body, **_openclaw_agent_request_extra(self._settings)}
         api_messages, system_param = _prepare_api_messages(self._settings, messages)
         if system_param:
             extra_body = {**extra_body, "system": system_param}
