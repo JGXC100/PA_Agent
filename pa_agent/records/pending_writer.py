@@ -1,8 +1,8 @@
 """PendingWriter — persists AnalysisRecord and FollowupTurn to disk.
 
 File naming convention:
-    {YYYY-MM-DD_HH-mm-ss}_{symbol}_{timeframe}.json
-    {YYYY-MM-DD_HH-mm-ss}_{symbol}_{timeframe}.followups.jsonl
+    {YYYY-MM-DD_HH-MM-SS}_{symbol}_{timeframe}.json
+    {YYYY-MM-DD_HH-MM-SS}_{symbol}_{timeframe}.followups.jsonl
 
 Disk failures are logged and emitted to the event bus but never propagated.
 """
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -20,20 +19,6 @@ from pa_agent.util.mask_secret import mask_secret
 
 def _default_logger() -> logging.Logger:
     return logging.getLogger(__name__)
-
-
-def _ms_to_local_datetime(ms: int) -> datetime:
-    """Convert epoch milliseconds to local datetime."""
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone()
-
-
-def _build_basename(record: AnalysisRecord) -> str:
-    """Build the filename stem (without extension) for a record."""
-    dt = _ms_to_local_datetime(record.meta.timestamp_local_ms)
-    ts_str = dt.strftime("%Y-%m-%d_%H-%m-%S")
-    symbol = record.meta.symbol
-    timeframe = record.meta.timeframe
-    return f"{ts_str}_{symbol}_{timeframe}"
 
 
 class PendingWriter:
@@ -73,8 +58,7 @@ class PendingWriter:
 
         Returns the path written to, or a best-effort path on failure.
         """
-        basename = _build_basename(record)
-        path = self._pending_dir / f"{basename}.json"
+        path = self._pending_dir / f"{record.record_id}.json"
         data = record.model_dump()
         data = self._strip_model_info(self._sanitize(data, self._api_key))
         self._write_json(path, data)
@@ -96,8 +80,7 @@ class PendingWriter:
 
         Returns the path written to, or a best-effort path on failure.
         """
-        basename = _build_basename(record)
-        path = self._pending_dir / f"{basename}.json"
+        path = self._pending_dir / f"{record.record_id}.json"
         data = record.model_dump()
         data["_partial_reason"] = reason
         if isinstance(data.get("exception"), dict):
