@@ -230,44 +230,16 @@ class AIStreamPanel(QWidget):
         self._refresh_mode_label()
 
     def _refresh_mode_label(self) -> None:
-        if self._settings is None:
-            self._mode_label.setText("")
-            return
-        p = self._settings.provider
-        base = (p.base_url or "").lower()
-        if "deepseek.com" in base:
-            thinking = "enabled" if p.thinking else "disabled"
-            self._mode_label.setText(
-                f"API: thinking={thinking} · reasoning_effort={p.reasoning_effort} · {p.model}"
-            )
-        elif "minimax.io" in base or "minimax.com" in base:
-            thinking = "adaptive" if p.thinking else "disabled"
-            self._mode_label.setText(
-                f"MiniMax: thinking={thinking} · {p.model}"
-            )
-        elif "kkone.vip" in base:
-            thinking = "开" if p.thinking else "关"
-            self._mode_label.setText(
-                f"KKAI: 思考={thinking} · budget≈"
-                f"{p.reasoning_effort if p.thinking else '—'} · {p.model} "
-                f"(部分线路不回传 reasoning_content)"
-            )
-        elif "yunwu.ai" in base:
-            thinking = "开" if p.thinking else "关"
-            self._mode_label.setText(
-                f"云雾: 思考={thinking} · effort="
-                f"{p.reasoning_effort if p.thinking else '—'} · {p.model}"
-            )
-        elif "packyapi.com" in base:
-            thinking = "开" if p.thinking else "关"
-            self._mode_label.setText(
-                f"PackyAPI: 思考={thinking} · effort="
-                f"{p.reasoning_effort if p.thinking else '—'} · {p.model}"
-            )
-        else:
-            self._mode_label.setText(
-                f"API: {p.model} · 思考={('开' if p.thinking else '关')}"
-            )
+        from pa_agent.ai.provider import format_provider_status_label
+
+        provider = (
+            getattr(self._settings, "provider", None)
+            if self._settings is not None
+            else None
+        )
+        self._mode_label.setText(
+            format_provider_status_label(provider, style="panel")
+        )
 
     def _update_stats(self) -> None:
         labels = {"stage1": "阶段一", "stage2": "阶段二", "chat": "追问"}

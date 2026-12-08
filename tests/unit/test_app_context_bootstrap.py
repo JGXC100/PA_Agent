@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pa_agent.ai.llm_client import LLMClient
+from pa_agent.ai.provider import LLMClient
 from pa_agent.app_context import AppContext
 
 _FORBIDDEN_MODULES = (
@@ -168,7 +168,18 @@ def test_bootstrap_wires_stage_adjudicator_with_dynamic_mimo_turn_adapter(
     assert isinstance(outcome_non_mimo, StageAccepted)
     assert "reasoning_content" not in outcome_non_mimo.messages[-1]
 
-    # 3. Replace ctx.settings with a new Settings configured for MiMo -> preserved again.
+    # 3. Mutate provider settings in place to B.AI -> reasoning_content preserved.
+    ctx.settings.provider.model = "deepseek-v4-flash"
+    ctx.settings.provider.base_url = "https://api.b.ai/v1"
+    outcome_bai = ctx.adjudicator.adjudicate(
+        reply,
+        Stage1Request(),
+        retry=RetrySession(messages=base_messages, call_model=lambda _m: reply),
+    )
+    assert isinstance(outcome_bai, StageAccepted)
+    assert outcome_bai.messages[-1].get("reasoning_content") == "step-by-step mimo thought"
+
+    # 4. Replace ctx.settings with a new Settings configured for MiMo -> preserved again.
     ctx.settings = Settings(
         provider=AIProviderSettings(
             model="mimo-v2-flash",

@@ -12,7 +12,7 @@ import httpx
 import openai
 import pytest
 
-from pa_agent.ai.llm_client import LLMClient
+from pa_agent.ai.provider import CancelledError, LLMClient
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
@@ -287,3 +287,18 @@ def test_quota_text_in_model_output_is_reported_as_generic_quota_error(
     assert record.exception["stage"] == "stage1"
     assert "当前 API 额度不足" in record.exception["message"]
     assert "OpenClaw" not in record.exception["message"]
+
+
+def test_provider_cancelled_error_propagates_unchanged(
+    frame, pending_writer, assembler, exp_reader, config_dir
+):
+    client = MagicMock(spec=LLMClient)
+    client.stream_chat.side_effect = CancelledError("user cancelled mid-stream")
+
+    with pytest.raises(CancelledError, match="user cancelled mid-stream"):
+        _orchestrator(
+            client, _settings(),
+            assembler=assembler, pending_writer=pending_writer, exp_reader=exp_reader,
+        ).submit(frame=frame, cancel_token=CancelToken(), on_event=lambda _e: None)
+
+    pending_writer.save_partial.assert_not_called()

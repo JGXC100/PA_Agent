@@ -12,13 +12,13 @@ import json
 from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
-    from pa_agent.ai.llm_client import LLMClient
     from pa_agent.ai.prompt_assembler import PromptAssembler
+    from pa_agent.ai.provider import LLMClient
     from pa_agent.ai.session_ledger import SessionTokenLedger
     from pa_agent.config.settings import Settings
     from pa_agent.records.pending_writer import PendingWriter
 
-from pa_agent.ai.llm_client import AIReply
+from pa_agent.ai.provider import AIReply, CancelledError, format_assistant_turn
 from pa_agent.records.schema import AnalysisRecord, FollowupTurn
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
@@ -288,24 +288,21 @@ class FreeChatSession:
         history_for_api: list[dict] = list(self._cached_prefix)  # copy stable prefix
 
         # Previous free-chat turns from history_full
-        preserve_mimo = False
-        if self._settings is not None:
-            from pa_agent.ai.mimo_compat import is_mimo_provider
-
-            provider = getattr(self._settings, "provider", None)
-            if provider is not None:
-                preserve_mimo = is_mimo_provider(
-                    getattr(provider, "base_url", ""),
-                    getattr(provider, "model", ""),
-                )
+        provider = (
+            getattr(self._settings, "provider", None)
+            if self._settings is not None
+            else None
+        )
         for msg in self._history_full:
             if msg["role"] == "user":
                 history_for_api.append({"role": "user", "content": msg["content"]})
             elif msg["role"] == "assistant":
-                assistant_msg: dict = {"role": "assistant", "content": msg["content"]}
-                if (self.keep_reasoning_in_resend or preserve_mimo) and msg.get(
-                    "reasoning_content"
-                ):
+                assistant_msg = format_assistant_turn(
+                    provider,
+                    msg["content"],
+                    msg.get("reasoning_content"),
+                )
+                if self.keep_reasoning_in_resend and msg.get("reasoning_content"):
                     assistant_msg["reasoning_content"] = msg["reasoning_content"]
                 history_for_api.append(assistant_msg)
 
@@ -333,8 +330,6 @@ class FreeChatSession:
             )
 
         # ── 3. Check cancellation before API call ─────────────────────────────
-        from pa_agent.ai.llm_client import CancelledError
-
         if cancel_token.is_set():
             # Persist a cancelled turn and re-raise
             cancelled_turn = FollowupTurn(

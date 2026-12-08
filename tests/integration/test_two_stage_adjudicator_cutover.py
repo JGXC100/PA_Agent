@@ -5,6 +5,8 @@ import copy
 import json
 from unittest.mock import MagicMock
 
+import pytest
+
 from pa_agent.ai.adjudicator import StageAdjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.app_context import make_provider_turn_formatter
@@ -136,15 +138,23 @@ def test_stage1_rejection_persists_structured_diagnostics(
     assert pending_writer.save_partial.call_args[0][1] == "stage1_b"
 
 
+@pytest.mark.parametrize(
+    ("model", "base_url"),
+    [
+        ("mimo-v2.5-pro", "https://api.xiaomimimo.com/v1"),
+        ("deepseek-v4-flash", "https://api.b.ai/v1"),
+    ],
+    ids=["mimo", "bai"],
+)
 def test_orchestrator_retry_uses_injected_mimo_turn_adapter(
-    frame, pending_writer, assembler, exp_reader
+    model: str, base_url: str, frame, pending_writer, assembler, exp_reader
 ) -> None:
-    """Provider-aware turn adapter wired via AppContext preserves MiMo reasoning on retry."""
+    """Provider-aware turn adapter wired via AppContext preserves MiMo and B.AI reasoning on retry."""
     settings = Settings(
         provider=AIProviderSettings(
-            model="mimo-v2.5-pro",
-            base_url="https://api.xiaomimimo.com/v1",
-            api_key="sk-mimo-test",
+            model=model,
+            base_url=base_url,
+            api_key="sk-provider-test",
         ),
         validation=ValidationSettings(
             normalization_mode="lenient",
