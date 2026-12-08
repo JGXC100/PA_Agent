@@ -1,15 +1,70 @@
-"""Property-based tests for next_bar_prediction normalizer + validator (T4, T6).
+"""Property-based tests for next_bar_prediction adjudication (T4, T6).
 
-Covers correctness properties P1–P7 from design.md.
+Covers correctness properties P1–P7 from design.md through the StageAdjudicator public seam.
 """
 from __future__ import annotations
 
 import copy
-from hypothesis import given, settings as h_settings, assume
+import json
+
+from hypothesis import given, settings as h_settings
 from hypothesis import strategies as st
 
-from pa_agent.ai.json_validator import JsonValidator
-from pa_agent.ai.stage2_normalizer import _normalize_next_bar_prediction
+from pa_agent.ai.adjudicator import (
+    Stage2Request,
+    StageAccepted,
+    StageRejected,
+)
+from tests.fixtures.adjudicators import schema_test_adjudicator
+
+_ADJUDICATOR = schema_test_adjudicator()
+
+
+def _wrap_prediction(pred: dict) -> dict:
+    return {
+        "decision": {
+            "order_type": "不下单",
+            "order_direction": None,
+            "entry_price": None,
+            "take_profit_price": None,
+            "take_profit_price_2": None,
+            "stop_loss_price": None,
+            "reasoning": "test",
+            "diagnosis_confidence": 40,
+            "diagnosis_confidence_reasoning": "test",
+            "trade_confidence": 30,
+            "trade_confidence_reasoning": "test",
+            "estimated_win_rate": None,
+            "estimated_win_rate_reasoning": "test",
+            "key_factors": [],
+            "watch_points": [],
+            "risk_assessment": "test",
+            "invalidation_condition": "test",
+        },
+        "diagnosis_summary": {
+            "cycle_position": "normal_channel",
+            "direction": "bullish",
+            "key_signals": [],
+        },
+        "decision_trace": [
+            {
+                "node_id": "10.3",
+                "question": "交易者方程是否通过？",
+                "answer": "否",
+                "reason": "test",
+                "bar_range": "K1",
+            }
+        ],
+        "terminal": {"node_id": "10.3", "outcome": "wait", "label": "test"},
+        "next_bar_prediction": copy.deepcopy(pred),
+    }
+
+
+def _adjudicate_prediction(pred: dict):
+    return _ADJUDICATOR.adjudicate(
+        json.dumps(_wrap_prediction(pred), ensure_ascii=False),
+        Stage2Request(include_next_bar_prediction=True),
+    )
 
 
 # ── Strategies ────────────────────────────────────────────────────────────────
@@ -51,15 +106,17 @@ _prediction_dict = st.fixed_dictionaries(
 )
 
 
-# ── P4: Reasoning length ≤ 1500 after normalization ──────────────────────────
+# ── P4: Reasoning length ≤ 1500 after adjudication ───────────────────────────
 
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p4_reasoning_length_bounded(pred: dict):
-    """After normalization, reasoning length must be ≤ 1500."""
-    _normalize_next_bar_prediction(pred)
-    if isinstance(pred.get("reasoning"), str):
-        assert len(pred["reasoning"]) <= 1500
+    """After adjudication acceptance, reasoning length must be ≤ 1500."""
+    outcome = _adjudicate_prediction(pred)
+    if isinstance(outcome, StageAccepted):
+        nb = outcome.payload["next_bar_prediction"]
+        assert isinstance(nb.get("reasoning"), str)
+        assert len(nb["reasoning"]) <= 1500
 
 
 # ── P5: features_used minimum set + dedup ────────────────────────────────────
@@ -68,24 +125,29 @@ def test_p4_reasoning_length_bounded(pred: dict):
 @h_settings(max_examples=200)
 def test_p5_features_used_min_set_dedup(pred: dict):
     """features_used must contain stage1_diagnosis and be deduplicated."""
-    _normalize_next_bar_prediction(pred)
-    feats = pred.get("features_used")
-    assert isinstance(feats, list)
-    assert "stage1_diagnosis" in feats
-    assert len(feats) == len(set(feats)), f"Duplicates found: {feats}"
+    outcome = _adjudicate_prediction(pred)
+    if isinstance(outcome, StageAccepted):
+        feats = outcome.payload["next_bar_prediction"].get("features_used")
+        assert isinstance(feats, list)
+        assert "stage1_diagnosis" in feats
+        assert len(feats) == len(set(feats)), f"Duplicates found: {feats}"
 
 
-# ── P6: Normalizer is idempotent and orthogonal to order_type ────────────────
+# ── P6: Adjudicator normalization is idempotent ──────────────────────────────
 
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p6_normalizer_idempotent(pred: dict):
-    """Applying normalization twice produces the same result."""
-    first = copy.deepcopy(pred)
-    _normalize_next_bar_prediction(first)
-    second = copy.deepcopy(first)
-    _normalize_next_bar_prediction(second)
-    assert first == second
+    """Adjudicating an accepted prediction twice produces the same next_bar_prediction."""
+    first = _adjudicate_prediction(pred)
+    if not isinstance(first, StageAccepted):
+        return
+    second = _ADJUDICATOR.adjudicate(
+        json.dumps(first.payload, ensure_ascii=False),
+        Stage2Request(include_next_bar_prediction=True),
+    )
+    assert isinstance(second, StageAccepted)
+    assert first.payload["next_bar_prediction"] == second.payload["next_bar_prediction"]
 
 
 # ── P1: Probabilities are valid [0, 100] ints with sum in [99, 101] ──────────
@@ -93,17 +155,20 @@ def test_p6_normalizer_idempotent(pred: dict):
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p1_probabilities_valid_after_normalize(pred: dict):
-    """After normalization, if not unpredictable, probabilities must be valid ints."""
-    _normalize_next_bar_prediction(pred)
-    if pred.get("unpredictable"):
-        return  # unpredictable → probabilities=None
-    probs = pred.get("probabilities")
-    if not isinstance(probs, dict):
-        return  # unparseable → validator catches it
+    """After acceptance, if not unpredictable, probabilities must be valid ints summing to [99, 101]."""
+    outcome = _adjudicate_prediction(pred)
+    if not isinstance(outcome, StageAccepted):
+        return
+    nb = outcome.payload["next_bar_prediction"]
+    if nb.get("unpredictable"):
+        return
+    probs = nb.get("probabilities")
+    assert isinstance(probs, dict)
     for key in ("bullish", "bearish", "neutral"):
         val = probs.get(key)
         assert isinstance(val, int), f"{key} is not int: {val}"
         assert 0 <= val <= 100, f"{key} out of range: {val}"
+    assert 99 <= sum(probs[k] for k in ("bullish", "bearish", "neutral")) <= 101
 
 
 # ── P2: direction = argmax after normalization ───────────────────────────────
@@ -111,14 +176,17 @@ def test_p1_probabilities_valid_after_normalize(pred: dict):
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p2_direction_equals_argmax(pred: dict):
-    """After normalization, direction must equal argmax of probabilities."""
-    _normalize_next_bar_prediction(pred)
-    if pred.get("unpredictable"):
+    """After acceptance, direction must equal argmax of probabilities."""
+    outcome = _adjudicate_prediction(pred)
+    if not isinstance(outcome, StageAccepted):
         return
-    probs = pred.get("probabilities")
+    nb = outcome.payload["next_bar_prediction"]
+    if nb.get("unpredictable"):
+        return
+    probs = nb.get("probabilities")
     if not isinstance(probs, dict):
         return
-    direction = pred.get("direction")
+    direction = nb.get("direction")
     if direction is None:
         return
     order = ("bullish", "bearish", "neutral")
@@ -132,21 +200,27 @@ def test_p2_direction_equals_argmax(pred: dict):
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p3_unpredictable_null_consistency(pred: dict):
-    """If unpredictable=true after normalize, direction and probabilities must be None."""
-    _normalize_next_bar_prediction(pred)
-    if pred.get("unpredictable"):
-        assert pred.get("direction") is None
-        assert pred.get("probabilities") is None
+    """If unpredictable=true after acceptance, direction and probabilities must be None."""
+    outcome = _adjudicate_prediction(pred)
+    if not isinstance(outcome, StageAccepted):
+        return
+    nb = outcome.payload["next_bar_prediction"]
+    if nb.get("unpredictable"):
+        assert nb.get("direction") is None
+        assert nb.get("probabilities") is None
 
 
-# ── P7: Validator c-category errors have correct prefix ──────────────────────
+# ── P7: Rejection prediction diagnostics carry next_bar_prediction field_path ─
 
 @given(pred=_prediction_dict)
 @h_settings(max_examples=200)
 def test_p7_validator_error_prefix(pred: dict):
-    """All _check_next_bar_prediction errors must start with next_bar_prediction."""
-    _normalize_next_bar_prediction(pred)
-    obj = {"next_bar_prediction": pred}
-    errors = JsonValidator._check_next_bar_prediction(obj)
-    for e in errors:
-        assert e.startswith("next_bar_prediction."), f"Bad prefix: {e}"
+    """All prediction diagnostics for next_bar_prediction must target next_bar_prediction.*."""
+    outcome = _adjudicate_prediction(pred)
+    if isinstance(outcome, StageRejected):
+        for diag in outcome.diagnostics:
+            if diag.kind == "prediction":
+                assert diag.field_path is not None
+                assert diag.field_path.startswith("next_bar_prediction"), (
+                    f"Bad field_path: {diag.field_path}"
+                )

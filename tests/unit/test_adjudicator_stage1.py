@@ -1523,6 +1523,53 @@ class TestStage1AdditionalMigratedCoverage:
         assert isinstance(out.payload.get("resistance_levels"), list)
         assert len(out.payload["support_levels"]) + len(out.payload["resistance_levels"]) > 0
 
+    def test_proceed_final_rationale_and_incremental_delta_coherence_rules(self) -> None:
+        # Proceed gate automatically appends final rationale during normalization so trace_semantic_checks passes
+        raw_no_rationale = _valid_stage1_dict(
+            gate_trace=[
+                {
+                    "node_id": "2.5",
+                    "question": "当前惯性强度是否足够支撑趋势跟踪？",
+                    "answer": "是",
+                    "reason": "惯性足够，结构支持继续跟踪当前方向判断。",
+                    "bar_range": "K4-K1",
+                }
+            ],
+            gate_result="proceed",
+        )
+        adj_sem = StageAdjudicator(ValidationSettings(trace_semantic_checks=True))
+        out_sem = adj_sem.adjudicate(
+            json.dumps(raw_no_rationale, ensure_ascii=False),
+            Stage1Request(),
+        )
+        assert isinstance(out_sem, StageAccepted), out_sem
+        assert "闸门通过" in out_sem.payload["gate_trace"][-1]["reason"]
+
+        # Incremental Stage 1 omitting incremental_delta synthesizes it in Normalize and passes coherence
+        prev_stage1 = _valid_stage1_dict(direction="bullish", cycle_position="normal_channel")
+        raw_inc = _valid_stage1_dict(
+            direction="bearish",
+            gate_trace=make_mandatory_gate_trace_proceed(
+                cycle_branch="normal_channel",
+                direction_branch="bearish",
+                max_seq=5,
+            ),
+        )
+        adj_coh = StageAdjudicator(ValidationSettings(stage1_coherence_checks=True))
+        out_coh = adj_coh.adjudicate(
+            json.dumps(raw_inc, ensure_ascii=False),
+            Stage1Request(
+                incremental_new_bar_count=3,
+                previous_stage1=prev_stage1,
+            ),
+        )
+        assert isinstance(out_coh, StageAccepted), out_coh
+        delta = out_coh.payload["incremental_delta"]
+        assert delta["new_closed_bars"] == ["K1", "K2", "K3"]
+        assert "direction" in delta["changed_fields"]
+        assert delta["summary"]
+
+
 
 
 

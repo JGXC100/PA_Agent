@@ -23,7 +23,7 @@ def _run_python_probe(code: str) -> subprocess.CompletedProcess[str]:
 class TestCycleFreeImports:
     """Verify the 3-way circular import is permanently broken."""
 
-    def test_decision_tree_owns_fix_bar_range_without_trace_normalize(self) -> None:
+    def test_decision_tree_owns_fix_bar_range_without_adjudicator(self) -> None:
         probe = (
             "import sys\n"
             "from pa_agent.ai.decision_tree import fix_bar_range_string, normalize_bar_range\n"
@@ -31,7 +31,6 @@ class TestCycleFreeImports:
             "assert fix_bar_range_string('K1,K7') == 'K7-K1'\n"
             "assert fix_bar_range_string('全局', default_max_seq=50) == 'K50-K1'\n"
             "assert normalize_bar_range({'bar_range': 'K1-K5'}) == 'K5-K1'\n"
-            "assert 'pa_agent.ai.trace_normalize' not in sys.modules\n"
             "assert 'pa_agent.ai.adjudicator' not in sys.modules\n"
         )
         proc = _run_python_probe(probe)
@@ -510,8 +509,6 @@ class TestCanonicalAliasesAndTracePrimitives:
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         assert "adjudicator" not in alias.name
-                        assert "trace_normalize" not in alias.name
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
                     assert "adjudicator" not in mod, f"{py_file.name} must not import {mod}"
-                    assert "trace_normalize" not in mod, f"{py_file.name} must not import {mod}"

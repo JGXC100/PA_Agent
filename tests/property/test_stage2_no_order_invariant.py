@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import json
-import pytest
+
 from hypothesis import given, settings as h_settings
 from hypothesis import strategies as st
-from pa_agent.ai.json_validator import JsonValidator, Ok, ValidationError
 
-from tests.fixtures.validators import schema_test_validator
+from pa_agent.ai.adjudicator import Stage2Request, StageAccepted, StageRejected
+from tests.fixtures.adjudicators import schema_test_adjudicator
 
-validator = schema_test_validator()
+adjudicator = schema_test_adjudicator()
 
 _ORDER_TYPES_WITH_TRADE = ["限价单", "突破单", "市价单"]
 _PRICE_FIELDS = [
@@ -114,8 +114,8 @@ def test_no_order_all_null_accepted():
     **Validates: Requirements PR3.1**
     """
     obj = _base_stage2(_base_decision(order_type="不下单"))
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, Ok), f"Expected Ok, got {result}"
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted, got {result}"
 
 
 @given(
@@ -135,9 +135,9 @@ def test_no_order_with_non_null_price_rejected(price_val) -> None:
     for field in _PRICE_FIELDS:
         decision = _base_decision(order_type="不下单", **{field: price_val})
         obj = _base_stage2(decision)
-        result = validator.validate("stage2", json.dumps(obj))
-        assert isinstance(result, ValidationError), (
-            f"Expected ValidationError for {field}={price_val!r}, got Ok"
+        result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+        assert isinstance(result, StageRejected), (
+            f"Expected StageRejected for {field}={price_val!r}, got StageAccepted"
         )
         assert result.category == "c", f"Expected category c, got {result.category!r}"
 
@@ -169,8 +169,8 @@ def test_with_order_all_fields_present_accepted(order_type: str) -> None:
             }
         )
     obj = _base_stage2(decision)
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, Ok), f"Expected Ok for {order_type}, got {result}"
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageAccepted), f"Expected StageAccepted for {order_type}, got {result}"
 
 
 def test_breakout_order_requires_extreme_basis() -> None:
@@ -184,14 +184,14 @@ def test_breakout_order_requires_extreme_basis() -> None:
         estimated_win_rate=52,
     )
     obj = _base_stage2(decision)
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, ValidationError)
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageRejected)
     assert result.category == "c"
-    assert "entry_basis_bar" in result.missing_fields
+    assert "entry_basis_bar" in result.to_record_exception()["missing_fields"]
 
 
 def test_breakout_order_direction_extreme_mismatch_auto_corrected() -> None:
-    """Wrong entry_basis_extreme is aligned in normalize_stage2 before validation."""
+    """Wrong entry_basis_extreme is aligned during Stage 2 normalization."""
     decision = _base_decision(
         order_type="突破单",
         order_direction="做多",
@@ -205,9 +205,9 @@ def test_breakout_order_direction_extreme_mismatch_auto_corrected() -> None:
         entry_rule="模型误写 low，程序应改为 high",
     )
     obj = _base_stage2(decision)
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, Ok)
-    assert result.obj["decision"]["entry_basis_extreme"] == "high"
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageAccepted)
+    assert result.payload["decision"]["entry_basis_extreme"] == "high"
 
 
 @given(order_type=st.sampled_from(_ORDER_TYPES_WITH_TRADE))
@@ -226,8 +226,8 @@ def test_with_order_null_price_rejected(order_type: str) -> None:
         stop_loss_price=2620.0,
     )
     obj = _base_stage2(decision)
-    result = validator.validate("stage2", json.dumps(obj))
-    assert isinstance(result, ValidationError), (
-        f"Expected ValidationError for {order_type} with null entry_price, got Ok"
+    result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
+    assert isinstance(result, StageRejected), (
+        f"Expected StageRejected for {order_type} with null entry_price, got StageAccepted"
     )
     assert result.category == "c"

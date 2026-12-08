@@ -1,9 +1,18 @@
-"""Full stage-1 gate_trace fixtures for validator coherence tests."""
+"""Full stage-1 gate_trace fixtures for adjudicator coherence tests."""
 from __future__ import annotations
 
 from typing import Any
 
-from pa_agent.ai.coherence_checks import STAGE1_MANDATORY_GATE_NODES
+STAGE1_MANDATORY_GATE_NODES: tuple[str, ...] = (
+    "1.1",
+    "1.2",
+    "1.3",
+    "2.1",
+    "2.2",
+    "2.3",
+    "2.4",
+    "2.5",
+)
 
 
 def make_mandatory_gate_trace_proceed(

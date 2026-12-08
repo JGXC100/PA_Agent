@@ -213,64 +213,11 @@ def test_orchestrator_retry_uses_injected_mimo_turn_adapter(
 
 
 def test_production_cutover_architectural_invariants() -> None:
-    """Zero legacy imports outside the 10 legacy files; zero provider imports in adjudicator; no post-hoc pop."""
+    """Zero provider imports in adjudicator; no post-hoc next_bar_prediction pop in orchestrator."""
     import ast
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[2]
-    legacy_files = {
-        "pa_agent/ai/json_validator.py",
-        "pa_agent/ai/stage1_normalizer.py",
-        "pa_agent/ai/stage2_normalizer.py",
-        "pa_agent/ai/trace_normalize.py",
-        "pa_agent/ai/coherence_checks.py",
-        "pa_agent/ai/trace_semantic_checks.py",
-        "pa_agent/ai/retry_policy.py",
-        "pa_agent/ai/retry_feedback.py",
-        "pa_agent/ai/validation_messages.py",
-        "pa_agent/orchestrator/validation_retry.py",
-    }
-    legacy_mods = {
-        "pa_agent.ai.json_validator",
-        "pa_agent.ai.stage1_normalizer",
-        "pa_agent.ai.stage2_normalizer",
-        "pa_agent.ai.trace_normalize",
-        "pa_agent.ai.coherence_checks",
-        "pa_agent.ai.trace_semantic_checks",
-        "pa_agent.ai.retry_policy",
-        "pa_agent.ai.retry_feedback",
-        "pa_agent.ai.validation_messages",
-        "pa_agent.orchestrator.validation_retry",
-    }
-
-    legacy_violations: list[tuple[str, int, str]] = []
-    for py in sorted((repo_root / "pa_agent").rglob("*.py")):
-        rel = py.relative_to(repo_root).as_posix()
-        if rel in legacy_files:
-            continue
-        tree = ast.parse(py.read_text(encoding="utf-8-sig"), filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if any(
-                        alias.name == m or alias.name.startswith(m + ".")
-                        for m in legacy_mods
-                    ):
-                        legacy_violations.append((rel, node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if any(mod == m or mod.startswith(m + ".") for m in legacy_mods):
-                    legacy_violations.append((rel, node.lineno, mod))
-                if (
-                    mod in ("pa_agent.records.schema", "pa_agent.records")
-                    and rel != "pa_agent/records/__init__.py"
-                ):
-                    for alias in node.names:
-                        if alias.name == "ValidationError":
-                            legacy_violations.append((rel, node.lineno, f"{mod}.{alias.name}"))
-
-    assert legacy_violations == []
-
     provider_violations: list[tuple[str, int, str]] = []
     for py in sorted((repo_root / "pa_agent" / "ai" / "adjudicator").rglob("*.py")):
         rel = py.relative_to(repo_root).as_posix()

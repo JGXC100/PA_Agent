@@ -48,8 +48,6 @@ jobs:
           # Pre-existing failures tracked in docs/agents/testing.md; remove each
           # --deselect line as its test is fixed.
           DESELECT=(
-            --deselect=tests/unit/test_json_validator.py::test_stage2_raw_sample_repair_then_parse
-            --deselect=tests/unit/test_json_validator.py::test_strip_fences_includes_repair
             --deselect=tests/unit/test_mt5_clock_skew.py::test_mt5_server_time_ms_prefers_time_msc
             --deselect=tests/unit/test_mt5_clock_skew.py::test_mt5_server_time_ms_falls_back_to_time_seconds
             --deselect=tests/unit/test_tradingview_connectivity.py::test_check_tradingview_connectivity_ok

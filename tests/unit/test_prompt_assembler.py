@@ -771,7 +771,7 @@ def test_prompt_assembler_pretty_prints_legacy_json_without_validator_or_adjudic
     from pa_agent.records.schema import AnalysisRecord, RecordMeta
 
     for mod in list(sys.modules):
-        if mod == "pa_agent.ai.json_validator" or mod.startswith("pa_agent.ai.adjudicator"):
+        if mod.startswith("pa_agent.ai.adjudicator"):
             monkeypatch.delitem(sys.modules, mod, raising=False)
 
     frame = _make_frame(5)
@@ -823,7 +823,6 @@ def test_prompt_assembler_pretty_prints_legacy_json_without_validator_or_adjudic
         "direction": "bullish",
     }
 
-    assert "pa_agent.ai.json_validator" not in sys.modules
     assert not any(m.startswith("pa_agent.ai.adjudicator") for m in sys.modules)
 
 

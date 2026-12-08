@@ -2,17 +2,12 @@
 from __future__ import annotations
 
 import copy
-import sys
 
 from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
 
 
-def test_prepare_stage2_for_ui_completes_legacy_without_mutating_and_without_legacy_import(
-    monkeypatch,
-) -> None:
+def test_prepare_stage2_for_ui_completes_legacy_without_mutating() -> None:
     """prepare_stage2_for_ui delegates to Stage Adjudicator display helper and never mutates input."""
-    monkeypatch.delitem(sys.modules, "pa_agent.ai.stage2_normalizer", raising=False)
-
     legacy = {
         "decision": {
             "order_type": "限价单",
@@ -34,7 +29,6 @@ def test_prepare_stage2_for_ui_completes_legacy_without_mutating_and_without_leg
     assert legacy == snapshot
     assert isinstance(shown.get("next_bar_prediction"), dict)
     assert isinstance(shown.get("next_cycle_prediction"), dict)
-    assert "pa_agent.ai.stage2_normalizer" not in sys.modules
 
 
 def test_prepare_stage2_for_ui_respects_skip_next_bar_toggle() -> None:
