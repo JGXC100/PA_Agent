@@ -12,7 +12,9 @@ Coordinates the full Stage 1 (diagnosis) → Stage 2 (decision) pipeline:
   9. Persist full record
 
 Cancel checks are performed before each stage and after each API call.
-Network/timeout errors are caught and recorded on the partial record.
+Only the configured client is ever called. A failed call (network / 429 / 402 /
+401 / 403 / 5xx / other) ends the analysis; the classified error, stage and
+provider error summary are recorded on the partial record.
 
 On validation failure, ``validation_retry`` may append a feedback user turn and
 re-call the API (see ``ValidationSettings.retry_*``). Semantic / safety errors
@@ -192,26 +194,6 @@ def _emit_buffered_stream(
     for i in range(0, len(text), chunk_size):
         on_token(text[i : i + chunk_size])
     return True
-
-
-def _short_text(text: Any, limit: int = 140) -> str:
-    """Flatten and truncate text for a one-line user-visible message."""
-    flat = " ".join(str(text or "").split())
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
-
-
-#: Friendly stage names for user-visible progress lines.
-_STAGE_LABELS_ZH = {"stage1": "阶段一", "stage2": "阶段二"}
-
-
-def _emit_progress(on_progress: Callable[[str], None] | None, text: str) -> None:
-    """Best-effort progress line for the UI; never break analysis if it fails."""
-    if on_progress is None or not text:
-        return
-    try:
-        on_progress(text)
-    except Exception:  # noqa: BLE001
-        logger.debug("progress callback failed", exc_info=True)
 
 
 def _is_cancel(exc: BaseException) -> bool:
