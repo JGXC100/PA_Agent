@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 from unittest.mock import MagicMock
 
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -36,7 +36,7 @@ def test_gate_wait_skips_stage2_chat(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=schema_test_validator(),
+        adjudicator=schema_test_adjudicator(),
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )

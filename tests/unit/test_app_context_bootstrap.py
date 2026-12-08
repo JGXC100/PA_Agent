@@ -96,3 +96,90 @@ def test_bootstrap_creates_llm_client_and_never_touches_local_tools_or_settings(
     # 4. No local AI tool connector or client factory module was imported.
     imported = [mod for mod in _FORBIDDEN_MODULES if mod in sys.modules]
     assert imported == []
+
+
+def test_bootstrap_wires_stage_adjudicator_with_dynamic_mimo_turn_adapter(
+    tmp_path: Path,
+) -> None:
+    """AppContext.bootstrap() injects a provider-aware turn adapter that reacts to runtime updates."""
+    from types import SimpleNamespace
+
+    from pa_agent.ai.adjudicator import (
+        RetrySession,
+        Stage1Request,
+        StageAccepted,
+        StageAdjudicator,
+    )
+    from pa_agent.config.settings import AIProviderSettings, Settings
+    from tests.fixtures.ai_payloads import VALID_STAGE1
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "provider": {
+                    "model": "mimo-v2.5-pro",
+                    "base_url": "https://api.xiaomimimo.com/v1",
+                    "api_key": "sk-mimo-test",
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    mock_ds = MagicMock()
+    with (
+        patch("pa_agent.config.paths.SETTINGS_JSON_PATH", settings_path),
+        patch("pa_agent.data.factory.create_data_source", return_value=mock_ds),
+        patch("pa_agent.util.logging.configure_logging"),
+    ):
+        ctx = AppContext.bootstrap()
+
+    assert isinstance(ctx.adjudicator, StageAdjudicator)
+    assert not hasattr(ctx, "validator")
+
+    reply = SimpleNamespace(
+        content=json.dumps(VALID_STAGE1, ensure_ascii=False),
+        reasoning_content="step-by-step mimo thought",
+        raw={"content": "ok"},
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    base_messages = [{"role": "user", "content": "diagnose"}]
+
+    # 1. MiMo active initially -> reasoning_content preserved on assistant turn.
+    outcome_mimo = ctx.adjudicator.adjudicate(
+        reply,
+        Stage1Request(),
+        retry=RetrySession(messages=base_messages, call_model=lambda _m: reply),
+    )
+    assert isinstance(outcome_mimo, StageAccepted)
+    assert outcome_mimo.messages[-1]["role"] == "assistant"
+    assert outcome_mimo.messages[-1].get("reasoning_content") == "step-by-step mimo thought"
+
+    # 2. Mutate provider settings in place to non-MiMo -> reasoning_content omitted.
+    ctx.settings.provider.model = "deepseek-reasoner"
+    ctx.settings.provider.base_url = "https://api.deepseek.com/v1"
+    outcome_non_mimo = ctx.adjudicator.adjudicate(
+        reply,
+        Stage1Request(),
+        retry=RetrySession(messages=base_messages, call_model=lambda _m: reply),
+    )
+    assert isinstance(outcome_non_mimo, StageAccepted)
+    assert "reasoning_content" not in outcome_non_mimo.messages[-1]
+
+    # 3. Replace ctx.settings with a new Settings configured for MiMo -> preserved again.
+    ctx.settings = Settings(
+        provider=AIProviderSettings(
+            model="mimo-v2-flash",
+            base_url="https://token-plan-cn.xiaomimimo.com/v1",
+            api_key="sk-mimo-2",
+        )
+    )
+    outcome_mimo_again = ctx.adjudicator.adjudicate(
+        reply,
+        Stage1Request(),
+        retry=RetrySession(messages=base_messages, call_model=lambda _m: reply),
+    )
+    assert isinstance(outcome_mimo_again, StageAccepted)
+    assert outcome_mimo_again.messages[-1].get("reasoning_content") == "step-by-step mimo thought"

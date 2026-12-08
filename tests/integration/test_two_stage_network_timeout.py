@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import openai
 
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -26,12 +26,12 @@ def test_httpx_read_error_stage1(frame, pending_writer, assembler, exp_reader):
         "[WinError 10054] 远程主机强迫关闭了一个现有的连接。"
     )
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
@@ -54,12 +54,12 @@ def test_network_timeout_stage1(frame, pending_writer, assembler, exp_reader):
     # openai.APITimeoutError requires a `request` parameter
     client.stream_chat.side_effect = openai.APITimeoutError(request=MagicMock())
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )

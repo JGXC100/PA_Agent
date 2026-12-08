@@ -13,7 +13,7 @@ import pytest
 
 from pa_agent.app_context import AppContext
 from tests.fixtures.kline_bars import make_newest_first_bars
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
 
 from tests.fixtures.ai_payloads import VALID_STAGE1, VALID_STAGE2_ORDER
@@ -69,7 +69,7 @@ def _make_ctx_slow_stage2(tmp_path):
     ctx.client = mock_client
     ctx.assembler = mock_assembler
     ctx.router = route_strategy_files
-    ctx.validator = schema_test_validator()
+    ctx.adjudicator = schema_test_adjudicator()
     ctx.pending_writer = pending_writer
     ctx.exp_reader = MagicMock()
     ctx.exp_reader.read_top5.return_value = []

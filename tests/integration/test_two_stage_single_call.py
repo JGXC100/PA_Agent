@@ -17,7 +17,7 @@ from pa_agent.ai.router import route_strategy_files
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 
 from .conftest import VALID_STAGE1, VALID_STAGE2, make_reply
 
@@ -54,7 +54,7 @@ def _orchestrator(client, settings, *, assembler, pending_writer, exp_reader):
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=schema_test_validator(),
+        adjudicator=schema_test_adjudicator(settings.validation),
         pending_writer=pending_writer,
         exp_reader=exp_reader,
         settings=settings,
