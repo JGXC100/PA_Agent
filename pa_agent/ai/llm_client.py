@@ -160,12 +160,11 @@ def _extract_cached_prompt_tokens(usage: Any) -> int:
 
 
 def _effective_api_model(settings: AIProviderSettings) -> str:
-    """Model id sent to the upstream API (resolve provider aliases)."""
-    if _is_ark(settings.base_url):
-        # 主网关：deepseek-flash 等习惯名自动翻译成真实模型 ID。
-        from pa_agent.ai.gateway_pool import resolve_gateway_model
+    """Model id sent to the upstream API: the user's configured model, verbatim.
 
-        return resolve_gateway_model(settings.model)
+    Only the WorkBuddy agent route still resolves its own model ids (removed
+    together with the local AI tool connectors).
+    """
     if _is_workbuddy_agent(settings):
         from pa_agent.ai.workbuddy_connector import resolve_workbuddy_api_model
 

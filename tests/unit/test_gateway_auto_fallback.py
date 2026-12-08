@@ -21,7 +21,7 @@ from pa_agent.ai.gateway_pool import (
     is_gateway_base,
     resolve_gateway_model,
 )
-from pa_agent.ai.llm_client import _effective_api_model, _resolve_thinking_params
+from pa_agent.ai.llm_client import _resolve_thinking_params
 from pa_agent.ai.backup_channel import BACKUP_BASE_URL, BACKUP_MODEL, ensure_backup_fallback, is_backup_eligible
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
@@ -45,12 +45,6 @@ def test_alias_maps_to_real_model_id():
     assert resolve_gateway_model("deepseek-flash") == "deepseek-v4-1-flash-economy-261017"
     assert resolve_gateway_model("DeepSeek-Flash") == "deepseek-v4-1-flash-economy-261017"
     assert resolve_gateway_model("doubao-seed-evolving") == "doubao-seed-evolving"
-
-
-def test_alias_applied_only_on_ark_gateway():
-    assert _effective_api_model(_ark("deepseek-flash")) == "deepseek-v4-1-flash-economy-261017"
-    native = AIProviderSettings(model="deepseek-flash", base_url="https://api.deepseek.com", api_key="k")
-    assert _effective_api_model(native) == "deepseek-flash"
 
 
 def test_ark_always_uses_low_effort():

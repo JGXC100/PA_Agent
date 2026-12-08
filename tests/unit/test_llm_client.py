@@ -500,3 +500,21 @@ def test_stream_chat_server_error_is_not_resent() -> None:
             client.stream_chat([{"role": "user", "content": "hi"}])
 
     assert mock_openai.return_value.chat.completions.create.call_count == 1
+
+
+ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+
+
+@pytest.mark.parametrize("model", ["deepseek-flash", "DeepSeek-Flash", "glm-5-3-flash-260828"])
+def test_configured_model_name_is_sent_verbatim_on_gateway(model: str) -> None:
+    """Names that used to be in the gateway alias table are not rewritten."""
+    settings = AIProviderSettings(model=model, base_url=ARK_BASE_URL, api_key="sk-ark", thinking=False)
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.return_value = _make_mock_response()
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(settings).chat([{"role": "user", "content": "hi"}])
+        LLMClient(settings).stream_chat([{"role": "user", "content": "hi"}])
+
+    sent = [c.kwargs["model"] for c in mock_openai.return_value.chat.completions.create.call_args_list]
+    assert sent == [model, model]
