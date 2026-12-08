@@ -942,17 +942,11 @@ def _coerce_decision_when_trade_metrics_fail(
         return False
     if decision.get("entry_price") is None:
         return False
-    if out.get("analysis_contract") == "lite_contract":
-        # Explicit user decision: the weak fallback contract renders the model's
-        # plan as-is. RR / trader-equation / win-rate gates do not apply here;
-        # price finiteness and long/short geometry are still checked upstream.
-        return False
 
     from pa_agent.util.trade_metrics import validate_order_trade_metrics
 
     metric_errors = validate_order_trade_metrics(
         decision,
-        allow_single_target=out.get("analysis_contract") == "lite_contract",
         decision_stance=decision_stance,
         kline_frame=kline_frame,
         bar_analysis=out.get("bar_analysis")
@@ -1619,7 +1613,7 @@ def normalize_stage2(
             "breakout entry_price adjusted to basis extreme ± 1 tick (basis=%s)",
             decision.get("entry_basis_bar"),
         )
-    if isinstance(decision, dict) and out.get("analysis_contract") != "lite_contract":
+    if isinstance(decision, dict):
         from pa_agent.util.trade_metrics import adjust_decision_stop_for_tp1_rr_cap
 
         if adjust_decision_stop_for_tp1_rr_cap(decision, kline_frame=kline_frame):
