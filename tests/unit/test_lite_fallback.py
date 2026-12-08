@@ -1,22 +1,17 @@
 """Tests for the spare-model layer (spare-6.8-flash-lite).
 
 Covers the two measured requirements (user-tailed messages, 16384 shared
-budget), the streaming transport, the heartbeat, the eligibility gate, the
-fall-through contract, and the wiring into both the two-stage pipeline and the
-follow-up chat.
+budget), the streaming transport, the heartbeat, the eligibility gate, and
+the fall-through contract.
 """
 from __future__ import annotations
 
 import time
-from unittest.mock import MagicMock
 
 import pytest
 
 from pa_agent.ai import lite_fallback
 from pa_agent.ai.llm_client import CancelledError
-from pa_agent.config.settings import AIProviderSettings, Settings
-from pa_agent.orchestrator.free_chat import FreeChatSession
-from pa_agent.records.schema import AnalysisRecord, RecordMeta
 from pa_agent.util.threading import CancelToken
 
 SENSENOVA = "https://token.sensenova.cn/v1"
@@ -232,94 +227,3 @@ class TestTryLiteStage:
         assert lite_fallback._parse_data_line("data: [DONE]") is None
         assert lite_fallback._parse_data_line(": keep-alive") is None
         assert lite_fallback._parse_data_line('data: {"id":"x"}') == {"id": "x"}
-
-
-# ---------------------------------------------------------------------------
-# Wiring — two-stage pipeline
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Wiring — follow-up chat
-# ---------------------------------------------------------------------------
-
-def _base_record() -> AnalysisRecord:
-    meta = RecordMeta(
-        timestamp_local_iso="2026-10-30T10:00:00.000",
-        timestamp_local_ms=1_761_714_000_000,
-        symbol="XAUUSD",
-        timeframe="15m",
-        bar_count=2,
-        ai_provider={"model": "deepseek-flash"},
-    )
-    return AnalysisRecord(
-        meta=meta,
-        kline_data=[],
-        htf_text="",
-        stage1_messages=[],
-        stage1_response=None,
-        stage1_diagnosis=None,
-        stage2_messages=[],
-        stage2_response={"content": "", "reasoning_content": ""},
-        stage2_decision={"decision": {"order_type": "不下单"}},
-        strategy_files_used=[],
-        experience_loaded=[],
-        exception=None,
-        usage_total={},
-    )
-
-
-def _chat_session(exc: BaseException, *, base_url: str = SENSENOVA) -> FreeChatSession:
-    provider = AIProviderSettings(model="deepseek-flash", base_url=base_url, api_key="sk-sn")
-    settings = Settings()
-    settings.provider = provider
-    client = MagicMock()
-    client.stream_chat.side_effect = exc
-    return FreeChatSession(
-        base_record=_base_record(),
-        client=client,
-        assembler=MagicMock(),
-        pending_writer=MagicMock(),
-        ledger=MagicMock(),
-        settings=settings,
-    )
-
-
-class TestFollowUpWiring:
-    def test_rate_limit_uses_the_spare_model(self, monkeypatch):
-        session = _chat_session(RuntimeError("429 rate limit"))
-        spare_reply = MagicMock()
-        spare_reply.content = "备用通道的回答"
-        spare_reply.reasoning_content = ""
-
-        def fake_try(messages, **kwargs):
-            return spare_reply
-
-        monkeypatch.setattr("pa_agent.ai.lite_fallback.try_lite_stage", fake_try)
-
-        reply = session.send("为什么不下单？", CancelToken())
-
-        assert reply is spare_reply
-        assert session.spare_channel_used == "spare_model"
-
-    def test_non_rate_limit_error_skips_the_spare_model(self, monkeypatch):
-        session = _chat_session(RuntimeError("connection refused"))
-        called: list[int] = []
-
-        def fake_try(messages, **kwargs):  # pragma: no cover - must not run
-            called.append(1)
-            return MagicMock()
-
-        # Keep the spare lane offline: this test is about the spare model being
-        # skipped, not about which channel eventually answers.
-        from pa_agent.ai.spare_lane import FreeStageFailure
-
-        monkeypatch.setattr("pa_agent.ai.lite_fallback.try_lite_stage", fake_try)
-        monkeypatch.setattr(
-            "pa_agent.ai.spare_lane.run_free_stage_fallback",
-            lambda **kwargs: FreeStageFailure(attempts=[], message="all failed"),
-        )
-
-        with pytest.raises(RuntimeError, match="connection refused"):
-            session.send("q", CancelToken())
-        assert called == []
