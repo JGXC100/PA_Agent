@@ -1,6 +1,13 @@
 """Unified Provider Profile & LLMClient public seam."""
 from __future__ import annotations
 
+from pa_agent.ai.provider._client import (
+    AIReply,
+    AIUsage,
+    CancelledError,
+    ClientFactory,
+    LLMClient,
+)
 from pa_agent.ai.provider._profile import (
     ProviderId,
     ProviderProfile,
@@ -21,4 +28,9 @@ __all__ = [
     "supports_kv_prefix_chain",
     "format_assistant_turn",
     "format_provider_status_label",
+    "ClientFactory",
+    "AIUsage",
+    "AIReply",
+    "CancelledError",
+    "LLMClient",
 ]
