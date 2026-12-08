@@ -304,7 +304,7 @@ def test_stage2_message_roles(assembler: PromptAssembler):
 
 
 def test_stage2_continuation_is_standalone_not_stage1_chat(assembler: PromptAssembler):
-    """Stage 2 standalone mode must not prepend Stage 1 (OpenClaw Agent chat-mode retries)."""
+    """Stage 2 standalone mode must not prepend Stage 1."""
     frame = _make_frame()
     stage1_messages = assembler.build_stage1(frame)
     stage1_json = {"cycle_position": "spike", "direction": "bearish", "gate_result": "proceed"}
@@ -752,3 +752,15 @@ def test_unpredictable_previous_prediction_renders_note(assembler: PromptAssembl
 
     user = messages[-1]["content"]  # Stage 2 user prompt (last turn)
     assert "不可预测" in user
+
+
+def test_system_prompt_uses_generic_no_tools_wording(assembler: PromptAssembler):
+    """System prompt keeps the no-tools rule without referencing QClaw or ~/.qclaw."""
+    frame = _make_frame()
+    system_prompt = assembler.build_stage1(frame)[0]["content"]
+    assert "禁止调用任何工具" in system_prompt
+    lower = system_prompt.lower()
+    assert "qclaw" not in lower
+    assert ".qclaw" not in lower
+    assert "openclaw" not in lower
+
