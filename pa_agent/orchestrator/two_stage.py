@@ -485,18 +485,6 @@ class TwoStageOrchestrator:
 
         s1_usage_calls: list[Any] = []
 
-        def _s1_call_failed(exc: Exception, messages: list[dict]) -> AnalysisRecord:
-            failed = record.model_copy(
-                update={
-                    "stage1_messages": messages,
-                    "usage_total": _accumulate_usage_calls(record.usage_total, s1_usage_calls),
-                    "exception": self._call_error_fields(exc, stage="stage1"),
-                }
-            )
-            self._pending_writer.save_partial(failed, failed.exception["type"])
-            on_event(OrchestratorEvent.Stage1Failed)
-            return failed
-
         try:
             reply_s1 = self._client.stream_chat(
                 messages_s1,
@@ -510,7 +498,14 @@ class TwoStageOrchestrator:
             if _is_cancel(exc):
                 raise
             logger.warning("Stage 1 call failed: %s", exc)
-            return _s1_call_failed(exc, messages_s1)
+            return self._handle_stage_call_error(
+                record,
+                exc,
+                stage="stage1",
+                update={"stage1_messages": messages_s1},
+                usage_calls=s1_usage_calls,
+                on_event=on_event,
+            )
 
         if not s1_streamed_reasoning and reply_s1.reasoning_content:
             _emit_buffered_stream(reply_s1.reasoning_content, on_stage1_reasoning)
@@ -584,7 +579,14 @@ class TwoStageOrchestrator:
             if _is_cancel(exc):
                 raise
             logger.warning("Stage 1 validation retry call failed: %s", exc)
-            return _s1_call_failed(exc, s1_retry_messages)
+            return self._handle_stage_call_error(
+                record,
+                exc,
+                stage="stage1",
+                update={"stage1_messages": s1_retry_messages},
+                usage_calls=s1_usage_calls,
+                on_event=on_event,
+            )
         messages_s1 = vr_s1.messages
         reply_s1 = vr_s1.reply
         result_s1 = vr_s1.result
@@ -780,26 +782,13 @@ class TwoStageOrchestrator:
             e.model_dump() if hasattr(e, "model_dump") else dict(e)
             for e in experience_entries
         ]
-
-        def _s2_call_failed(exc: Exception, messages: list[dict]) -> AnalysisRecord:
-            failed = record.model_copy(
-                update={
-                    "stage1_messages": messages_s1,
-                    "stage1_response": reply_s1.raw,
-                    "stage1_diagnosis": stage1_json,
-                    "stage2_messages": messages,
-                    "strategy_files_used": strategy_files,
-                    "experience_loaded": _exp_loaded,
-                    "usage_total": _accumulate_usage_calls(
-                        _accumulate_usage_calls(record.usage_total, s1_usage_calls),
-                        s2_usage_calls,
-                    ),
-                    "exception": self._call_error_fields(exc, stage="stage2"),
-                }
-            )
-            self._pending_writer.save_partial(failed, failed.exception["type"])
-            on_event(OrchestratorEvent.Stage2Failed)
-            return failed
+        s2_partial_base: dict[str, Any] = {
+            "stage1_messages": messages_s1,
+            "stage1_response": reply_s1.raw,
+            "stage1_diagnosis": stage1_json,
+            "strategy_files_used": strategy_files,
+            "experience_loaded": _exp_loaded,
+        }
 
         try:
             reply_s2 = self._client.stream_chat(
@@ -814,7 +803,14 @@ class TwoStageOrchestrator:
             if _is_cancel(exc):
                 raise
             logger.warning("Stage 2 call failed: %s", exc)
-            return _s2_call_failed(exc, messages_s2)
+            return self._handle_stage_call_error(
+                record,
+                exc,
+                stage="stage2",
+                update={**s2_partial_base, "stage2_messages": messages_s2},
+                usage_calls=[*s1_usage_calls, *s2_usage_calls],
+                on_event=on_event,
+            )
 
         if not s2_streamed_reasoning and reply_s2.reasoning_content:
             _emit_buffered_stream(reply_s2.reasoning_content, on_stage2_reasoning)
@@ -896,7 +892,14 @@ class TwoStageOrchestrator:
             if _is_cancel(exc):
                 raise
             logger.warning("Stage 2 validation retry call failed: %s", exc)
-            return _s2_call_failed(exc, s2_retry_messages)
+            return self._handle_stage_call_error(
+                record,
+                exc,
+                stage="stage2",
+                update={**s2_partial_base, "stage2_messages": s2_retry_messages},
+                usage_calls=[*s1_usage_calls, *s2_usage_calls],
+                on_event=on_event,
+            )
         messages_s2 = vr_s2.messages
         reply_s2 = vr_s2.reply
         result_s2 = vr_s2.result
@@ -1030,3 +1033,30 @@ class TwoStageOrchestrator:
             "error_summary": failure.summary,
             "status_code": failure.status_code,
         }
+
+    def _handle_stage_call_error(
+        self,
+        record: AnalysisRecord,
+        exc: Exception,
+        *,
+        stage: str,
+        update: dict[str, Any],
+        usage_calls: list[Any],
+        on_event: Callable[[OrchestratorEvent], None],
+    ) -> AnalysisRecord:
+        """Persist partial record and emit failure event when a stage API call fails."""
+        exc_fields = self._call_error_fields(exc, stage=stage)
+        failed = record.model_copy(
+            update={
+                **update,
+                "usage_total": _accumulate_usage_calls(record.usage_total, usage_calls),
+                "exception": exc_fields,
+            }
+        )
+        self._pending_writer.save_partial(failed, exc_fields["type"])
+        on_event(
+            OrchestratorEvent.Stage1Failed
+            if stage == "stage1"
+            else OrchestratorEvent.Stage2Failed
+        )
+        return failed
