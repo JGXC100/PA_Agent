@@ -49,9 +49,6 @@ from pa_agent.util.threading import CancelToken, OrchestratorEvent
 
 logger = logging.getLogger(__name__)
 
-# Temporary compatibility alias for MainWindow._AnalysisWorker until T3 cutover.
-_build_empty_record = build_initial_record
-
 
 class TwoStageOrchestrator:
     """Orchestrates the two-stage AI analysis pipeline.
@@ -383,6 +380,33 @@ class TwoStageOrchestrator:
         self._pending_writer.save_full(record)
         on_event(OrchestratorEvent.RecordSaved)
         return record
+
+    def persist_program_error(
+        self,
+        frame: KlineFrame,
+        exc: Exception,
+    ) -> AnalysisRecord | None:
+        """Persist a minimal partial record when an unexpected error escapes ``submit()``.
+
+        Returns the persisted ``AnalysisRecord`` on success, or ``None`` if
+        building or writing the partial record fails.
+        """
+        try:
+            record = build_initial_record(frame, self._settings)
+            record = record.model_copy(
+                update={
+                    "exception": {
+                        "type": "program_error",
+                        "stage": "unknown",
+                        "message": str(exc),
+                    }
+                }
+            )
+            self._pending_writer.save_partial(record, "program_error")
+            return record
+        except Exception as save_exc:  # noqa: BLE001
+            logger.warning("Failed to persist program_error record: %s", save_exc)
+            return None
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
