@@ -148,3 +148,98 @@ def test_migrate_legacy_feishu_json(tmp_path):
     assert loaded.feishu.app_id == "cli_legacy"
     data = json.loads(p.read_text(encoding="utf-8"))
     assert data["feishu"]["webhook_url"] == "https://example.com/legacy-hook"
+
+
+def test_legacy_settings_load_preserves_model_and_ignores_removed_fields(tmp_path):
+    """Legacy settings with fallbacks, backup_glm_api_key, and api_key_encrypted load cleanly."""
+    p = tmp_path / "settings.json"
+    p.write_text(
+        json.dumps(
+            {
+                "provider": {
+                    "model": "openclaw/main",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "sk-user-plain",
+                    "api_key_encrypted": "ZmFrZS1lbmNyeXB0ZWQta2V5",
+                    "thinking": False,
+                    "reasoning_effort": "high",
+                    "context_window": 128000,
+                    "fallbacks": [
+                        {
+                            "model": "glm-4-flash",
+                            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                            "api_key": "glm-key",
+                        }
+                    ],
+                    "backup_glm_api_key": "glm-backup-key",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_settings(p)
+
+    assert loaded.provider.model == "openclaw/main"
+    assert loaded.provider.base_url == "https://api.example.com/v1"
+    assert loaded.provider.api_key == "sk-user-plain"
+    assert loaded.provider.thinking is False
+    assert loaded.provider.reasoning_effort == "high"
+    assert loaded.provider.context_window == 128000
+    assert not hasattr(loaded.provider, "fallbacks")
+    assert not hasattr(loaded.provider, "backup_glm_api_key")
+    assert not hasattr(loaded.provider, "api_key_encrypted")
+
+
+def test_legacy_settings_resave_omits_fallbacks_and_backup_key(tmp_path):
+    """Saving after loading a legacy file writes neither fallbacks nor backup_glm_api_key."""
+    p = tmp_path / "settings.json"
+    p.write_text(
+        json.dumps(
+            {
+                "provider": {
+                    "model": "deepseek-chat",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key_encrypted": "ZmFrZS1lbmNyeXB0ZWQta2V5",
+                    "fallbacks": [
+                        {
+                            "model": "glm-4-flash",
+                            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                            "api_key": "glm-key",
+                        }
+                    ],
+                    "backup_glm_api_key": "glm-backup-key",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_settings(p)
+    assert loaded.provider.api_key == ""
+    save_settings(loaded, p)
+
+    saved = json.loads(p.read_text(encoding="utf-8"))
+    provider = saved["provider"]
+    assert "fallbacks" not in provider
+    assert "backup_glm_api_key" not in provider
+    assert "api_key_encrypted" not in provider
+    assert provider["model"] == "deepseek-chat"
+    assert provider["base_url"] == "https://api.deepseek.com"
+    assert provider["api_key"] == ""
+
+
+def test_example_settings_omits_fallbacks_and_backup_key(tmp_path):
+    """config/settings.example.json contains neither fallbacks nor backup_glm_api_key."""
+    example_path = Path(__file__).resolve().parents[2] / "config" / "settings.example.json"
+    raw = json.loads(example_path.read_text(encoding="utf-8"))
+    provider = raw["provider"]
+    assert "fallbacks" not in provider
+    assert "backup_glm_api_key" not in provider
+    assert "api_key_encrypted" not in provider
+
+    copy_path = tmp_path / "settings.json"
+    copy_path.write_text(example_path.read_text(encoding="utf-8"), encoding="utf-8")
+    loaded = load_settings(copy_path)
+    assert loaded.provider.model == provider["model"]
+    assert loaded.provider.base_url == provider["base_url"]

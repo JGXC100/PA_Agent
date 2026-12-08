@@ -23,28 +23,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QFont
 
-from pa_agent.config.settings import Settings, save_settings
+from pa_agent.config.settings import Settings, save_settings, validate_provider_fields
 from pa_agent.config.paths import SETTINGS_JSON_PATH
-from pa_agent.ai.qclaw_connector import (
-    detect_qclaw,
-    is_openclaw_model,
-    should_use_qclaw_provider,
-)
-from pa_agent.ai.workbuddy_connector import (
-    detect_workbuddy,
-    is_openclaw_wb_model,
-    should_use_workbuddy_provider,
-)
-from pa_agent.ai.trae_connector import (
-    detect_trae_cn,
-    is_openclaw_twc_model,
-    should_use_trae_cn_provider,
-)
-from pa_agent.ai.qoder_connector import (
-    detect_qoder_cn,
-    is_openclaw_qc_model,
-    should_use_qoder_cn_provider,
-)
 
 _API_KEY_HELP_URL = "https://my.feishu.cn/wiki/CUV1wUKWxiQGhekQdRvcZQQ2ncf"
 _AGENT_TUTORIAL_URL = (
@@ -94,13 +74,6 @@ class SettingsDialog(QDialog):
         self._show_key_btn.toggled.connect(self._toggle_api_key_visibility)
         api_key_row.addWidget(self._show_key_btn)
         provider_form.addRow("API Key:", api_key_row)
-
-        self._glm_key_label = QLabel("GLM 备用 Key:")
-        self._glm_key_edit = QLineEdit()
-        self._glm_key_edit.setPlaceholderText("输入 GLM Key")
-        self._glm_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        provider_form.addRow(self._glm_key_label, self._glm_key_edit)
-        self._base_url_edit.textChanged.connect(self._refresh_glm_key_row)
 
         self._thinking_check = QCheckBox("启用 Thinking")
         provider_form.addRow("Thinking:", self._thinking_check)
@@ -284,9 +257,6 @@ class SettingsDialog(QDialog):
         self._api_key_edit.setText(p.api_key)
         self._thinking_check.setChecked(p.thinking)
 
-        self._glm_key_edit.setText(str(getattr(p, "backup_glm_api_key", "") or ""))
-        self._refresh_glm_key_row()
-
         idx = self._reasoning_effort_combo.findText(p.reasoning_effort)
         if idx >= 0:
             self._reasoning_effort_combo.setCurrentIndex(idx)
@@ -337,106 +307,6 @@ class SettingsDialog(QDialog):
             int(getattr(g, "decision_flow_default_zoom_pct", 600))
         )
 
-    @staticmethod
-    def _validate_provider_fields(model: str, base_url: str) -> str | None:
-        """Return user-facing error text, or None if fields look consistent."""
-        if is_openclaw_model(model) or should_use_qclaw_provider(model, base_url):
-            return None
-        if is_openclaw_wb_model(model) or should_use_workbuddy_provider(model, base_url):
-            return None
-        if is_openclaw_twc_model(model) or should_use_trae_cn_provider(model, base_url):
-            return None
-        if is_openclaw_qc_model(model) or should_use_qoder_cn_provider(model, base_url):
-            return None
-        if model.startswith(("http://", "https://")) and not base_url.startswith(
-            ("http://", "https://")
-        ):
-            return (
-                "「模型」与「Base URL」似乎填反了：\n"
-                "• 模型应填模型名，如 deepseek-v4-pro 或 claude-sonnet-4-6\n"
-                "• 使用 QClaw 时模型填 openclaw（或 openclaw/main）\n"
-                "• 使用 WorkBuddy 时模型填 openclaw_wb\n"
-                "• 使用 TRAE Work CN 时模型填 openclaw_twc\n"
-                "• 使用 Qoder CN 时模型填 openclaw_qc\n"
-                "• Base URL 应填接口地址，如 https://api.deepseek.com"
-            )
-        if base_url.startswith(("http://", "https://")):
-            return None
-        if not base_url:
-            if detect_qclaw():
-                return (
-                    "请填写 Base URL，或使用 QClaw/WorkBuddy/TRAE Work CN/Qoder CN：\n"
-                    "• 模型填 openclaw → QClaw\n"
-                    "• 模型填 openclaw_wb → WorkBuddy\n"
-                    "• 模型填 openclaw_twc → TRAE Work CN\n"
-                    "• 模型填 openclaw_qc → Qoder CN"
-                )
-            if detect_workbuddy():
-                return (
-                    "请填写 Base URL，或使用 WorkBuddy/TRAE Work CN/Qoder CN：\n"
-                    "• 模型填 openclaw_wb（保存时自动配置 WorkBuddy 端点）\n"
-                    "• 模型填 openclaw_twc → TRAE Work CN\n"
-                    "• 模型填 openclaw_qc → Qoder CN"
-                )
-            if detect_trae_cn():
-                return (
-                    "请填写 Base URL，或使用 TRAE Work CN/Qoder CN：\n"
-                    "• 模型填 openclaw_twc → TRAE Work CN（保存时自动配置）\n"
-                    "• 模型填 openclaw_qc → Qoder CN（保存时自动配置）"
-                )
-            if detect_qoder_cn():
-                return (
-                    "请填写 Base URL，或使用 Qoder CN：\n"
-                    "• 模型填 openclaw_qc → Qoder CN（保存时自动配置）"
-                )
-            return "请填写 Base URL（API 接口地址）。"
-        return (
-            f"Base URL 不是有效网址（当前：{base_url}）。\n"
-            "DeepSeek 示例：https://api.deepseek.com\n"
-            "PackyAPI 示例：https://www.packyapi.com/v1\n"
-            "MiMo 示例：https://api.xiaomimimo.com/v1\n"
-            "QClaw：模型填 openclaw 后点保存（自动配置本地网关）\n"
-            "WorkBuddy：模型填 openclaw_wb 后点保存（自动配置 WorkBuddy）\n"
-            "TRAE Work CN：模型填 openclaw_twc 后点保存（自动配置 TRAE Work CN）\n"
-            "Qoder CN：模型填 openclaw_qc 后点保存（自动配置 Qoder CN）"
-        )
-
-    def _apply_qclaw_provider(self, *, preferred_model: str = "") -> str | None:
-        """Detect QClaw and write provider fields. Returns error text, or None."""
-        from pa_agent.ai.qclaw_connector import apply_qclaw_provider_to_settings
-
-        return apply_qclaw_provider_to_settings(
-            self._settings,
-            preferred_model=preferred_model or None,
-        )
-
-    def _apply_workbuddy_provider(self, *, preferred_model: str = "") -> str | None:
-        """Detect WorkBuddy and write provider fields. Returns error text, or None."""
-        from pa_agent.ai.workbuddy_connector import apply_workbuddy_provider_to_settings
-
-        return apply_workbuddy_provider_to_settings(
-            self._settings,
-            preferred_model=preferred_model or None,
-        )
-
-    def _apply_trae_cn_provider(self, *, preferred_model: str = "") -> str | None:
-        """Detect TRAE Work CN and write provider fields. Returns error text, or None."""
-        from pa_agent.ai.trae_connector import apply_trae_cn_provider_to_settings
-
-        return apply_trae_cn_provider_to_settings(
-            self._settings,
-            preferred_model=preferred_model or None,
-        )
-
-    def _apply_qoder_cn_provider(self, *, preferred_model: str = "") -> str | None:
-        """Detect Qoder CN and write provider fields. Returns error text, or None."""
-        from pa_agent.ai.qoder_connector import apply_qoder_cn_provider_to_settings
-
-        return apply_qoder_cn_provider_to_settings(
-            self._settings,
-            preferred_model=preferred_model or None,
-        )
-
     def _on_save(self) -> None:
         p = self._settings.provider
         g = self._settings.general
@@ -445,54 +315,14 @@ class SettingsDialog(QDialog):
         base_url = self._base_url_edit.text().strip()
         api_key = self._api_key_edit.text().strip()
 
-        # Explicit model aliases win over stale base_url (openclaw_wb before openclaw).
-        if is_openclaw_wb_model(model) or should_use_workbuddy_provider(model, base_url):
-            p.api_key = api_key
-            wb_err = self._apply_workbuddy_provider(preferred_model=model)
-            if wb_err:
-                QMessageBox.warning(self, "WorkBuddy 配置异常", wb_err)
-                return
-        elif is_openclaw_twc_model(model) or should_use_trae_cn_provider(model, base_url):
-            p.api_key = api_key
-            trae_err = self._apply_trae_cn_provider(preferred_model=model)
-            if trae_err:
-                QMessageBox.warning(self, "TRAE Work CN 配置异常", trae_err)
-                return
-        elif is_openclaw_qc_model(model) or should_use_qoder_cn_provider(model, base_url):
-            p.api_key = api_key
-            qc_err = self._apply_qoder_cn_provider(preferred_model=model)
-            if qc_err:
-                QMessageBox.warning(self, "Qoder CN 配置异常", qc_err)
-                return
-        elif is_openclaw_model(model) or should_use_qclaw_provider(model, base_url):
-            p.api_key = api_key
-            qclaw_err = self._apply_qclaw_provider(preferred_model=model)
-            if qclaw_err:
-                QMessageBox.warning(self, "QClaw 配置异常", qclaw_err)
-                return
-        else:
-            field_err = self._validate_provider_fields(model, base_url)
-            if field_err:
-                QMessageBox.warning(self, "AI 提供商配置有误", field_err)
-                return
+        field_err = validate_provider_fields(model, base_url)
+        if field_err:
+            QMessageBox.warning(self, "AI 提供商配置有误", field_err)
+            return
 
-            p.model = model
-            p.base_url = base_url
-            p.api_key = api_key
-
-        p.backup_glm_api_key = self._glm_key_edit.text().strip()
-        if p.backup_glm_api_key:
-            from pa_agent.ai.backup_channel import ensure_backup_fallback
-
-            ensure_backup_fallback(p)
-        elif str(getattr(p, "base_url", "")).startswith("https://token.sensenova.cn"):
-            from pa_agent.ai.backup_channel import BACKUP_BASE_URL, BACKUP_MODEL
-
-            p.fallbacks = [
-                fb for fb in (getattr(p, "fallbacks", None) or [])
-                if not (str(getattr(fb, "model", "")) == BACKUP_MODEL
-                        and str(getattr(fb, "base_url", "")) == BACKUP_BASE_URL)
-            ]
+        p.model = model
+        p.base_url = base_url
+        p.api_key = api_key
 
         p.thinking = self._thinking_check.isChecked()
         p.reasoning_effort = self._reasoning_effort_combo.currentText()  # type: ignore[assignment]
@@ -518,14 +348,6 @@ class SettingsDialog(QDialog):
 
         save_settings(self._settings, SETTINGS_JSON_PATH)
         self.accept()
-
-    def _refresh_glm_key_row(self) -> None:
-        """Show the 备用 backup key row for 备用通道 or 主网关 primary gateways."""
-        from pa_agent.ai.backup_channel import is_backup_eligible
-
-        visible = is_backup_eligible(self._base_url_edit.text().strip())
-        self._glm_key_label.setVisible(visible)
-        self._glm_key_edit.setVisible(visible)
 
     def focus_api_key_field(self) -> None:
         """Focus the API Key field (e.g. when prompting on first launch)."""

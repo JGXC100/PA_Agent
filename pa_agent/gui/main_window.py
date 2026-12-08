@@ -3572,13 +3572,11 @@ class MainWindow(QMainWindow):
 
         parts: list[str] = []
         stage = exc_info.get("stage", "")
-        exc_type = exc_info.get("type", "")
-        category = exc_info.get("category", "")
-        if exc_type == "provider_error" or category == "e":
-            parts.append(
-                "【说明】API 提供商返回积分/额度不足（402），程序不会自动重试。"
-                "请充值 OpenClaw 积分或更换 API 后重新「提交分析」。\n"
-            )
+        from pa_agent.ai.provider_errors import format_call_error_dialog
+
+        call_dialog = format_call_error_dialog(exc_info)
+        if call_dialog is not None:
+            parts.append(call_dialog.note)
         elif stage == "stage2":
             parts.append(
                 "【说明】阶段二校验失败时程序会自动重试（格式类错误，见 ValidationSettings）；"
@@ -3642,6 +3640,8 @@ class MainWindow(QMainWindow):
             debug.focus_exception_turn()
 
         if exc_info:
+            from pa_agent.ai.provider_errors import format_call_error_dialog
+
             body = self._build_exception_debug_bundle(exc_info, record=record)
             summary = (
                 f"{headline}\n\n"
@@ -3650,9 +3650,10 @@ class MainWindow(QMainWindow):
             )
             if detail:
                 summary += f"\n\n摘要：{detail}"
+            call_dialog = format_call_error_dialog(exc_info)
             show_validation_debug_dialog(
                 self,
-                title="分析校验失败",
+                title=call_dialog.title if call_dialog is not None else "分析校验失败",
                 summary=summary,
                 body=body,
             )
@@ -3836,14 +3837,17 @@ class MainWindow(QMainWindow):
                     "validation_info": exc_json,
                 })
                 self._last_analysis_had_error = True
-                err_type = exc_info.get("type", "error")
-                category = exc_info.get("category", "")
-                msg = exc_info.get("message", "")
-                if err_type == "provider_error" or category == "e":
-                    headline = "API 积分不足"
-                    detail = msg or "OpenClaw 积分不足，请充值或更换 API"
-                    self._status_bar.showMessage(detail)
+                from pa_agent.ai.provider_errors import format_call_error_dialog
+
+                call_dialog = format_call_error_dialog(exc_info)
+                if call_dialog is not None:
+                    headline = call_dialog.headline
+                    detail = call_dialog.detail
+                    self._status_bar.showMessage(call_dialog.status_message)
                 else:
+                    err_type = exc_info.get("type", "error")
+                    category = exc_info.get("category", "")
+                    msg = exc_info.get("message", "")
                     detail = f"{category}: {msg}" if category else (msg or err_type)
                     headline = f"分析未通过（{err_type}）"
                 self._prompt_debug_report_for_bug_fix(
@@ -3888,20 +3892,6 @@ class MainWindow(QMainWindow):
             meta = getattr(record, "meta", None)
             stance = getattr(meta, "decision_stance", None) if meta is not None else None
             diag_summary = s2_full.get("diagnosis_summary")
-            if s2_full.get("trace_source") == "local_rules" and isinstance(diag_summary, dict):
-                patch = {}
-                if str(diag_summary.get("cycle_position") or "unknown").lower() in ("", "unknown", "none"):
-                    # Never render an undetermined cycle on the lite route.
-                    ncp = s2_full.get("next_cycle_prediction") or {}
-                    program_cycle = ncp.get("probability_current_cycle") or ncp.get("cycle")
-                    if program_cycle:
-                        patch["cycle_position"] = program_cycle
-                unified = str((s2_full.get("next_cycle_prediction") or {}).get("direction") or "").lower()
-                if unified in ("bullish", "bearish", "neutral") and \
-                        str(diag_summary.get("direction") or "").lower() != unified:
-                    patch["direction"] = unified
-                if patch:
-                    diag_summary = dict(diag_summary, **patch)
             self._decision_panel.set_decision(
                 inner,
                 diagnosis_summary=diag_summary,
@@ -3919,13 +3909,7 @@ class MainWindow(QMainWindow):
         if panel is not None:
             s1_diag = getattr(record, "stage1_diagnosis", None)
             s1_raw = getattr(record, "stage1_response", {}) or {}
-            from pa_agent.ai.lite_output_normalize import is_local_stage1, visible_local_diagnosis_text
-            if is_local_stage1(s1_diag, s1_raw):
-                # App-computed diagnosis: show a readable summary, never raw JSON.
-                s1_content = visible_local_diagnosis_text(s1_diag)
-                s1_reasoning = ""
-                panel.show_stage_result("阶段一：市场诊断", s1_content, s1_reasoning)
-            elif s1_diag:
+            if s1_diag:
                 s1_content = _json.dumps(s1_diag, ensure_ascii=False, indent=2)
                 s1_reasoning = reasoning_from_response(
                     s1_raw if isinstance(s1_raw, dict) else None
@@ -3941,11 +3925,7 @@ class MainWindow(QMainWindow):
             s2_decision = getattr(record, "stage2_decision", None)
             s2_raw = getattr(record, "stage2_response", {}) or {}
             if s2_decision:
-                if s2_decision.get("trace_source") == "local_rules":
-                    from pa_agent.ai.lite_output_normalize import visible_lite_result_text
-                    s2_content = visible_lite_result_text(s2_decision)
-                else:
-                    s2_content = _json.dumps(s2_decision, ensure_ascii=False, indent=2)
+                s2_content = _json.dumps(s2_decision, ensure_ascii=False, indent=2)
                 s2_reasoning = reasoning_from_response(
                     s2_raw if isinstance(s2_raw, dict) else None
                 )
@@ -4046,19 +4026,9 @@ class MainWindow(QMainWindow):
         panel = getattr(self, "_decision_tree_panel", None)
         if panel is None:
             return
-        if stage2_full.get("trace_source") == "local_rules":
-            import copy
-            from pa_agent.ai.decision_display import repair_legacy_display
-            from pa_agent.ai.lite_contract import add_local_tree
-            stage2_full = copy.deepcopy(stage2_full)
-            repair_legacy_display(stage2_full)
-            if stage2_full.get("decision_adjustment"):
-                add_local_tree(stage2_full)
         s1 = stage1_diagnosis or {}
         trace_kw = dict(
-            gate_trace=(stage2_full.get("local_gate_trace", [])
-                        if stage2_full.get("trace_source") == "local_rules"
-                        else s1.get("gate_trace")),
+            gate_trace=s1.get("gate_trace"),
             decision_trace=stage2_full.get("decision_trace"),
             terminal=stage2_full.get("terminal"),
             gate_result=s1.get("gate_result"),
@@ -4358,9 +4328,9 @@ class MainWindow(QMainWindow):
             dlg.focus_api_key_field()
         if dlg.exec():
             self._ctx.settings = settings
-            from pa_agent.ai.client_factory import create_ai_client
+            from pa_agent.ai.llm_client import LLMClient
 
-            self._ctx.client = create_ai_client(settings.provider, logger_=logger)
+            self._ctx.client = LLMClient(settings.provider, logger_=logger)
             if settings is not None:
                 key = getattr(settings.provider, "api_key", "") or ""
                 self._debug_widget._api_key = key

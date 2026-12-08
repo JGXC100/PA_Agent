@@ -10,8 +10,6 @@ if TYPE_CHECKING:
     from pa_agent.util.threading import CancelToken
 
 from pa_agent.config.settings import AIProviderSettings
-from pa_agent.ai.rate_limit import call_with_rate_limit_backoff, is_rate_limit_error
-from pa_agent.ai.spare_lane import is_spare_lane_eligible
 from pa_agent.util.mask_secret import mask_secret
 from pa_agent.ai.mimo_compat import (
     ReasoningCache,
@@ -81,63 +79,14 @@ def _is_native_api(base_url: str) -> bool:
 
 
 def _is_native_model(model: str) -> bool:
-    """True for 上游 model ids; excludes QClaw/WorkBuddy/TRAE/Qoder Agent aliases."""
-    m = (model or "").lower()
-    if m in ("openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc"):
-        return False
-    if m.startswith("openclaw/") or m.startswith("openclaw_wb/") or m.startswith("openclaw_twc/") or m.startswith("openclaw_qc/"):
-        return False
-    return "deepseek" in m
-
-
-def _is_qclaw_openclaw_agent(settings: AIProviderSettings) -> bool:
-    """True when requests go through QClaw's public-gateway OpenClaw Agent."""
-    from pa_agent.ai.qclaw_connector import detect_qclaw, is_openclaw_model
-
-    if not detect_qclaw():
-        return False
-    model = settings.model or ""
-    return is_openclaw_model(model)
-
-
-def _openclaw_agent_request_extra(settings: AIProviderSettings) -> dict[str, Any]:
-    """Ask QClaw/WorkBuddy Agent to answer in-chat only (no exec/write tool loop)."""
-    if _is_qclaw_openclaw_agent(settings) or _is_workbuddy_agent(settings):
-        return {"tool_choice": "none"}
-    return {}
-
-
-def _is_workbuddy_agent(settings: AIProviderSettings) -> bool:
-    """True when requests go through WorkBuddy's model route."""
-    from pa_agent.ai.workbuddy_connector import is_workbuddy_route
-
-    return is_workbuddy_route(settings)
-
-
-def _is_openclaw_agent_model(model: str) -> bool:
-    """True for QClaw/WorkBuddy/TRAE/Qoder OpenClaw Agent model aliases."""
-    m = (model or "").lower()
-    return (
-        m in ("openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc")
-        or m.startswith("openclaw/")
-        or m.startswith("openclaw_wb/")
-        or m.startswith("openclaw_twc/")
-        or m.startswith("openclaw_qc/")
-    )
+    """True for 上游 model ids."""
+    return "deepseek" in (model or "").lower()
 
 
 def supports_kv_prefix_chain(settings: AIProviderSettings | None) -> bool:
-    """Whether Stage 2 may chain after Stage 1 messages for 上游 KV prefix cache.
-
-    OpenClaw Agent routes misread ``system + stage1_user + stage2_user`` as a
-    finished chat and reply with prose menus; those providers stay standalone.
-    """
+    """Whether Stage 2 may chain after Stage 1 messages for 上游 KV prefix cache."""
     if settings is None:
         return True
-    if _is_qclaw_openclaw_agent(settings) or _is_workbuddy_agent(settings):
-        return False
-    if _is_openclaw_agent_model(settings.model):
-        return False
     # 第三方网关 代理真实 上游 模型，同样支持 KV prefix cache（两级推理链）。
     return (
         _is_native_api(settings.base_url)
@@ -159,29 +108,6 @@ def _extract_cached_prompt_tokens(usage: Any) -> int:
         if cached:
             return int(cached)
     return 0
-
-
-def _effective_api_model(settings: AIProviderSettings) -> str:
-    """Model id sent to the upstream API (resolve provider aliases)."""
-    if _is_ark(settings.base_url):
-        # 主网关：deepseek-flash 等习惯名自动翻译成真实模型 ID。
-        from pa_agent.ai.gateway_pool import resolve_gateway_model
-
-        return resolve_gateway_model(settings.model)
-    if _is_workbuddy_agent(settings):
-        from pa_agent.ai.workbuddy_connector import resolve_workbuddy_api_model
-
-        return resolve_workbuddy_api_model(settings.model)
-    return settings.model
-
-
-def _workbuddy_agent_request_extra(settings: AIProviderSettings) -> dict[str, Any]:
-    """Add WorkBuddy-specific request parameters.
-
-    Returns empty dict if not using WorkBuddy agent route.
-    WorkBuddy uses the same tool_choice: none strategy as QClaw.
-    """
-    return _openclaw_agent_request_extra(settings)
 
 
 def _is_kkai_openai_proxy(base_url: str) -> bool:
@@ -438,19 +364,19 @@ def _resolve_thinking_params(
 
     if _is_ark(settings.base_url):
         # 主网关：thinking.type 只认 enabled/disabled（不接受 adaptive），
-        # 强度用 reasoning_effort；上游只支持 low/medium/high。
-        # 不论设置里选的是什么，主网关一律用 low（实测 low 比 high/max 快数倍，
-        # 且关闭思考时正文冗长、反而更慢）。
+        # 强度用 reasoning_effort，取自用户配置；上游只支持 low/medium/high，
+        # 因此把 max 夹到 high 以免 400。
         if _thinking:
-            from pa_agent.ai.gateway_pool import GATEWAY_THINKING_EFFORT
-
-            return {"thinking": {"type": "enabled"}}, GATEWAY_THINKING_EFFORT
+            _effort = _adaptive_output_effort(_effort)
+            if _effort == "max":
+                _effort = "high"
+            return {"thinking": {"type": "enabled"}}, _effort
         return {"thinking": {"type": "disabled"}}, None
 
     if _is_native_api(settings.base_url) or _is_native_model(model):
         # 上游 v4+ requires thinking.type=adaptive + output_config.effort;
         # the old "enabled"/"disabled" values are no longer accepted.
-        # Also covers 上游 models proxied through non-native gateways (e.g. QClaw).
+        # Also covers 上游 models proxied through non-native gateways.
         if _thinking:
             extra_body: dict[str, Any] = {
                 "thinking": {"type": "adaptive"},
@@ -538,9 +464,19 @@ class LLMClient:
         self._settings = settings
         self._log = logger_ or logger
 
-    def update_provider(self, settings: AIProviderSettings) -> None:
-        """Replace in-memory provider settings (e.g. after QClaw auto-fallback)."""
-        self._settings = settings
+    def _new_sdk_client(self) -> Any:
+        """OpenAI SDK client that sends exactly one HTTP request per call.
+
+        ``max_retries=0`` disables the SDK's built-in retry/backoff on 429, 5xx
+        and connection errors: failures go straight back to the caller.
+        """
+        if _OpenAI is None:
+            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
+        return _OpenAI(
+            base_url=self._settings.base_url,
+            api_key=self._settings.api_key,
+            max_retries=0,
+        )
 
     def chat(
         self,
@@ -564,7 +500,6 @@ class LLMClient:
         extra_body, _effort = _resolve_thinking_params(
             self._settings, thinking=thinking, reasoning_effort=reasoning_effort
         )
-        extra_body = {**extra_body, **_openclaw_agent_request_extra(self._settings)}
         api_messages, system_param = _prepare_api_messages(self._settings, messages)
         if system_param:
             extra_body = {**extra_body, "system": system_param}
@@ -586,23 +521,11 @@ class LLMClient:
             len(api_messages),
         )
 
-        if _OpenAI is None:
-            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
-
-        _openai_kwargs: dict[str, Any] = {
-            "base_url": self._settings.base_url,
-            "api_key": self._settings.api_key,
-        }
-        # 备用通道 free-fallback path: fail fast on 429/transient SDK retries
-        # so the orchestrator can rotate free candidates without long waits.
-        _sensenova_fast_fail = is_spare_lane_eligible(self._settings.base_url)
-        if _sensenova_fast_fail:
-            _openai_kwargs["max_retries"] = 0
-        client = _OpenAI(**_openai_kwargs)
+        client = self._new_sdk_client()
 
         t0 = time.monotonic()
         create_kwargs: dict[str, Any] = {
-            "model": _effective_api_model(self._settings),
+            "model": self._settings.model,
             "messages": api_messages,
             "timeout": timeout_s,
             "max_tokens": _max_tokens,
@@ -617,21 +540,11 @@ class LLMClient:
         # 主网关部分模型（如 模型-K3.1-Pro）只接受 temperature=1，因此不发送该参数。
         if not _thinking_on and not _is_ark(self._settings.base_url):
             create_kwargs["temperature"] = 0
-        _rl_kwargs: dict[str, Any] = {
-            "log": self._log,
-            "stage_label": "DeepSeek",
-            "cancel_token": cancel_token,
-        }
-        if _sensenova_fast_fail:
-            _rl_kwargs["max_retries"] = 0
         try:
-            response = call_with_rate_limit_backoff(
-                lambda: client.chat.completions.create(
-                    **create_kwargs,
-                    # IMPORTANT: do NOT add temperature, top_p, presence_penalty,
-                    # frequency_penalty — they are incompatible with thinking mode.
-                ),
-                **_rl_kwargs,
+            response = client.chat.completions.create(
+                **create_kwargs,
+                # IMPORTANT: do NOT add temperature, top_p, presence_penalty,
+                # frequency_penalty — they are incompatible with thinking mode.
             )
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000
@@ -746,24 +659,9 @@ class LLMClient:
         if cancel_token is not None and cancel_token.is_set():
             raise CancelledError("Request cancelled before API call")
 
-        from pa_agent.ai.qoder_connector import is_openclaw_qc_model
-        from pa_agent.ai.trae_connector import is_openclaw_twc_model
-
-        if is_openclaw_twc_model(self._settings.model):
-            raise RuntimeError(
-                "模型 openclaw_twc 必须使用 TRAE Work CN 路由，但当前仍在使用 LLMClient。"
-                "请在「AI 模型」设置中重新保存，或重启应用后再分析。"
-            )
-        if is_openclaw_qc_model(self._settings.model):
-            raise RuntimeError(
-                "模型 openclaw_qc 必须使用 Qoder CN 路由，但当前仍在使用 LLMClient。"
-                "请在「AI 模型」设置中重新保存，或重启应用后再分析。"
-            )
-
         extra_body, _effort = _resolve_thinking_params(
             self._settings, thinking=thinking, reasoning_effort=reasoning_effort
         )
-        extra_body = {**extra_body, **_openclaw_agent_request_extra(self._settings)}
         api_messages, system_param = _prepare_api_messages(self._settings, messages)
         if system_param:
             extra_body = {**extra_body, "system": system_param}
@@ -783,17 +681,7 @@ class LLMClient:
             len(api_messages),
         )
 
-        if _OpenAI is None:
-            raise RuntimeError("openai package is not installed") from _OPENAI_IMPORT_ERROR
-
-        _openai_kwargs: dict[str, Any] = {
-            "base_url": self._settings.base_url,
-            "api_key": self._settings.api_key,
-        }
-        _sensenova_fast_fail = is_spare_lane_eligible(self._settings.base_url)
-        if _sensenova_fast_fail:
-            _openai_kwargs["max_retries"] = 0
-        client = _OpenAI(**_openai_kwargs)
+        client = self._new_sdk_client()
 
         t0 = time.monotonic()
         reasoning_content = ""
@@ -810,7 +698,7 @@ class LLMClient:
             # Some providers may not support it; if the create() call itself
             # rejects stream_options we retry without it.
             stream_kwargs: dict[str, Any] = {
-                "model": _effective_api_model(self._settings),
+                "model": self._settings.model,
                 "messages": api_messages,
                 "timeout": timeout_s,
                 "max_tokens": _max_tokens,
@@ -826,29 +714,18 @@ class LLMClient:
                 try:
                     return client.chat.completions.create(**stream_kwargs)
                 except Exception as _exc:  # noqa: BLE001
-                    # Rate-limit must bubble up so backoff can retry the same call
-                    # (don't silently downgrade to no-stream_options).
-                    # 备用通道: backoff max_retries=0 below, so a 429 fails fast
-                    # and the orchestrator can rotate free candidates.
-                    if is_rate_limit_error(_exc):
+                    # Only a 400 means the provider may have rejected the
+                    # stream_options parameter itself; resend once without it.
+                    # Every other failure (429, 5xx, network, auth) goes
+                    # straight back to the caller — no retries.
+                    if getattr(_exc, "status_code", None) != 400:
                         raise
-                    # Retry without stream_options if provider rejects it
                     self._log.debug("stream_options not supported; retrying without it")
                     kwargs_no_so = dict(stream_kwargs)
                     kwargs_no_so.pop("stream_options", None)
                     return client.chat.completions.create(**kwargs_no_so)
 
-            _rl_kwargs: dict[str, Any] = {
-                "log": self._log,
-                "stage_label": "DeepSeek",
-                "cancel_token": cancel_token,
-            }
-            if _sensenova_fast_fail:
-                _rl_kwargs["max_retries"] = 0
-            stream = call_with_rate_limit_backoff(
-                _create_stream,
-                **_rl_kwargs,
-            )
+            stream = _create_stream()
 
             for chunk in stream:
                 # Check cancellation on each chunk
@@ -955,8 +832,7 @@ class LLMClient:
                 self._settings.model,
                 self._settings.base_url,
             )
-        from pa_agent.ai.lite_contract import is_lite_model
-        if _thinking_on and len(reasoning_content) < 80 and not is_lite_model(self._settings):
+        if _thinking_on and len(reasoning_content) < 80:
             self._log.warning(
                 "Thinking enabled but reasoning_content is very short (%d chars). "
                 "For KKAI/Claude use reasoning_effort (not DeepSeek extra_body); "

@@ -27,11 +27,8 @@ def prepare_stage2_for_ui(
     if not isinstance(s2_full, dict):
         return {}
     out = copy.deepcopy(s2_full)
-    from pa_agent.ai.decision_display import ensure_min_rr, repair_legacy_display
-    repair_legacy_display(out)
-    if out.get("trace_source") == "local_rules" and isinstance(out.get("decision"), dict):
-        # Old saved lite records may still carry a sub-1R target.
-        ensure_min_rr(out["decision"])
+    from pa_agent.ai.decision_display import repair_legacy_display
+
     repair_legacy_display(out)
     from pa_agent.ai.stage2_normalizer import ensure_stage2_predictions
 

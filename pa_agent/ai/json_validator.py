@@ -9,7 +9,6 @@ Categories:
 """
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import re
@@ -513,15 +512,8 @@ class JsonValidator:
         skip_next_bar: bool = False,
         previous_record: Any | None = None,
         structure_flip_cooldown_bars: int = 3,
-        relaxed: bool = False,
-        lite_contract: bool = False,
     ) -> dict[str, Any]:
-        """Apply the same post-parse normalization as :meth:`validate`.
-
-        ``relaxed`` / ``lite_contract`` 由调用方与 :meth:`validate` 共用同一个
-        参数字典传入；精简协议与放宽校验的处理在进入本方法前已经完成，这里
-        只需接受并忽略，避免多一个键就抛 TypeError。
-        """
+        """Apply the same post-parse normalization as :meth:`validate`."""
         norm_mode = getattr(self._validation, "normalization_mode", "strict")
         if stage == "stage1":
             from pa_agent.ai.stage1_normalizer import normalize_stage1
@@ -550,49 +542,6 @@ class JsonValidator:
             structure_flip_cooldown_bars=structure_flip_cooldown_bars,
         )
 
-    def _try_salvage_stage2(
-        self,
-        raw_text: str,
-        *,
-        decision_stance: str | None,
-        kline_frame: Any,
-        stage1_json: dict[str, Any] | None,
-        previous_record: Any | None,
-        structure_flip_cooldown_bars: int,
-    ) -> Result | None:
-        """Rebuild a minimal Stage 2 object from mangled raw text.
-
-        Only used in relaxed mode (fallback provider). GLM sometimes emits
-        JSON that no structural repair can fix; rather than failing the whole
-        analysis we recover decision + next_bar_prediction from the raw text
-        and let the normalizer fill the rest. Returns None when even the
-        salvage could not produce anything usable.
-        """
-        from pa_agent.ai.json_salvage import salvage_stage2
-
-        try:
-            obj = salvage_stage2(raw_text)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Stage 2 salvage failed: %s", exc)
-            return None
-        try:
-            obj = self.normalize_parsed(
-                "stage2",
-                obj,
-                decision_stance=decision_stance,
-                kline_frame=kline_frame,
-                stage1_json=stage1_json,
-                previous_record=previous_record,
-                structure_flip_cooldown_bars=structure_flip_cooldown_bars,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Stage 2 salvage normalize failed: %s", exc)
-        logger.warning(
-            "Stage 2 JSON unrecoverable; rebuilt minimal object from raw text"
-        )
-        return Ok(obj=obj)
-
-
     def validate(
         self,
         stage: Literal["stage1", "stage2"],
@@ -606,20 +555,10 @@ class JsonValidator:
         skip_next_bar: bool = False,
         previous_record: Any | None = None,
         structure_flip_cooldown_bars: int = 3,
-        relaxed: bool = False,
-        lite_contract: bool = False,
     ) -> Result:
         """Validate *raw_text* against the schema for *stage*.
 
         Returns Ok(obj) on success, ValidationError on any failure.
-
-        relaxed=True (used while running on a fallback provider such as
-        GLM-4-flash) skips every schema / enum / coherence check and accepts
-        the response as soon as it parses into a JSON object and survives
-        post-parse normalization. The point is to let the GUI render whatever
-        the fallback model produced instead of retrying forever on strict
-        enums the fallback model does not understand. Syntax errors and
-        non-object payloads still fail, so the caller can retry those.
         """
         schema = self._schemas[stage]
 
@@ -639,17 +578,6 @@ class JsonValidator:
                     message=PROVIDER_QUOTA_USER_MESSAGE,
                     invalid_fields=["provider:quota_exhausted"],
                 )
-            if relaxed and stage == "stage2":
-                salvaged = self._try_salvage_stage2(
-                    raw_text,
-                    decision_stance=decision_stance,
-                    kline_frame=kline_frame,
-                    stage1_json=stage1_json,
-                    previous_record=previous_record,
-                    structure_flip_cooldown_bars=structure_flip_cooldown_bars,
-                )
-                if salvaged is not None:
-                    return salvaged
             return ValidationError(
                 category="d",
                 stage=stage,
@@ -694,17 +622,6 @@ class JsonValidator:
                     except json.JSONDecodeError:
                         repaired = None
                 if repaired is None:
-                    if relaxed and stage == "stage2":
-                        salvaged = self._try_salvage_stage2(
-                            raw_text,
-                            decision_stance=decision_stance,
-                            kline_frame=kline_frame,
-                            stage1_json=stage1_json,
-                            previous_record=previous_record,
-                            structure_flip_cooldown_bars=structure_flip_cooldown_bars,
-                        )
-                        if salvaged is not None:
-                            return salvaged
                     pos = f"{exc.lineno}:{exc.colno}"
                     return ValidationError(
                         category="a",
@@ -715,45 +632,12 @@ class JsonValidator:
                     )
 
         if not isinstance(obj, dict):
-            if relaxed and stage == "stage2":
-                salvaged = self._try_salvage_stage2(
-                    raw_text,
-                    decision_stance=decision_stance,
-                    kline_frame=kline_frame,
-                    stage1_json=stage1_json,
-                    previous_record=previous_record,
-                    structure_flip_cooldown_bars=structure_flip_cooldown_bars,
-                )
-                if salvaged is not None:
-                    return salvaged
             return ValidationError(
                 category="a",
                 stage=stage,
                 raw_text=raw_text,
                 message="Top-level JSON value is not an object",
             )
-
-        # Only the exact routed contract may enable the one-target adapter.
-        obj.pop("analysis_contract", None)
-        if lite_contract:
-            from pa_agent.ai.lite_contract import check_contract, model_fields
-
-            if stage == "stage1":
-                # This stage was produced by local code, never by the model.
-                # Do not turn its routing marker into an asserted safety pass.
-                return Ok(obj=obj)
-            from pa_agent.ai.lite_output_normalize import normalize_lite_payload
-            obj = normalize_lite_payload(obj, frame=kline_frame)
-            problem = check_contract(obj)
-            if problem:
-                return ValidationError(category="c", stage=stage, raw_text=raw_text,
-                                       message=problem, invalid_fields=["lite_contract"])
-            lite_original_decision = copy.deepcopy(obj["decision"])
-            obj = model_fields(obj)
-            lite_predictions = {
-                key: copy.deepcopy(obj[key])
-                for key in ("next_bar_prediction", "next_cycle_prediction")
-            }
 
         obj = self.normalize_parsed(
             stage,
@@ -768,91 +652,6 @@ class JsonValidator:
             structure_flip_cooldown_bars=structure_flip_cooldown_bars,
         )
         norm_mode = getattr(self._validation, "normalization_mode", "strict")
-
-        if lite_contract:
-            from pa_agent.ai.lite_contract import add_local_tree
-
-            # Normalizer's price, trade-metrics and continuity guards have run.
-            # The illustrative tree is rendering-only and added last.
-            invariant = self._check_no_order_invariant(obj)
-            if invariant:
-                return ValidationError(category="c", stage=stage, raw_text=raw_text,
-                                       message=str(invariant), invalid_fields=["decision"])
-            # Do not present normalizer-generated cycle/probability guesses as
-            # model forecasts on this intentionally small contract.
-            obj.update(lite_predictions)
-            from pa_agent.ai.decision_display import reconcile_lite_decision
-            reconcile_lite_decision(obj, lite_original_decision, frame=kline_frame, decision_stance=decision_stance)
-            from pa_agent.ai.local_cycle_forecast import fill_cycle_probabilities
-            obj["next_cycle_prediction"] = fill_cycle_probabilities(
-                obj["next_cycle_prediction"], frame=kline_frame, stage1_json=stage1_json,
-            )
-            # The diagnosis panel must never show an undetermined cycle: use the
-            # structure just classified from the closed bars.
-            from pa_agent.ai.local_cycle_forecast import classify_cycle
-            summary = obj.get("diagnosis_summary")
-            if not isinstance(summary, dict):
-                summary = {}
-                obj["diagnosis_summary"] = summary
-            if str(summary.get("cycle_position") or "unknown").lower() in ("", "unknown", "none"):
-                summary["cycle_position"] = obj["next_cycle_prediction"].get(
-                    "probability_current_cycle") or classify_cycle(kline_frame)
-            # One direction for the whole record: the diagnosis chip and the
-            # forecast cards must never disagree (they did when the chip used a
-            # different source than the prediction). Keep the model's wording,
-            # but make the displayed direction single-sourced.
-            unified = str(obj["next_cycle_prediction"].get("direction") or "").lower()
-            if unified not in ("bullish", "bearish", "neutral"):
-                unified = str(obj.get("next_bar_prediction", {}).get("direction") or "").lower()
-            if unified not in ("bullish", "bearish", "neutral"):
-                unified = "neutral"
-            if str(summary.get("direction") or "").lower() != unified:
-                summary["direction_before_unify"] = copy.deepcopy(summary.get("direction"))
-                summary["direction"] = unified
-            return Ok(obj=add_local_tree(obj))
-
-        # ── Relaxed mode (fallback providers) ────────────────────────────────
-        # Fallback models (e.g. 备用模型) frequently fill free-text into
-        # enum fields such as decision_trace[].answer. Retrying cannot fix
-        # that reliably, and the user only needs the GUI to render. Accept
-        # whatever normalization produced as long as it is a dict.
-        if relaxed:
-            if isinstance(obj, dict):
-                # Normalizer may have dropped keys the GUI reads unconditionally
-                # (decision_trace / terminal / ...). Fill them with neutral
-                # defaults so the renderer never hits a KeyError.
-                if stage == "stage2":
-                    obj.setdefault("decision_trace", [])
-                    obj.setdefault(
-                        "terminal",
-                        {"node_id": "relaxed", "outcome": "wait",
-                         "label": "响应未提供决策链"},
-                    )
-                    obj.setdefault(
-                        "diagnosis_summary",
-                        {"cycle_position": "unknown", "direction": "neutral",
-                         "key_signals": []},
-                    )
-                    if not isinstance(obj.get("next_bar_prediction"), dict):
-                        obj["next_bar_prediction"] = {
-                            "direction": "neutral",
-                            "probabilities": None,
-                            "reasoning": "响应未返回该字段",
-                            "unpredictable": True,
-                            "features_used": ["kline_features"],
-                        }
-                logger.warning(
-                    "%s accepted in relaxed mode (fallback provider); "
-                    "schema / enum checks skipped",
-                    stage,
-                )
-                return Ok(obj=obj)
-            return ValidationError(
-                category="a",
-                stage=stage,
-                raw_text=raw_text,
-                message="Top-level JSON value is not an object",
-            )
 
         # ── Schema validation (b and c) ───────────────────────────────────────
         try:

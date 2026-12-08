@@ -18,20 +18,9 @@ class AIProviderSettings(BaseModel):
     model: str = "deepseek-flash"
     base_url: str = "https://api.deepseek.com"
     api_key: str = ""
-    api_key_encrypted: str = ""
     thinking: bool = True
     reasoning_effort: Literal["low", "medium", "high", "max"] = "low"
     context_window: int = 2_000_000
-    #: 备用 provider 链。主通道任何普通异常（非用户取消）都按顺序尝试；
-    #: 每个元素是完整的 provider 配置。嵌套的 fallbacks 会被 extra="ignore" 丢弃，
-    #: 因此不存在递归。
-    fallbacks: list["AIProviderSettings"] = Field(default_factory=list)
-    #: 备用链路的 api key（可选）。
-    #: 由 backup_channel.ensure_backup_fallback() 自动挂到 fallbacks 链上。
-    backup_glm_api_key: str = ""
-
-
-AIProviderSettings.model_rebuild()
 
 
 class PromptSettings(BaseModel):
@@ -183,6 +172,28 @@ def provider_api_key_configured(settings: Settings | None) -> bool:
     return bool((settings.provider.api_key or "").strip())
 
 
+def validate_provider_fields(model: str, base_url: str) -> str | None:
+    """Return user-facing error text, or None if provider fields look consistent."""
+    if model.startswith(("http://", "https://")) and not base_url.startswith(
+        ("http://", "https://")
+    ):
+        return (
+            "「模型」与「Base URL」似乎填反了：\n"
+            "• 模型应填模型名，如 deepseek-v4-pro 或 claude-sonnet-4-6\n"
+            "• Base URL 应填接口地址，如 https://api.deepseek.com"
+        )
+    if base_url.startswith(("http://", "https://")):
+        return None
+    if not base_url:
+        return "请填写 Base URL（API 接口地址）。"
+    return (
+        f"Base URL 不是有效网址（当前：{base_url}）。\n"
+        "DeepSeek 示例：https://api.deepseek.com\n"
+        "PackyAPI 示例：https://www.packyapi.com/v1\n"
+        "MiMo 示例：https://api.xiaomimimo.com/v1"
+    )
+
+
 # ── Persistence ───────────────────────────────────────────────────────────────
 import json
 import logging
@@ -259,6 +270,7 @@ def load_settings(path: Path | None = None) -> "Settings":
     raw["provider"] = provider
 
     # Migrate legacy encrypted key: drop it, api_key already in provider dict
+    provider.pop("api_key_encrypted", None)
     raw.setdefault("provider", {}).setdefault("api_key", "")
 
     migrated_feishu = _migrate_legacy_feishu_json(raw, path)

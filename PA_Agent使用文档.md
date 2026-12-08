@@ -47,20 +47,20 @@ pa-agent
 
 ### 首次运行
 
-1. 程序启动后自动创建 `config/settings.json`（默认配置）
+1. 程序启动后自动创建 `config/settings.json`（默认配置，可参考 `config/settings.example.json`）
 2. 如提示 MT5 未连接，确保 MetaTrader 5 终端已打开并登录
-3. 首次使用需在 **菜单 → 设置** 中填写 API Key
-4. API Key 通过 Windows DPAPI 加密存储，不会明文写入磁盘
+3. 首次使用需在 **菜单 → 设置** 中填写可直接访问的 OpenAI 兼容服务配置（Base URL、模型名与 API Key）
+4. `config/settings.json` 已被 `.gitignore` 排除，日志与分析记录中自动对 API Key 脱敏
 
 ### 环境要求
 
 
-| 项目     | 要求                                   |
-| ------ | ------------------------------------ |
-| 操作系统   | Windows 10/11                        |
-| Python | 3.11+                                |
-| MT5 终端 | 需运行并登录（用于获取实时行情）                     |
-| 网络     | 需访问 AI API 服务（DeepSeek / PackyAPI 等） |
+| 项目     | 要求                                          |
+| ------ | ------------------------------------------- |
+| 操作系统   | Windows 10/11（主支持）、macOS 12+              |
+| Python | 3.11+                                       |
+| 数据源    | MT5 / TradingView / AkShare 等至少配置一种       |
+| 网络     | 需可直接访问所配置的 OpenAI 兼容 AI 服务（如 DeepSeek 等） |
 
 
 ---
@@ -159,6 +159,7 @@ pa-agent
 
 ### 注意事项
 
+- 程序**只调用你在设置里配置的那一个 OpenAI 兼容模型**，请求中的模型名与填写完全一致；若调用失败（网络/超时、429 限流、402 额度不足、401/403 鉴权或 5xx 服务端错误），分析会直接结束并如实提示错误原因，需由你手动点击「提交分析」重试或检查配置
 - 确保品种名与 MT5「市场报价」中名称完全一致（含后缀如 `m`）
 - 品种名输入错误时，输入框下方显示红色警告
 - K线数据不足时提示"数据不足，请等待缓冲区填满后再提交"
@@ -412,6 +413,7 @@ PA Agent 内置一套**二元决策树**（基于 `prompt_engineering/二元决�
 
 ### 注意事项
 
+- 自由对话只调用你在设置中配置的同一个模型；若调用失败会直接提示错误，需手动重试
 - 自由对话消耗额外 token
 - Token 用量进度条实时更新
 - 切换品种/周期会销毁当前对话会话
@@ -449,26 +451,30 @@ PA Agent 内置一套**二元决策树**（基于 `prompt_engineering/二元决�
 
 通过 **菜单栏 → 设置 → 打开设置** 打开。
 
-### AI 提供商设置
+### AI 提供商设置（单一 OpenAI 兼容配置）
+
+程序采用单一 OpenAI 兼容配置，两阶段分析、校验重试与分析后追问均只调用这一个配置的模型，不会改写模型名，也不会在运行期间修改 `config/settings.json`。字段与 [`config/settings.example.json`](config/settings.example.json) 保持一致：
 
 
-| 设置项              | 说明               | 默认值                           |
-| ---------------- | ---------------- | ----------------------------- |
-| 模型 (model)       | AI 模型名称          | `claude-sonnet-4-6`           |
-| Base URL         | API 接口地址         | `https://www.packyapi.com/v1` |
-| API Key          | API 密钥（加密存储）     | 空                             |
-| Thinking         | 是否启用扩展思考         | 开启                            |
-| Reasoning Effort | 思考深度             | `max`                         |
-| Context Window   | 上下文窗口大小          | 2,000,000                     |
-| 点击获取模型 API KEY   | 打开帮助页面获取 API Key | —                             |
+| 设置项              | 配置键 (`provider.*`) | 说明                       | 默认值                        |
+| ---------------- | ------------------ | ------------------------ | -------------------------- |
+| 模型               | `model`            | AI 模型名称（原样发送至服务端）        | `deepseek-flash`           |
+| Base URL         | `base_url`         | OpenAI 兼容 API 接口地址       | `https://api.deepseek.com` |
+| API Key          | `api_key`          | API 密钥                   | 空                          |
+| 扩展思考             | `thinking`         | 是否启用扩展思考                 | 开启 (`true`)                |
+| 思考强度             | `reasoning_effort` | 思考深度（`low`/`medium`/`high`/`max`） | `low`                      |
+| 上下文窗口            | `context_window`   | 上下文窗口大小（Token）           | `2000000`                  |
+| 点击获取模型 API KEY   | —                  | 打开帮助页面获取 API Key         | —                          |
 
 
-**常用 API 配置**：
+> **旧版配置兼容**：如果旧的 `config/settings.json` 中存在已移除的字段，加载时会自动静默忽略，并在下次保存设置时自然清除。
+
+**常用 OpenAI 兼容 API 配置示例**：
 
 
-| 提供商      | Base URL                      | 模型名                 |
+| 提供商      | Base URL                      | 模型名示例               |
 | -------- | ----------------------------- | ------------------- |
-| DeepSeek | `https://api.deepseek.com`    | `deepseek-v4-pro`   |
+| DeepSeek | `https://api.deepseek.com`    | `deepseek-flash`    |
 | PackyAPI | `https://www.packyapi.com/v1` | `claude-sonnet-4-6` |
 | KKAI     | `https://api.kkone.vip/v1`    | —                   |
 | 云雾       | `https://api.yunwu.ai/v1`     | —                   |
@@ -650,17 +656,16 @@ experience/
 
 ## 19. 安全与密钥管理
 
-### API Key 加密
+### API Key 存储
 
-- 使用 Windows DPAPI（Data Protection API）加密
-- 存储在 `settings.json` 中的 `api_key_encrypted` 字段（Base64 编码）
-- 明文 `api_key` **永远不会写入磁盘**
-- 加密/解密类：`pa_agent.security.secret_store.SecretStore`
+- API Key 保存在本地 `config/settings.json` 的 `provider.api_key` 字段中（该文件已在 `.gitignore` 中排除，不会随代码提交）
+- 旧版 `api_key_encrypted` 字段加载时自动忽略，重新保存配置后自然移除
+- 程序不会读取本机其他软件的凭证，也不会在分析或启动过程中改写 `config/settings.json`
 
 ### 日志脱敏
 
-- 所有日志输出中 API Key 自动替换为 `*`*** 掩码
-- 调试面板中 API Key 同样脱敏显示
+- 控制台与文件日志中的所有输出均会自动将 API Key 替换为 `****` 掩码
+- 调试面板与落盘的分析记录同样会自动脱敏 API Key
 
 ### Git 安全
 
@@ -685,14 +690,14 @@ experience/
 ### 分析问题
 
 
-| 问题                | 原因与解决方案                                                           |
-| ----------------- | ----------------------------------------------------------------- |
-| 品种红色警告            | 品种名与 MT5 不一致，检查后缀（如 `XAUUSDm`）                                    |
-| "数据不足"            | 等待缓冲区填充（几秒后重试）                                                    |
-| 阶段一/阶段二 JSON 验证失败 | **不会自动重试 API**；会弹出调试对话框并切到「原始」页，可复制完整 exception / 规则列表排查          |
-| 阶段二感觉像「又跑了一遍」     | 程序内仅单次阶段二请求；日志里 `retrying without stream_options` 是网络层兼容重试，不是业务重试 |
-| JSON 截断           | 思考区 token 用尽导致正文未写完；可缩短 prompt 或调整 Reasoning Effort               |
-| 网络超时              | 检查网络连接和 API 服务可用性                                                 |
+| 问题                | 原因与解决方案                                                                                |
+| ----------------- | -------------------------------------------------------------------------------------- |
+| 品种红色警告            | 品种名与 MT5 不一致，检查后缀（如 `XAUUSDm`）                                                         |
+| "数据不足"            | 等待缓冲区填充（几秒后重试）                                                                         |
+| 429 限流 / 402 额度不足 / 401·403 鉴权 / 5xx / 网络超时 | 程序**只调用当前配置的模型，不会自动重试网络错误**；界面弹窗与日志都会如实输出错误分类和服务端摘要，请按提示排查或稍后手动重试 |
+| 阶段一/阶段二 JSON 验证失败 | 若启用了校验重试，程序会把结构化校验错误反馈给**同一个已配置模型**重新作答；重试后仍不通过则会弹出调试对话框并切到「原始」页，可复制 exception 排查 |
+| JSON 截断           | 思考区 token 用尽导致正文未写完；可缩短 prompt 或调整 Reasoning Effort                                    |
+| 升级后模型调用报错         | 本版本只支持标准 OpenAI 兼容接口并原样发送模型名；如旧配置填写了非兼容模型名或不可达地址，请在「设置」中改为可直接访问的 OpenAI 兼容服务         |
 
 
 ### 配置问题
