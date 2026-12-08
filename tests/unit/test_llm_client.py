@@ -556,3 +556,26 @@ def test_gateway_max_effort_is_clamped_to_high() -> None:
         LLMClient(settings).chat([{"role": "user", "content": "hi"}])
 
     assert mock_openai.return_value.chat.completions.create.call_args.kwargs["reasoning_effort"] == "high"
+
+
+def test_stream_chat_resends_without_stream_options_only_when_provider_rejects_it() -> None:
+    """Provider compat: a 400 on stream_options gets one resend without it."""
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    rejected = openai.BadRequestError(
+        "stream_options is not supported",
+        response=httpx.Response(400, request=request),
+        body=None,
+    )
+    mock_openai = MagicMock()
+    mock_openai.return_value.chat.completions.create.side_effect = [rejected, iter([])]
+
+    with patch("pa_agent.ai.llm_client._OpenAI", mock_openai):
+        LLMClient(_make_settings()).stream_chat([{"role": "user", "content": "hi"}])
+
+    calls = mock_openai.return_value.chat.completions.create.call_args_list
+    assert len(calls) == 2
+    assert "stream_options" in calls[0].kwargs
+    assert "stream_options" not in calls[1].kwargs
