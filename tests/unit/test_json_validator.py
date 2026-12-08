@@ -262,3 +262,29 @@ def test_check_next_bar_prediction_invalid_fields_prefix():
     assert all(e.startswith("next_bar_prediction.") for e in errors), (
         f"Not all errors have prefix: {errors}"
     )
+
+
+@pytest.mark.parametrize("kwarg", ["relaxed", "lite_contract"])
+def test_validate_does_not_accept_removed_mode_kwargs(kwarg: str) -> None:
+    """Public validate() interface must reject removed relaxed/lite_contract switches."""
+    raw = json.dumps(_valid_stage2_no_prediction(), ensure_ascii=False)
+    with pytest.raises(TypeError):
+        JsonValidator().validate("stage2", raw, **{kwarg: True})
+
+
+@pytest.mark.parametrize("kwarg", ["relaxed", "lite_contract"])
+def test_normalize_parsed_does_not_accept_removed_mode_kwargs(kwarg: str) -> None:
+    """Public normalize_parsed() interface must reject removed relaxed/lite_contract switches."""
+    with pytest.raises(TypeError):
+        JsonValidator().normalize_parsed("stage2", _valid_stage2_no_prediction(), **{kwarg: True})
+
+
+def test_validate_stage2_rejects_plain_text_and_non_object_without_salvage() -> None:
+    v = JsonValidator()
+    plain = v.validate("stage2", "这是一段普通说明文字，没有 JSON")
+    assert isinstance(plain, ValidationError)
+    assert plain.category == "d"
+
+    arr = v.validate("stage2", "[1, 2, 3]")
+    assert isinstance(arr, ValidationError)
+    assert arr.category == "a"

@@ -119,21 +119,6 @@ def test_preferred_order_covers_measured_routes() -> None:
             assert model in _REASONING_CHARS
 
 
-def test_chinese_thinking_instruction_is_not_used_as_a_fix() -> None:
-    """Language is a model property: the prompt must not carry that claim.
-
-    Measured 2026-10-29: demanding Chinese thinking in the system prompt left
-    super-vl at 0% Chinese and lightning at 15%, so the instruction was removed
-    and the routes are ranked by language instead.
-    """
-    from pa_agent.ai.lite_contract import build_messages
-
-    messages = build_messages(make_frame(), "stage2")
-    system = messages[0]["content"]
-    assert "使用中文解释" in system
-    assert "禁止用英文思考" not in system
-
-
 def test_measured_preset_skips_discovery_on_first_call() -> None:
     """The seeded route is measured to want effort=minimal, not the token budget."""
     from pa_agent.ai.spare_lane import _REASONING_VARIANT_PRESET

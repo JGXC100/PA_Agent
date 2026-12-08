@@ -1271,3 +1271,39 @@ def test_coerce_breakout_without_basis_to_limit() -> None:
     assert _coerce_breakout_without_basis(out) is True
     assert out["decision"]["order_type"] == "限价单"
     assert out["decision"]["entry_rule"] is None
+
+
+def test_analysis_contract_lite_marker_does_not_bypass_trade_metrics() -> None:
+    """Payloads carrying analysis_contract='lite_contract' go through standard trade-metrics checks."""
+    obj = {
+        "analysis_contract": "lite_contract",
+        "decision": {
+            "order_type": "限价单",
+            "order_direction": "做多",
+            "entry_price": 4048.7,
+            "stop_loss_price": 4045.4,
+            "take_profit_price": 4050.0,  # sub-1R
+            "take_profit_price_2": 4055.0,
+            "reasoning": "顺势做多",
+            "diagnosis_confidence": 60,
+            "diagnosis_confidence_reasoning": "t",
+            "trade_confidence": 55,
+            "trade_confidence_reasoning": "t",
+            "estimated_win_rate": None,  # missing required win rate
+            "estimated_win_rate_reasoning": "t",
+            "key_factors": [],
+            "watch_points": [],
+            "risk_assessment": "t",
+            "invalidation_condition": "t",
+        },
+        "diagnosis_summary": {
+            "cycle_position": "normal_channel",
+            "direction": "bullish",
+            "key_signals": [],
+        },
+        "decision_trace": [],
+        "terminal": {"node_id": "11.3", "outcome": "trade", "label": "t"},
+    }
+    out = normalize_stage2(obj)
+    assert out["decision"]["order_type"] == "不下单"
+    assert out["terminal"]["outcome"] == "reject"
