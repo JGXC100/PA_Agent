@@ -142,9 +142,7 @@ class PendingWriter:
         for key in ("stage1_response", "stage2_response"):
             resp = data.get(key)
             if isinstance(resp, dict):
-                for k in ("model", "base_url", "provider", "label",
-                          "fallback_provider", "fallback_model",
-                          "fallback_base_url", "fallback_attempts"):
+                for k in ("model", "base_url", "provider", "label"):
                     resp.pop(k, None)
         return data
 
