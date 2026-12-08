@@ -260,7 +260,6 @@ class FreeChatSession:
         cancel_token: CancelToken,
         on_reasoning_token: "Callable[[str], None] | None" = None,
         on_content_token: "Callable[[str], None] | None" = None,
-        on_progress: "Callable[[str], None] | None" = None,
     ) -> AIReply:
         """Send *user_text* to the AI and return the reply.
 
@@ -281,9 +280,6 @@ class FreeChatSession:
         When *cancel_token* is set before or during the call, a
         ``FollowupTurn`` with ``cancelled=True`` is persisted and the
         ``CancelledError`` is re-raised.
-
-        *on_progress* is accepted for caller compatibility; the single call
-        emits no progress lines of its own.
         """
         self._turn += 1
         turn_number = self._turn

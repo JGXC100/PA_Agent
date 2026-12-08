@@ -18,7 +18,6 @@ class AIProviderSettings(BaseModel):
     model: str = "deepseek-flash"
     base_url: str = "https://api.deepseek.com"
     api_key: str = ""
-    api_key_encrypted: str = ""
     thinking: bool = True
     reasoning_effort: Literal["low", "medium", "high", "max"] = "low"
     context_window: int = 2_000_000
@@ -171,6 +170,28 @@ def provider_api_key_configured(settings: Settings | None) -> bool:
     if settings is None:
         return False
     return bool((settings.provider.api_key or "").strip())
+
+
+def validate_provider_fields(model: str, base_url: str) -> str | None:
+    """Return user-facing error text, or None if provider fields look consistent."""
+    if model.startswith(("http://", "https://")) and not base_url.startswith(
+        ("http://", "https://")
+    ):
+        return (
+            "「模型」与「Base URL」似乎填反了：\n"
+            "• 模型应填模型名，如 deepseek-v4-pro 或 claude-sonnet-4-6\n"
+            "• Base URL 应填接口地址，如 https://api.deepseek.com"
+        )
+    if base_url.startswith(("http://", "https://")):
+        return None
+    if not base_url:
+        return "请填写 Base URL（API 接口地址）。"
+    return (
+        f"Base URL 不是有效网址（当前：{base_url}）。\n"
+        "DeepSeek 示例：https://api.deepseek.com\n"
+        "PackyAPI 示例：https://www.packyapi.com/v1\n"
+        "MiMo 示例：https://api.xiaomimimo.com/v1"
+    )
 
 
 # ── Persistence ───────────────────────────────────────────────────────────────
