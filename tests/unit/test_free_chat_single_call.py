@@ -179,3 +179,10 @@ def test_cancel_before_call_never_reaches_the_client():
     assert _client_calls(client) == []
     (_record_id, turn), _ = pending_writer.append_followup.call_args
     assert turn.cancelled is True
+
+
+def test_send_signature_omits_removed_on_progress_parameter():
+    import inspect
+
+    assert "on_progress" not in inspect.signature(FreeChatSession.send).parameters
+
