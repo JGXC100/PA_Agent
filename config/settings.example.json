@@ -5,9 +5,7 @@
     "api_key_encrypted": "",
     "thinking": true,
     "reasoning_effort": "low",
-    "context_window": 128000,
-    "fallbacks": [],
-    "backup_glm_api_key": ""
+    "context_window": 128000
   },
   "general": {
     "analysis_bar_count": 100,

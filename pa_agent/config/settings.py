@@ -22,16 +22,6 @@ class AIProviderSettings(BaseModel):
     thinking: bool = True
     reasoning_effort: Literal["low", "medium", "high", "max"] = "low"
     context_window: int = 2_000_000
-    #: 备用 provider 链。主通道任何普通异常（非用户取消）都按顺序尝试；
-    #: 每个元素是完整的 provider 配置。嵌套的 fallbacks 会被 extra="ignore" 丢弃，
-    #: 因此不存在递归。
-    fallbacks: list["AIProviderSettings"] = Field(default_factory=list)
-    #: 备用链路的 api key（可选）。
-    #: 由 backup_channel.ensure_backup_fallback() 自动挂到 fallbacks 链上。
-    backup_glm_api_key: str = ""
-
-
-AIProviderSettings.model_rebuild()
 
 
 class PromptSettings(BaseModel):
@@ -259,6 +249,7 @@ def load_settings(path: Path | None = None) -> "Settings":
     raw["provider"] = provider
 
     # Migrate legacy encrypted key: drop it, api_key already in provider dict
+    provider.pop("api_key_encrypted", None)
     raw.setdefault("provider", {}).setdefault("api_key", "")
 
     migrated_feishu = _migrate_legacy_feishu_json(raw, path)
