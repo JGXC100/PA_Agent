@@ -1541,54 +1541,105 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
             for d in outcome.diagnostics
         )
 
-    def test_stage2_rule_evaluator_is_strictly_read_only(self) -> None:
-        """Verify Phase 3 never mutates the normalized payload even on conflicting inputs."""
-        from pa_agent.ai.adjudicator._stage2_rules import evaluate_stage2_rules
-
+    def test_stage2_adjudication_is_non_mutating_and_marks_never_retryable_violations(
+        self,
+    ) -> None:
+        """Verify Stage 2 adjudication never mutates caller inputs and marks §14/direction conflicts as never."""
         stage1 = {"cycle_position": "normal_channel", "direction": "bullish"}
-        payload = _valid_stage2_trade(
+        stage1_before = copy.deepcopy(stage1)
+
+        adj = StageAdjudicator(
+            ValidationSettings(
+                stage2_coherence_checks=True,
+                trace_semantic_checks=True,
+            )
+        )
+
+        # 1. Genuine §14 violation paired with terminal.outcome="trade" -> never retryable
+        s14_payload = _valid_stage2_trade(
             order_type="限价单",
-            order_direction="做空",
-            entry_price=105.0,
-            take_profit_price=100.0,
-            take_profit_price_2=96.0,
-            stop_loss_price=108.0,
+            order_direction="做多",
+            entry_price=99.0,
+            take_profit_price=105.0,
+            take_profit_price_2=108.0,
+            stop_loss_price=96.0,
             estimated_win_rate=55,
             entry_basis_bar=None,
             entry_basis_extreme=None,
             entry_rule=None,
         )
-        payload["terminal"] = {"node_id": "14.1", "outcome": "trade", "label": "bad §14"}
-        payload_before = copy.deepcopy(payload)
-        stage1_before = copy.deepcopy(stage1)
-
-        diags = evaluate_stage2_rules(
-            payload,
+        s14_payload["decision_trace"].append(
+            {
+                "node_id": "14.1",
+                "question": "是否触发禁止行为清单？",
+                "answer": "是",
+                "reason": "明确触发禁止交易条件",
+                "bar_range": "K2-K1",
+            }
+        )
+        out_s14 = adj.adjudicate(
+            json.dumps(s14_payload, ensure_ascii=False),
             Stage2Request(
                 stage1_diagnosis=stage1,
                 kline_frame=_trade_frame(),
                 decision_stance="aggressive",
                 include_next_bar_prediction=False,
             ),
-            ValidationSettings(
-                stage2_coherence_checks=True,
-                trace_semantic_checks=True,
-            ),
+        )
+        assert stage1 == stage1_before
+        assert isinstance(out_s14, StageRejected)
+        assert any(
+            d.kind == "trace_structure" and d.retryability == "never"
+            for d in out_s14.diagnostics
         )
 
-        # Strictly zero mutations!
-        assert payload == payload_before
-        assert stage1 == stage1_before
-        # Emits retryability="never" for both §14 terminal violation and order_direction conflict!
-        assert any(
-            d.kind == "trace_structure" and "§14" in d.detail and d.retryability == "never"
-            for d in diags
+        # 2. Order direction conflict with existing node 2.3 confirming Stage 1 bullish -> never retryable
+        dir_payload = _valid_stage2_trade(
+            order_type="限价单",
+            order_direction="做空",
+            entry_price=105.0,
+            take_profit_price=100.0,
+            take_profit_price_2=95.0,
+            stop_loss_price=109.0,
+            estimated_win_rate=60,
+            entry_basis_bar=None,
+            entry_basis_extreme=None,
+            entry_rule=None,
         )
+        dir_payload["bar_analysis"]["entry_bar"] = {
+            "bar": None,
+            "strength": "not_triggered",
+            "follow_through": "pending",
+            "still_valid": True,
+            "freshness": "pending",
+        }
+        dir_payload["decision_trace"].insert(
+            0,
+            {
+                "node_id": "2.3",
+                "question": "方向是否清晰？",
+                "answer": "是",
+                "branch": "bullish",
+                "reason": "维持阶段一多头方向",
+                "bar_range": "K2-K1",
+            },
+        )
+        out_dir = adj.adjudicate(
+            json.dumps(dir_payload, ensure_ascii=False),
+            Stage2Request(
+                stage1_diagnosis=stage1,
+                kline_frame=_trade_frame(),
+                decision_stance="aggressive",
+                include_next_bar_prediction=False,
+            ),
+        )
+        assert stage1 == stage1_before
+        assert isinstance(out_dir, StageRejected)
         assert any(
             d.kind == "stage2_coherence"
             and d.field_path == "decision.order_direction"
             and d.retryability == "never"
-            for d in diags
+            for d in out_dir.diagnostics
         )
 
     def test_next_bar_legacy_migrations_cycle_keys_scenarios_and_tolerance(self) -> None:
@@ -1661,7 +1712,59 @@ class TestSlice5ReadOnlyRulesAndStructuredDiagnostics:
 
     def test_coherence_bar_range_out_of_frame_and_duplicate_bar_ranges_and_shortcircuit(self) -> None:
         stage1 = {"cycle_position": "normal_channel", "direction": "bullish", "key_signals": []}
-        # Out-of-frame K99 + 5 identical bar_ranges
+        # Out-of-frame K999 on a 60-bar frame must be rejected when stage2_coherence_checks=True
+        bars_60 = tuple(
+            KlineBar(
+                seq=i + 1,
+                ts_open=1_000_000.0 - i * 300_000.0,
+                open=100.0,
+                high=102.0,
+                low=99.0,
+                close=101.0,
+                volume=10.0,
+                closed=True,
+            )
+            for i in range(60)
+        )
+        frame_60 = KlineFrame(
+            symbol="XAUUSD",
+            timeframe="5m",
+            bars=bars_60,
+            indicators=IndicatorBundle(ema20=tuple([100.0] * 60), atr14=tuple([2.0] * 60)),
+            snapshot_ts_local_ms=10_000_000,
+        )
+        out_of_frame_payload = _valid_stage2_no_order(
+            decision_trace=[
+                {
+                    "node_id": "9.0",
+                    "question": "当前是否存在合格的入场信号棒？",
+                    "answer": "否",
+                    "reason": "未见有效信号棒",
+                    "bar_range": "K999",
+                },
+            ]
+        )
+        out_oof = StageAdjudicator(
+            ValidationSettings(stage2_coherence_checks=True)
+        ).adjudicate(
+            json.dumps(out_of_frame_payload, ensure_ascii=False),
+            Stage2Request(
+                stage1_diagnosis=stage1,
+                kline_frame=frame_60,
+                include_next_bar_prediction=False,
+            ),
+        )
+        assert isinstance(out_oof, StageRejected)
+        assert "0 schema error(s)" not in out_oof.user_message
+        assert "validation error(s)" in out_oof.user_message
+        assert any(
+            d.kind == "stage2_coherence"
+            and "K999" in d.detail
+            and "K1..K60" in d.detail
+            for d in out_oof.diagnostics
+        )
+
+        # 5 identical bar_ranges
         payload = _valid_stage2_no_order(
             decision_trace=[
                 {"node_id": "4.2", "question": "通道方向是上涨还是下跌？", "answer": "是", "reason": "多头1", "bar_range": "K2-K1"},

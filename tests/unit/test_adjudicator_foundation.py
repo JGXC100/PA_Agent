@@ -111,7 +111,7 @@ class TestPublicSeamAndTypes:
             field_path="decision.take_profit_price",
             missing=False,
             allowed_values=(1.0, 1.5),
-            hint_key="trade_metrics_rr",
+            hint_key="decision_reasoning_length",
             feedback_target="decision.take_profit_price",
         )
         as_dict = diag.to_dict()
@@ -120,6 +120,11 @@ class TestPublicSeamAndTypes:
         assert "【盈亏比/方程】" in diag.format_zh()
         assert "RR=0.8" in diag.format_zh()
         assert diag.to_legacy_field_token() == "metrics:RR=0.8 低于最低要求 1.0"
+
+        # Unknown/stale persisted hint_key degrades cleanly to None
+        stale = dict(as_dict)
+        stale["hint_key"] = "retired_hint_key"
+        assert StageDiagnostic.from_dict(stale).hint_key is None
 
     def test_rejected_to_record_exception_and_structured_formatting(self) -> None:
         from pa_agent.ai.adjudicator import (
@@ -326,61 +331,112 @@ class TestSyntaxAndPhase1Adjudication:
         assert "completion_tokens≈8192" in trunc_out.user_message
 
     def test_syntax_repairs_fences_quotes_semicolons_controls_and_truncation(self) -> None:
-        from pa_agent.ai.adjudicator._syntax import (
-            ParsedJson,
-            SyntaxFailure,
-            coalesce_reply_text,
-            parse_stage_json,
+        import json
+
+        from pa_agent.ai.adjudicator import (
+            Stage1Request,
+            StageAccepted,
+            StageAdjudicator,
+            StageRejected,
+        )
+        from pa_agent.config.settings import ValidationSettings
+        from tests.fixtures.gate_trace import (
+            make_bar_by_bar_summary,
+            make_mandatory_gate_trace_proceed,
         )
 
-        # Coalescing prefers content JSON, falls back to reasoning JSON
-        assert coalesce_reply_text('{"a": 1}', '{"b": 2}') == '{"a": 1}'
-        assert coalesce_reply_text("纯说明文字", '```json\n{"b": 2}\n```') == '{"b": 2}'
+        def _base_stage1(**overrides: object) -> dict:
+            payload = {
+                "cycle_position": "trading_range",
+                "direction": "neutral",
+                "diagnosis_confidence": 70,
+                "market_phase": "stable",
+                "detected_patterns": [],
+                "key_signals": ["区间震荡"],
+                "htf_context": "日线震荡",
+                "entry_setup": "区间边界高抛低吸",
+                "strategy_files_needed": ["震荡区间分析识别.txt"],
+                "bar_by_bar_summary": make_bar_by_bar_summary(5),
+                "gate_trace": make_mandatory_gate_trace_proceed(max_seq=10),
+                "gate_result": "proceed",
+            }
+            payload.update(overrides)
+            return payload
 
-        # Prose + embedded fence + smart quotes + semicolon separator + unescaped inner quotes
-        messy = (
-            '下面是结果：\n```json\n'
-            '{"cycle_position": \u201ctrading_range\u201d; '
-            '"note": "价格在"区间中部"震荡"}\n'
-            '```\n以上。'
+        adj = StageAdjudicator()
+
+        # 1. Coalescing prefers content JSON over reasoning JSON, and falls back to fenced
+        #    JSON in reasoning_content when content is plain text.
+        bull_json = json.dumps(_base_stage1(direction="bullish"), ensure_ascii=False)
+        bear_json = json.dumps(_base_stage1(direction="bearish"), ensure_ascii=False)
+
+        out_prefer_content = adj.adjudicate(
+            _FakeReply(content=bull_json, reasoning_content=bear_json),
+            Stage1Request(),
         )
-        parsed = parse_stage_json(messy, stage="stage1")
-        assert isinstance(parsed, ParsedJson)
-        assert parsed.obj["cycle_position"] == "trading_range"
-        assert '区间中部' in parsed.obj["note"]
+        assert isinstance(out_prefer_content, StageAccepted)
+        assert out_prefer_content.payload["direction"] == "bullish"
 
-        # Intrusive fence injected mid-string value
-        intrusive = '"cycle_position": "tr\n```json\n{\nading_range", "direction": "neutral"}'
-        parsed_intrusive = parse_stage_json(intrusive, stage="stage1")
-        assert isinstance(parsed_intrusive, ParsedJson)
-        assert parsed_intrusive.obj["cycle_position"] == "trading_range"
-
-        # Raw control char inside JSON string
-        ctrl = '{"summary": "第一行\n第二行\t缩进"}'
-        parsed_ctrl = parse_stage_json(ctrl, stage="stage1")
-        assert isinstance(parsed_ctrl, ParsedJson)
-        assert parsed_ctrl.obj["summary"] == "第一行\n第二行\t缩进"
-
-        # Unclosed string before closing brace
-        unclosed = '{"summary":"unfinished\n}'
-        parsed_unclosed = parse_stage_json(unclosed, stage="stage1")
-        assert isinstance(parsed_unclosed, ParsedJson)
-        assert parsed_unclosed.obj["summary"] == "unfinished"
-
-        # Stage 1 truncation repair injects minimal gate_trace when enabled
-        truncated_s1 = '{"cycle_position": "trading_range", "direction": "neutral",'
-        repaired_s1 = parse_stage_json(
-            truncated_s1, stage="stage1", disable_truncation_repair=False
+        out_fallback_reasoning = adj.adjudicate(
+            _FakeReply(content="纯说明文字", reasoning_content=f"```json\n{bear_json}\n```"),
+            Stage1Request(),
         )
-        assert isinstance(repaired_s1, ParsedJson)
-        assert repaired_s1.obj["gate_result"] == "unknown"
-        assert isinstance(repaired_s1.obj["gate_trace"], list)
+        assert isinstance(out_fallback_reasoning, StageAccepted)
+        assert out_fallback_reasoning.payload["direction"] == "bearish"
 
-        # Disabled truncation repair rejects the trailing-comma truncated Stage 1 JSON
-        rejected_s1 = parse_stage_json(
-            truncated_s1, stage="stage1", disable_truncation_repair=True
+        # 2. Prose + embedded fence + smart quotes + semicolon separator + unescaped inner quotes
+        clean_json = json.dumps(_base_stage1(), ensure_ascii=False)
+        messy_inner = (
+            clean_json.replace('"trading_range",', '\u201ctrading_range\u201d;', 1)
+            .replace('"日线震荡"', '"价格在"区间中部"震荡"', 1)
         )
-        assert isinstance(rejected_s1, SyntaxFailure)
+        messy = f"下面是结果：\n```json\n{messy_inner}\n```\n以上。"
+        out_messy = adj.adjudicate(messy, Stage1Request())
+        assert isinstance(out_messy, StageAccepted)
+        assert out_messy.payload["cycle_position"] == "trading_range"
+        assert "区间中部" in out_messy.payload["htf_context"]
+
+        # 3. Intrusive fence injected mid-string value
+        intrusive = clean_json.replace(
+            '"trading_range"',
+            '"tr\n```json\n{\nading_range"',
+            1,
+        )
+        out_intrusive = adj.adjudicate(intrusive, Stage1Request())
+        assert isinstance(out_intrusive, StageAccepted)
+        assert out_intrusive.payload["cycle_position"] == "trading_range"
+
+        # 4. Raw control chars inside JSON string
+        ctrl = clean_json.replace('"日线震荡"', '"第一行\n第二行\t缩进"', 1)
+        out_ctrl = adj.adjudicate(ctrl, Stage1Request())
+        assert isinstance(out_ctrl, StageAccepted)
+        assert out_ctrl.payload["htf_context"] == "第一行\n第二行\t缩进"
+
+        # 5. Unclosed string before closing brace
+        unclosed = clean_json[:-1] + ', "risk_warning": "unfinished\n}'
+        out_unclosed = adj.adjudicate(unclosed, Stage1Request())
+        assert isinstance(out_unclosed, StageAccepted)
+        assert out_unclosed.payload["risk_warning"] == "unfinished"
+
+        # 6. Stage 1 truncation repair recovers truncated JSON when enabled, rejects as category a when disabled
+        truncated_full = (
+            json.dumps(
+                {k: v for k, v in _base_stage1().items() if k not in ("gate_trace", "gate_result")},
+                ensure_ascii=False,
+            )[:-1]
+            + ","
+        )
+        repaired_s1 = StageAdjudicator(
+            ValidationSettings(disable_truncation_repair=False)
+        ).adjudicate(truncated_full, Stage1Request())
+        assert isinstance(repaired_s1, StageAccepted)
+        assert repaired_s1.payload["gate_result"] == "unknown"
+        assert isinstance(repaired_s1.payload["gate_trace"], list)
+
+        rejected_s1 = StageAdjudicator(
+            ValidationSettings(disable_truncation_repair=True)
+        ).adjudicate(truncated_full, Stage1Request())
+        assert isinstance(rejected_s1, StageRejected)
         assert rejected_s1.category == "a"
 
 
@@ -388,88 +444,299 @@ class TestCanonicalAliasesAndTracePrimitives:
     """Verify reconciled canonical enums/aliases, trace primitives, and architectural guards."""
 
     def test_reconciled_signal_bar_quality_and_proceed_tokens(self) -> None:
-        from pa_agent.ai.adjudicator._aliases import (
-            DIRECTION_BRANCH_ALIASES,
-            PROCEED_FINAL_TOKENS,
-            SECTION_14_DENIAL_PHRASES,
-            SIGNAL_BAR_QUALITY_ALIASES,
-            normalize_bar_role,
-            normalize_bar_type,
-            normalize_context_effect,
-            normalize_cycle_branch,
-            normalize_direction_branch,
-            normalize_order_direction,
-            normalize_order_type,
-            normalize_signal_bar_quality,
+        import json
+
+        from pa_agent.ai.adjudicator import (
+            Stage1Request,
+            Stage2Request,
+            StageAccepted,
+            StageAdjudicator,
+        )
+        from pa_agent.config.settings import ValidationSettings
+        from tests.fixtures.gate_trace import (
+            make_bar_by_bar_summary,
+            make_mandatory_gate_trace_proceed,
         )
 
-        # Previously drifted Stage 1 vs Stage 2 signal_bar.quality aliases reconciled
-        assert SIGNAL_BAR_QUALITY_ALIASES["valid"] == "medium"
-        assert SIGNAL_BAR_QUALITY_ALIASES["有效"] == "medium"
-        assert SIGNAL_BAR_QUALITY_ALIASES["invalid"] == "invalid"
-        assert SIGNAL_BAR_QUALITY_ALIASES["low"] == "weak"
-        assert SIGNAL_BAR_QUALITY_ALIASES["high"] == "strong"
-        assert normalize_signal_bar_quality("valid（满足条件）") == "medium"
-        assert normalize_signal_bar_quality("弱") == "weak"
+        adj_lenient = StageAdjudicator(ValidationSettings(normalization_mode="lenient"))
 
-        # Previously drifted trace proceed-token sets reconciled
-        assert "进入阶段二" in PROCEED_FINAL_TOKENS
-        assert "闸门通过" in PROCEED_FINAL_TOKENS
-        assert "proceed" in PROCEED_FINAL_TOKENS
+        # Stage 1 aliases: signal_bar.quality, bar_type, role, context_effect, gate 1.2/2.3, proceed token
+        gate_trace = make_mandatory_gate_trace_proceed(max_seq=10)
+        for item in gate_trace:
+            if item["node_id"] == "1.2":
+                item["branch"] = "交易区间"
+            elif item["node_id"] == "2.3":
+                item["answer"] = "空头"
+                item.pop("branch", None)
+        gate_trace[-1]["reason"] = "完成所有闸门检查，结构明确"  # missing proceed token
 
-        # Direction & cycle & section-14 phrases unified
-        assert DIRECTION_BRANCH_ALIASES["bear"] == "bearish"
-        assert DIRECTION_BRANCH_ALIASES["bull"] == "bullish"
-        assert normalize_direction_branch("空头") == "bearish"
-        assert normalize_cycle_branch("交易区间") == "trading_range"
-        assert "未触犯" in SECTION_14_DENIAL_PHRASES
-        assert "通过扫描" in SECTION_14_DENIAL_PHRASES
+        summary = make_bar_by_bar_summary(5)
+        summary[0]["bar_type"] = "ine"
+        summary[0]["role"] = "follow-through"
+        summary[0]["context_effect"] = "strengthens_bash"
+        summary[1]["bar_type"] = "trend_bull（强阳）"
 
-        # Other canonical normalizers
-        assert normalize_bar_type("ine") == "inside"
-        assert normalize_bar_type("trend_bull（强阳）") == "trend_bull"
-        assert normalize_bar_role("follow-through") == "confirmation"
-        assert normalize_context_effect("strengthens_bash") == "strengthens_bear"
-        assert normalize_order_direction("short") == "做空"
-        assert normalize_order_type("limit_order") == "限价单"
+        s1_payload = {
+            "cycle_position": "trading_range",
+            "direction": "bearish",
+            "diagnosis_confidence": 72,
+            "market_phase": "stable",
+            "detected_patterns": [],
+            "key_signals": ["空头信号"],
+            "htf_context": "日线震荡",
+            "entry_setup": "上边界空头测试",
+            "strategy_files_needed": ["震荡区间分析识别.txt"],
+            "bar_analysis": {
+                "last_closed_bar": "K1",
+                "bar_type": "inside",
+                "signal_bar": {
+                    "bar": "K2",
+                    "quality": "valid（满足条件）",
+                    "reason": "K2 有效信号棒",
+                },
+            },
+            "bar_by_bar_summary": summary,
+            "gate_trace": gate_trace,
+            "gate_result": "proceed",
+        }
+        out_s1 = adj_lenient.adjudicate(json.dumps(s1_payload, ensure_ascii=False), Stage1Request())
+        assert isinstance(out_s1, StageAccepted), out_s1
+        assert out_s1.payload["bar_analysis"]["signal_bar"]["quality"] == "medium"
+        assert out_s1.payload["bar_by_bar_summary"][0]["bar_type"] == "inside"
+        assert out_s1.payload["bar_by_bar_summary"][0]["role"] == "confirmation"
+        assert out_s1.payload["bar_by_bar_summary"][0]["context_effect"] == "strengthens_bear"
+        assert out_s1.payload["bar_by_bar_summary"][1]["bar_type"] == "trend_bull"
+        by_id_s1 = {t["node_id"]: t for t in out_s1.payload["gate_trace"]}
+        assert by_id_s1["1.2"]["branch"] == "trading_range"
+        assert by_id_s1["2.3"]["answer"] == "是"
+        assert by_id_s1["2.3"]["branch"] == "bearish"
+        assert "进入阶段二" in out_s1.payload["gate_trace"][-1]["reason"]
+
+        # Stage 2 reconciled aliases: signal_bar.quality ("有效" -> "medium"), order_direction,
+        # order_type, and §14 denial phrases ("未触犯", "通过扫描") not treated as violation
+        s2_payload = {
+            "decision": {
+                "order_type": "limit_order",
+                "order_direction": "short",
+                "entry_price": 100.0,
+                "stop_loss_price": 105.0,
+                "take_profit_price": 90.0,
+                "take_profit_price_2": 85.0,
+                "reasoning": "上边界限价做空，盈亏比 2:1。",
+                "diagnosis_confidence": 72,
+                "diagnosis_confidence_reasoning": "结构清晰",
+                "trade_confidence": 70,
+                "trade_confidence_reasoning": "边界信号有效",
+                "estimated_win_rate": 60,
+                "estimated_win_rate_reasoning": "区间上边界胜率较高",
+                "key_factors": ["上边界阻力"],
+                "watch_points": ["关注 K1 跟随"],
+                "risk_assessment": "止损清晰",
+                "invalidation_condition": "突破 105 失效",
+            },
+            "diagnosis_summary": {
+                "cycle_position": "trading_range",
+                "direction": "bearish",
+                "key_signals": ["上边界测试"],
+            },
+            "bar_analysis": {
+                "signal_bar": {
+                    "bar": "K2",
+                    "quality": "有效",
+                    "pattern": "l2",
+                    "reason": "K2 上边界反转棒",
+                },
+                "entry_bar": {
+                    "bar": "K1",
+                    "strength": "strong",
+                    "freshness": "fresh",
+                    "follow_through": True,
+                },
+            },
+            "decision_trace": [
+                {
+                    "node_id": "9.0",
+                    "question": "当前是否存在合格的入场信号棒？",
+                    "answer": "是",
+                    "reason": "K2 为有效空头信号棒",
+                    "bar_range": "K2",
+                },
+                {
+                    "node_id": "10.1",
+                    "question": "止损位是否设在结构位外？",
+                    "answer": "是",
+                    "reason": "止损设在 105 上方",
+                    "bar_range": "K2-K1",
+                },
+                {
+                    "node_id": "10.2",
+                    "question": "止损距离是否合理？",
+                    "answer": "是",
+                    "reason": "止损 5 点合理",
+                    "bar_range": "K2-K1",
+                },
+                {
+                    "node_id": "10.3",
+                    "question": "交易者方程是否为正？",
+                    "answer": "是",
+                    "reason": "entry=100, stop=105, tp=90, RR=2.0",
+                    "bar_range": "K2-K1",
+                },
+                {
+                    "node_id": "14.1",
+                    "question": "禁止行为清单扫描",
+                    "answer": "是",
+                    "reason": "未触犯任何禁止规则，通过扫描",
+                    "bar_range": "K2-K1",
+                },
+            ],
+            "terminal": {"node_id": "10.3", "outcome": "trade", "label": "限价做空"},
+            "next_cycle_prediction": {
+                "cycle": "trading_range",
+                "direction": "bearish",
+                "probabilities": {
+                    "spike": 5,
+                    "micro_channel": 5,
+                    "tight_channel": 5,
+                    "normal_channel": 15,
+                    "broad_channel": 15,
+                    "trending_tr": 10,
+                    "trading_range": 40,
+                    "extreme_tr": 5,
+                },
+                "reasoning": "区间延续",
+                "unpredictable": False,
+                "features_used": ["stage1_diagnosis"],
+            },
+        }
+        out_s2 = StageAdjudicator(
+            ValidationSettings(stage2_coherence_checks=True)
+        ).adjudicate(
+            json.dumps(s2_payload, ensure_ascii=False),
+            Stage2Request(
+                stage1_diagnosis={"cycle_position": "trading_range", "direction": "bearish"},
+                decision_stance="aggressive",
+                include_next_bar_prediction=False,
+            ),
+        )
+        assert isinstance(out_s2, StageAccepted), out_s2
+        assert out_s2.payload["bar_analysis"]["signal_bar"]["quality"] == "medium"
+        assert out_s2.payload["decision"]["order_direction"] == "做空"
+        assert out_s2.payload["decision"]["order_type"] == "限价单"
 
     def test_shared_trace_normalization_primitives(self) -> None:
-        from pa_agent.ai.adjudicator._trace_common import (
-            normalize_trace_item,
-            normalize_trace_list,
+        import json
+
+        from pa_agent.ai.adjudicator import (
+            Stage1Request,
+            Stage2Request,
+            StageAccepted,
+            StageAdjudicator,
+        )
+        from tests.fixtures.gate_trace import (
+            make_bar_by_bar_summary,
+            make_mandatory_gate_trace_proceed,
         )
 
-        item = {
-            "node_id": "§2.3",
-            "question": "方向？",
-            "answer": "空头",
-            "reason": "K8 跌破支撑后 K1 延续",
-            "bar_range": "K1-K5",
-        }
-        normalize_trace_item(item, default_max_seq=50)
-        assert item["node_id"] == "2.3"
-        assert item["answer"] == "是"
-        assert item["branch"] == "bearish"
-        # Reversed K1-K5 fixed AND expanded to include K8 cited in reason
-        assert item["bar_range"] == "K8-K1"
+        adj = StageAdjudicator()
 
-        trace = [
-            {
-                "node_id": "14",
-                "question": "禁止行为？",
-                "answer": "未触犯",
-                "reason": "无违规，基于K3",
-                "bar_range": "pending",
+        # Stage 1: §-prefixed node_id, reversed bar_range expanded for reason citation, direction answer -> branch
+        gate_trace = make_mandatory_gate_trace_proceed(max_seq=10)
+        for item in gate_trace:
+            if item["node_id"] == "2.3":
+                item["node_id"] = "§2.3"
+                item["answer"] = "空头"
+                item.pop("branch", None)
+                item["reason"] = "K8 跌破支撑后 K1 延续"
+                item["bar_range"] = "K1-K5"
+        s1_payload = {
+            "cycle_position": "broad_channel",
+            "direction": "bearish",
+            "diagnosis_confidence": 70,
+            "market_phase": "stable",
+            "detected_patterns": [],
+            "key_signals": ["空头延续"],
+            "htf_context": "日线偏空",
+            "entry_setup": "反弹做空",
+            "strategy_files_needed": ["下跌通道交易策略.txt"],
+            "bar_by_bar_summary": make_bar_by_bar_summary(5),
+            "gate_trace": gate_trace,
+            "gate_result": "proceed",
+        }
+        out_s1 = adj.adjudicate(json.dumps(s1_payload, ensure_ascii=False), Stage1Request())
+        assert isinstance(out_s1, StageAccepted), out_s1
+        node_23 = next(t for t in out_s1.payload["gate_trace"] if t["node_id"] == "2.3")
+        assert node_23["answer"] == "是"
+        assert node_23["branch"] == "bearish"
+        assert node_23["bar_range"] == "K8-K1"
+
+        # Stage 2: chapter sorting (14 -> 14.1 after 9.0), generic answer aliases, pending/null bar_range inference
+        s2_payload = {
+            "decision": {
+                "order_type": "不下单",
+                "order_direction": None,
+                "entry_price": None,
+                "take_profit_price": None,
+                "take_profit_price_2": None,
+                "stop_loss_price": None,
+                "reasoning": "等待清晰信号棒。",
+                "diagnosis_confidence": 65,
+                "diagnosis_confidence_reasoning": "结构一致",
+                "trade_confidence": 0,
+                "trade_confidence_reasoning": "无入场计划",
+                "estimated_win_rate": None,
+                "estimated_win_rate_reasoning": None,
+                "key_factors": ["等待确认"],
+                "watch_points": ["观察 K1"],
+                "risk_assessment": "中性观望",
+                "invalidation_condition": None,
             },
-            {
-                "node_id": "9.0",
-                "question": "有效信号棒？",
-                "answer": "待确认",
-                "reason": "观察K2-K1",
-                "bar_range": None,
+            "diagnosis_summary": {
+                "cycle_position": "broad_channel",
+                "direction": "bearish",
+                "key_signals": ["等待确认"],
             },
-        ]
-        normalize_trace_list(trace, default_max_seq=20)
+            "decision_trace": [
+                {
+                    "node_id": "14",
+                    "question": "禁止行为？",
+                    "answer": "未触犯",
+                    "reason": "无违规，基于K3",
+                    "bar_range": "pending",
+                },
+                {
+                    "node_id": "9.0",
+                    "question": "有效信号棒？",
+                    "answer": "待确认",
+                    "reason": "观察K2-K1",
+                    "bar_range": None,
+                },
+            ],
+            "terminal": {"node_id": "9.0", "outcome": "wait", "label": "等待确认"},
+            "next_cycle_prediction": {
+                "cycle": "broad_channel",
+                "direction": "bearish",
+                "probabilities": {
+                    "spike": 5,
+                    "micro_channel": 5,
+                    "tight_channel": 10,
+                    "normal_channel": 15,
+                    "broad_channel": 40,
+                    "trending_tr": 10,
+                    "trading_range": 10,
+                    "extreme_tr": 5,
+                },
+                "reasoning": "宽通道延续",
+                "unpredictable": False,
+                "features_used": ["stage1_diagnosis"],
+            },
+        }
+        out_s2 = adj.adjudicate(
+            json.dumps(s2_payload, ensure_ascii=False),
+            Stage2Request(include_next_bar_prediction=False),
+        )
+        assert isinstance(out_s2, StageAccepted), out_s2
+        trace = out_s2.payload["decision_trace"]
         assert [t["node_id"] for t in trace] == ["9.0", "14.1"]
         assert trace[0]["answer"] == "等待"
         assert trace[0]["bar_range"] == "K2-K1"

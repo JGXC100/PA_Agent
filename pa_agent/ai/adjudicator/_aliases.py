@@ -58,6 +58,13 @@ BAR_TYPES: frozenset[str] = frozenset(
     }
 )
 
+OPPOSITE_BAR_TYPES: dict[str, str] = {
+    "trend_bull": "trend_bear",
+    "trend_bear": "trend_bull",
+    "outside_bull": "outside_bear",
+    "outside_bear": "outside_bull",
+}
+
 BAR_ROLES: frozenset[str] = frozenset(
     {
         "structure",

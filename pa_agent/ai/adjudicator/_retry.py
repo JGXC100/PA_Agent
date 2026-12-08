@@ -12,7 +12,9 @@ from pa_agent.ai.adjudicator._diagnostics import (
 from pa_agent.ai.adjudicator._syntax import coalesce_reply_text
 from pa_agent.ai.adjudicator._types import (
     AttemptResult,
+    FailureCategory,
     FormatAssistantTurn,
+    HintKey,
     ModelReply,
     RetrySession,
     Stage1Request,
@@ -31,11 +33,12 @@ EMPTY_ASSISTANT_TURN_PLACEHOLDER = "(本轮未输出正文，程序已请求重�
 _IMMUTABLE_STAGE1_FIELDS: tuple[str, ...] = ("direction", "cycle_position")
 _IMMUTABLE_STAGE2_DIAG_SUMMARY: tuple[str, ...] = ("cycle_position",)
 
-_CATEGORY_ZH: dict[str, str] = {
+_CATEGORY_ZH: dict[FailureCategory, str] = {
     "a": "JSON 语法错误",
     "b": "缺少必填字段",
     "c": "字段值/一致性不符合规则",
     "d": "未输出 JSON（正文为空或纯文字）",
+    "e": "API 额度/余额不足",
 }
 
 _FORBIDDEN_STAGE1: tuple[str, ...] = (
@@ -54,7 +57,7 @@ _FORBIDDEN_STAGE2: tuple[str, ...] = (
 
 # Targeted Chinese retry hints indexed directly by StageDiagnostic.hint_key
 # (zero substring or prefix scanning).
-_HINT_BLOCKS: dict[str, tuple[str, str]] = {
+_HINT_BLOCKS: dict[HintKey, tuple[str, str]] = {
     "stage1_gate_trace_answer": (
         "**gate_trace answer 枚举提示：**",
         "- §2.2：`answer` 只能用 **是/否/中性/等待/不适用**；"
@@ -97,7 +100,7 @@ _HINT_BLOCKS: dict[str, tuple[str, str]] = {
 }
 
 
-def _extract_reply_fields(
+def extract_reply_fields(
     reply: str | ModelReply,
 ) -> tuple[str, str, str, ModelReply | None]:
     """Return ``(coalesced_raw_text, content, reasoning_content, reply_obj)``."""
@@ -134,9 +137,17 @@ def _retry_budget_for_attempt(attempt_result: AttemptResult, settings: Any) -> i
     if not diagnostics:
         return retry_max if category in ("a", "b", "d") else 0
 
-    if any(d.retryability == "never" for d in diagnostics):
+    # Non-schema "never" diagnostics (quota, trade_metrics, §14, order_direction,
+    # retry_cheat) hard-veto retries immediately even when paired with retryable
+    # diagnostics. Schema "never" diagnostics do not trigger retries on their own,
+    # yet do not veto retries when paired with format/semantic diagnostics.
+    if any(d.retryability == "never" and d.kind != "schema" for d in diagnostics):
         return 0
-    if any(d.retryability == "semantic" for d in diagnostics):
+    has_semantic = any(d.retryability == "semantic" for d in diagnostics)
+    has_format = any(d.retryability == "format" for d in diagnostics)
+    if not has_semantic and not has_format:
+        return 0
+    if has_semantic:
         retry_max_semantic = _int_setting(settings, "retry_max_semantic", 1)
         return min(retry_max, retry_max_semantic)
     return retry_max
@@ -416,13 +427,24 @@ def _append_accepted_assistant_turn(
     return [*messages, assistant_msg]
 
 
-def _build_rejected_outcome(
+def outcome_from_attempt(
     attempt_result: AttemptResult,
     *,
     reply: ModelReply | None,
     messages: list[dict[str, Any]],
     attempts: int,
-) -> StageRejected:
+) -> StageOutcome:
+    """Convert an internal AttemptResult into the public StageOutcome tagged union."""
+    if attempt_result.ok and attempt_result.payload is not None:
+        return StageAccepted(
+            stage=attempt_result.stage,
+            payload=attempt_result.payload,
+            messages=messages,
+            reply=reply,
+            attempts=attempts,
+            repairs=attempt_result.repairs,
+        )
+
     category = attempt_result.category or "c"
     user_message = enrich_rejected_message(
         stage=attempt_result.stage,
@@ -466,7 +488,7 @@ def adjudicate_with_retry(
     previous_exempt_targets: set[str] = set()
 
     while True:
-        raw_text, reply_content, reasoning, reply_obj = _extract_reply_fields(current_reply)
+        raw_text, reply_content, reasoning, reply_obj = extract_reply_fields(current_reply)
         attempt_result = run_attempt(raw_text)
 
         if attempt_result.ok and attempt_result.payload is not None:
@@ -499,31 +521,30 @@ def adjudicate_with_retry(
                         base_message=f"重试后篡改了不可变字段: {summary}",
                         cheat_detected=True,
                     )
-                    return _build_rejected_outcome(
+                    return outcome_from_attempt(
                         cheat_attempt,
                         reply=reply_obj,
                         messages=current_messages,
                         attempts=attempt + 1,
                     )
 
+            accepted_content = reply_content if reply_content.strip() else raw_text
             final_messages = _append_accepted_assistant_turn(
                 current_messages,
-                content=reply_content,
+                content=accepted_content,
                 reasoning=reasoning,
                 format_assistant_turn=format_assistant_turn,
             )
-            return StageAccepted(
-                stage=attempt_result.stage,
-                payload=attempt_result.payload,
-                messages=final_messages,
+            return outcome_from_attempt(
+                attempt_result,
                 reply=reply_obj,
+                messages=final_messages,
                 attempts=attempt + 1,
-                repairs=attempt_result.repairs,
             )
 
         budget = _retry_budget_for_attempt(attempt_result, settings)
         if attempt >= budget:
-            return _build_rejected_outcome(
+            return outcome_from_attempt(
                 attempt_result,
                 reply=reply_obj,
                 messages=current_messages,

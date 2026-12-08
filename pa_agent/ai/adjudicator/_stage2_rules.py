@@ -28,6 +28,7 @@ from pa_agent.ai.adjudicator._trace_common import (
     parse_k_seq,
 )
 from pa_agent.ai.adjudicator._types import (
+    HintKey,
     Retryability,
     Stage2Request,
     StageDiagnostic,
@@ -104,7 +105,7 @@ def _schema_retryability(field_path: str) -> Retryability:
     return "never"
 
 
-def _schema_hint_key(field_path: str) -> str | None:
+def _schema_hint_key(field_path: str) -> HintKey | None:
     if field_path == "decision.reasoning":
         return "decision_reasoning_length"
     if field_path.startswith("decision_trace") and field_path.endswith(".answer"):
@@ -826,7 +827,7 @@ def _check_trace_bars_in_frame(
             continue
         if item.get("skipped") and item.get("answer") == "不适用":
             continue
-        br = normalize_bar_range(dict(item), default_max_seq=max_seq)
+        br = normalize_bar_range(dict(item))
         if not br or br in ("不适用", "—", "全局"):
             continue
         for seq in sorted(bar_seqs_from_range_text(br)):

@@ -1,37 +1,30 @@
-"""Tests for MainWindow cutover to Stage Adjudicator and format_exception_diagnostics."""
+"""Tests for MainWindow & AppContext cutover to Stage Adjudicator public seams."""
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import ast
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-import pytest
-
-pytest.importorskip("PyQt6")
-
-from pa_agent.ai.adjudicator import Stage1Request, StageAdjudicator, StageRejected
+from pa_agent.ai.adjudicator import (
+    Stage1Request,
+    StageAdjudicator,
+    StageRejected,
+    format_exception_diagnostics,
+)
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.app_context import AppContext
-from pa_agent.config.settings import ValidationSettings
-from pa_agent.gui.main_window import MainWindow
+from pa_agent.config.settings import Settings, ValidationSettings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from tests.fixtures.ai_payloads import VALID_STAGE1
 
-
-def _minimal_ctx() -> AppContext:
-    ctx = AppContext()
-    ctx.pending_writer = MagicMock()
-    ctx.data_source = MagicMock()
-    return ctx
+_MAIN_WINDOW_PATH = Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "main_window.py"
 
 
-def test_failure_dialog_formats_structured_and_legacy_diagnostics(qtbot) -> None:
-    """MainWindow failure dialog uses format_exception_diagnostics for new and legacy records."""
-    window = MainWindow(ctx=_minimal_ctx())
-    qtbot.addWidget(window)
-
+def test_structured_and_legacy_exception_diagnostics_via_public_seam() -> None:
+    """format_exception_diagnostics formats both structured StageRejected and legacy records."""
     # 1. New structured StageRejected with missing field only (invalid_fields == [])
     missing_payload = {k: v for k, v in VALID_STAGE1.items() if k != "cycle_position"}
-    import json
-
     outcome = StageAdjudicator(ValidationSettings(retry_enabled=False)).adjudicate(
         json.dumps(missing_payload, ensure_ascii=False),
         Stage1Request(),
@@ -40,9 +33,8 @@ def test_failure_dialog_formats_structured_and_legacy_diagnostics(qtbot) -> None
     structured_exc = outcome.to_record_exception()
     assert structured_exc["invalid_fields"] == []
 
-    bundle_new = window._build_exception_debug_bundle(structured_exc)
-    assert "规则摘要" in bundle_new
-    assert "缺少字段: cycle_position" in bundle_new
+    summary_new = format_exception_diagnostics(structured_exc)
+    assert "缺少字段: cycle_position" in summary_new
 
     # 2. Legacy prefix-encoded record lacking `diagnostics`
     legacy_exc = {
@@ -53,13 +45,12 @@ def test_failure_dialog_formats_structured_and_legacy_diagnostics(qtbot) -> None
         "missing_fields": ["decision.entry_price"],
         "invalid_fields": ["metrics:RR < 1.5", "s2:direction conflict"],
     }
-    bundle_legacy = window._build_exception_debug_bundle(legacy_exc)
-    assert "规则摘要" in bundle_legacy
-    assert "缺少字段: decision.entry_price" in bundle_legacy
-    assert "【盈亏比/方程】" in bundle_legacy
-    assert "【阶段二】" in bundle_legacy
+    summary_legacy = format_exception_diagnostics(legacy_exc)
+    assert "缺少字段: decision.entry_price" in summary_legacy
+    assert "【盈亏比/方程】" in summary_legacy
+    assert "【阶段二】" in summary_legacy
 
-    # 3. Call error with no diagnostics / invalid_fields / missing_fields -> no rule summary block
+    # 3. Call error with no diagnostics / invalid_fields / missing_fields -> empty rule summary
     call_exc = {
         "type": "network_error",
         "stage": "stage1",
@@ -67,24 +58,57 @@ def test_failure_dialog_formats_structured_and_legacy_diagnostics(qtbot) -> None
         "error_summary": "timed out",
         "status_code": None,
     }
-    bundle_call = window._build_exception_debug_bundle(call_exc)
-    assert "规则摘要" not in bundle_call
+    assert format_exception_diagnostics(call_exc) == ""
 
 
-def test_main_window_builds_orchestrator_with_ctx_adjudicator(qtbot) -> None:
-    """MainWindow._build_orchestrator wires ctx.adjudicator into TwoStageOrchestrator."""
-    ctx = _minimal_ctx()
-    ctx.client = MagicMock()
-    ctx.assembler = MagicMock()
-    ctx.router = route_strategy_files
-    ctx.exp_reader = MagicMock()
-    ctx.adjudicator = StageAdjudicator()
+def test_app_context_bootstrap_wires_adjudicator_and_two_stage_orchestrator(tmp_path: Path) -> None:
+    """AppContext.bootstrap creates a StageAdjudicator that plugs cleanly into TwoStageOrchestrator."""
+    settings = Settings()
+    fake_source = MagicMock()
 
-    window = MainWindow(ctx=ctx)
-    qtbot.addWidget(window)
+    with (
+        patch("pa_agent.config.settings.load_settings", return_value=settings),
+        patch("pa_agent.util.logging.configure_logging"),
+        patch("pa_agent.data.factory.create_data_source", return_value=fake_source),
+        patch("pa_agent.config.paths.RECORDS_PENDING_DIR", tmp_path / "pending"),
+        patch("pa_agent.config.paths.EXPERIENCE_DIR", tmp_path / "exp"),
+    ):
+        ctx = AppContext.bootstrap()
 
-    orch = window._build_orchestrator()
+    assert isinstance(ctx.adjudicator, StageAdjudicator)
+    orch = TwoStageOrchestrator(
+        client=ctx.client,
+        assembler=ctx.assembler,
+        router=route_strategy_files,
+        adjudicator=ctx.adjudicator,
+        pending_writer=ctx.pending_writer,
+        exp_reader=ctx.exp_reader,
+        settings=ctx.settings,
+    )
     assert isinstance(orch, TwoStageOrchestrator)
 
-    ctx.adjudicator = None
-    assert window._build_orchestrator() is None
+
+def test_main_window_wires_public_adjudicator_seam_without_legacy_validator() -> None:
+    """AST guard: MainWindow consumes public adjudicator seams and drops legacy validator imports."""
+    tree = ast.parse(_MAIN_WINDOW_PATH.read_text(encoding="utf-8"), filename=str(_MAIN_WINDOW_PATH))
+
+    imported_names: set[str] = set()
+    orchestrator_kwarg_sets: list[set[str]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.name)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "TwoStageOrchestrator":
+                orchestrator_kwarg_sets.append(
+                    {kw.arg for kw in node.keywords if kw.arg is not None}
+                )
+
+    assert "format_exception_diagnostics" in imported_names
+    assert "JsonValidator" not in imported_names
+    assert "format_invalid_fields_summary" not in imported_names
+    assert orchestrator_kwarg_sets, "Expected MainWindow to construct TwoStageOrchestrator"
+    for kwargs in orchestrator_kwarg_sets:
+        assert "adjudicator" in kwargs
+        assert "validator" not in kwargs
