@@ -16,16 +16,16 @@ Only the configured client is ever called. A failed call (network / 429 / 402 /
 401 / 403 / 5xx / other) ends the analysis; the classified error, stage and
 provider error summary are recorded on the partial record.
 
-On validation failure, ``validation_retry`` may append a feedback user turn and
-re-call the API (see ``ValidationSettings.retry_*``). Semantic / safety errors
-are not retried; immutable-field cheat detection rejects suspicious retries.
+On adjudication failure, ``StageAdjudicator`` may append a feedback user turn and
+re-call the API (see ``ValidationSettings.retry_*``). Non-retryable semantic or
+safety diagnostics stop immediately; Retry Cheat detection rejects unauthorized
+mutations of immutable thesis fields across retries.
 """
 from __future__ import annotations
 
 # Legacy flag kept for tests/docs; retry is governed by ValidationSettings.
 STAGE2_VALIDATION_AUTO_RETRY = False
 
-import copy
 import dataclasses
 import logging
 from datetime import datetime
@@ -33,14 +33,19 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     from pa_agent.ai.llm_client import LLMClient
-    from pa_agent.ai.json_validator import JsonValidator
     from pa_agent.ai.prompt_assembler import PromptAssembler
     from pa_agent.config.settings import Settings
     from pa_agent.records.experience_reader import ExperienceReader
     from pa_agent.records.pending_writer import PendingWriter
 
-from pa_agent.ai.json_validator import Ok, ValidationError
-from pa_agent.orchestrator.validation_retry import validate_with_retry
+from pa_agent.ai.adjudicator import (
+    RetrySession,
+    Stage1Request,
+    Stage2Request,
+    StageAccepted,
+    StageAdjudicator,
+    StageRejected,
+)
 from pa_agent.data.base import KlineFrame
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -56,130 +61,9 @@ def _latency_ms_label(latency_ms: object) -> str:
     except (TypeError, ValueError):
         return "?"
 
+
 # When the gateway buffers the full reply, emit pseudo-stream chunks to the UI.
 _FALLBACK_STREAM_CHUNK = 48
-
-
-def _json_truncation_hint(content: str, err: ValidationError) -> str | None:
-    """Detect incomplete JSON (stream stopped mid-object) vs a stray syntax typo."""
-    if err.category != "a":
-        return None
-    stripped = (content or "").strip()
-    if not stripped.startswith("{"):
-        return None
-    depth = 0
-    in_string = False
-    escape = False
-    for ch in stripped:
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-    if depth > 0 or not stripped.rstrip().endswith("}"):
-        return (
-            f"阶段 JSON 正文约 {len(stripped)} 字符，在输出过程中被截断"
-            f"（未闭合对象约 {max(depth, 1)} 层，解析位置 {err.parse_position}）。"
-            " 常见原因：completion 额度主要在思考区用尽，正文 JSON 只写了一小段。"
-        )
-    return None
-
-
-def _enrich_stage2_validation_message(err: ValidationError, reply: Any) -> str:
-    """Add actionable context for empty content or truncated JSON."""
-    from pa_agent.ai.provider_errors import (
-        PROVIDER_QUOTA_USER_MESSAGE,
-        is_provider_quota_exhausted,
-    )
-
-    if err.category == "e" or is_provider_quota_exhausted(err.raw_text):
-        return err.message or PROVIDER_QUOTA_USER_MESSAGE
-    from pa_agent.ai.validation_messages import format_validation_errors
-
-    detail = format_validation_errors(
-        err.invalid_fields, missing_fields=err.missing_fields
-    )
-    content = (getattr(reply, "content", None) or "").strip()
-    trunc = _json_truncation_hint(content, err)
-    if trunc:
-        usage = getattr(reply, "usage", None)
-        completion = getattr(usage, "completion_tokens", 0) if usage else 0
-        reasoning_len = len(getattr(reply, "reasoning_content", None) or "")
-        msg = f"{err.message}。{trunc} completion_tokens≈{completion}，思考区约 {reasoning_len} 字。"
-        return f"{msg}。{detail}" if detail else msg
-    if err.category != "d" or (err.raw_text or "").strip():
-        return f"{err.message}。{detail}" if detail else err.message
-    if content:
-        return f"{err.message}。{detail}" if detail else err.message
-    reasoning = getattr(reply, "reasoning_content", None) or ""
-    usage = getattr(reply, "usage", None)
-    completion = getattr(usage, "completion_tokens", 0) if usage else 0
-    if reasoning and "{" not in reasoning:
-        return (
-            f"{err.message}：扩展思考已输出约 {len(reasoning)} 字，但正文 content 为空，"
-            f"且思考中未见 JSON（completion_tokens≈{completion}）。"
-            " 常见原因是思考在输出阶段二 JSON 前被截断或网关提前结束流。"
-            " 请缩短 prompt、检查 Packy 分组限额，或调整模型/Reasoning Effort 后重新分析。"
-        )
-    if reasoning:
-        return (
-            f"{err.message}：正文 content 为空；请把阶段二 JSON 写在 content 正文，"
-            "不要只写在思考区。"
-        )
-    return f"{err.message}。{detail}" if detail else err.message
-
-
-def _enrich_stage1_validation_message(err: ValidationError, reply: Any) -> str:
-    """Add actionable context for empty content or truncated JSON."""
-    from pa_agent.ai.provider_errors import (
-        PROVIDER_QUOTA_USER_MESSAGE,
-        is_provider_quota_exhausted,
-    )
-
-    if err.category == "e" or is_provider_quota_exhausted(err.raw_text):
-        return err.message or PROVIDER_QUOTA_USER_MESSAGE
-    from pa_agent.ai.validation_messages import format_validation_errors
-
-    detail = format_validation_errors(
-        err.invalid_fields, missing_fields=err.missing_fields
-    )
-    content = (getattr(reply, "content", None) or "").strip()
-    trunc = _json_truncation_hint(content, err)
-    if trunc:
-        usage = getattr(reply, "usage", None)
-        completion = getattr(usage, "completion_tokens", 0) if usage else 0
-        reasoning_len = len(getattr(reply, "reasoning_content", None) or "")
-        msg = f"{err.message}。{trunc} completion_tokens≈{completion}，思考区约 {reasoning_len} 字。"
-        return f"{msg}。{detail}" if detail else msg
-    if err.category != "d" or (err.raw_text or "").strip():
-        return f"{err.message}。{detail}" if detail else err.message
-    if content:
-        return f"{err.message}。{detail}" if detail else err.message
-    reasoning = getattr(reply, "reasoning_content", None) or ""
-    usage = getattr(reply, "usage", None)
-    completion = getattr(usage, "completion_tokens", 0) if usage else 0
-    if reasoning and "{" not in reasoning:
-        return (
-            f"{err.message}：扩展思考已输出约 {len(reasoning)} 字，但正文 content 为空，"
-            f"且思考中未见 JSON（completion_tokens≈{completion}）。"
-            " 常见原因是思考占满输出额度后被截断。"
-            " 请缩短 prompt、检查网关输出上限，或调整 Reasoning Effort 后重新分析。"
-        )
-    if reasoning:
-        return (
-            f"{err.message}：正文 content 为空；请把阶段一 JSON 写在 content 正文，"
-            "不要只写在思考区。"
-        )
-    return f"{err.message}。{detail}" if detail else err.message
 
 
 def _emit_buffered_stream(
@@ -201,23 +85,6 @@ def _is_cancel(exc: BaseException) -> bool:
     from pa_agent.ai.llm_client import CancelledError
 
     return isinstance(exc, CancelledError)
-
-
-def _validation_exception_fields(
-    err: ValidationError, message: str, *, stage: str, attempts: int
-) -> dict[str, Any]:
-    """Exception fields for model output that failed validation."""
-    return {
-        "type": "quota_exhausted" if err.category == "e" else "validation_error",
-        "stage": stage,
-        "message": message,
-        "category": err.category,
-        "missing_fields": err.missing_fields,
-        "invalid_fields": err.invalid_fields,
-        "raw_text": err.raw_text,
-        "parse_position": err.parse_position,
-        "validation_attempts": attempts or 1,
-    }
 
 
 def _build_empty_record(
@@ -320,8 +187,8 @@ class TwoStageOrchestrator:
     router:
         Either the ``route_strategy_files`` function or an object with a
         ``.route()`` method.
-    validator:
-        JsonValidator for validating Stage 1 and Stage 2 responses.
+    adjudicator:
+        StageAdjudicator for adjudicating Stage 1 and Stage 2 responses.
     pending_writer:
         PendingWriter for persisting full and partial records.
     exp_reader:
@@ -336,7 +203,7 @@ class TwoStageOrchestrator:
         client: "LLMClient",
         assembler: "PromptAssembler",
         router: Any,
-        validator: "JsonValidator",
+        adjudicator: StageAdjudicator,
         pending_writer: "PendingWriter",
         exp_reader: "ExperienceReader",
         settings: Optional["Settings"] = None,
@@ -344,17 +211,10 @@ class TwoStageOrchestrator:
         self._client = client
         self._assembler = assembler
         self._router = router
-        self._validator = validator
+        self._adjudicator = adjudicator
         self._pending_writer = pending_writer
         self._exp_reader = exp_reader
         self._settings = settings
-
-    def _validation_settings(self) -> Any:
-        if self._settings is not None and hasattr(self._settings, "validation"):
-            return self._settings.validation
-        from pa_agent.config.settings import ValidationSettings
-
-        return ValidationSettings()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -473,15 +333,16 @@ class TwoStageOrchestrator:
             if on_stage1_content is not None:
                 on_stage1_content(chunk)
 
+        inc_count = int(incremental_new_bar_count or 0)
         prev_s1: dict[str, Any] | None = None
-        if previous_record is not None and int(incremental_new_bar_count or 0) > 0:
+        if previous_record is not None and inc_count > 0:
             prev_s1 = previous_record.stage1_diagnosis
 
-        s1_validate_kwargs = {
-            "kline_frame": frame,
-            "incremental_new_bar_count": int(incremental_new_bar_count or 0),
-            "incremental_previous_stage1": prev_s1,
-        }
+        stage1_request = Stage1Request(
+            kline_frame=frame,
+            incremental_new_bar_count=inc_count,
+            previous_stage1=prev_s1,
+        )
 
         s1_usage_calls: list[Any] = []
 
@@ -565,15 +426,13 @@ class TwoStageOrchestrator:
             return r
 
         try:
-            vr_s1 = validate_with_retry(
-                stage="stage1",
-                messages=messages_s1,
-                reply=reply_s1,
-                validator=self._validator,
-                validation_settings=self._validation_settings(),
-                validate_kwargs=s1_validate_kwargs,
-                call_api=_call_s1_retry,
-                provider_settings=getattr(self._settings, "provider", None),
+            outcome_s1 = self._adjudicator.adjudicate(
+                reply_s1,
+                stage1_request,
+                retry=RetrySession(
+                    messages=messages_s1,
+                    call_model=_call_s1_retry,
+                ),
             )
         except Exception as exc:
             if _is_cancel(exc):
@@ -587,37 +446,33 @@ class TwoStageOrchestrator:
                 usage_calls=s1_usage_calls,
                 on_event=on_event,
             )
-        messages_s1 = vr_s1.messages
-        reply_s1 = vr_s1.reply
-        result_s1 = vr_s1.result
-        if vr_s1.attempts > 1:
-            logger.info("Stage 1 validation succeeded after %d attempt(s)", vr_s1.attempts)
+        messages_s1 = outcome_s1.messages
+        if outcome_s1.reply is not None:
+            reply_s1 = outcome_s1.reply
+        if outcome_s1.attempts > 1:
+            logger.info("Stage 1 adjudication finished after %d attempt(s)", outcome_s1.attempts)
 
-        if isinstance(result_s1, ValidationError):
-            err = result_s1
-            err_message = _enrich_stage1_validation_message(err, reply_s1)
+        if isinstance(outcome_s1, StageRejected):
             logger.warning(
                 "Stage 1 validation failed: category=%s message=%s",
-                err.category,
-                err_message,
+                outcome_s1.category,
+                outcome_s1.user_message,
             )
             record = record.model_copy(
                 update={
                     "stage1_messages": messages_s1,
                     "stage1_response": reply_s1.raw if reply_s1 is not None else {},
                     "usage_total": _accumulate_usage_calls(record.usage_total, s1_usage_calls),
-                    "exception": _validation_exception_fields(
-                        err, err_message, stage="stage1", attempts=vr_s1.attempts
-                    ),
+                    "exception": outcome_s1.to_record_exception(),
                 }
             )
-            self._pending_writer.save_partial(record, f"stage1_{err.category}")
+            self._pending_writer.save_partial(record, outcome_s1.partial_record_reason)
             on_event(OrchestratorEvent.Stage1Failed)
             return record
 
-        # Validation passed — extract the parsed JSON
-        assert isinstance(result_s1, Ok)
-        stage1_json: dict = result_s1.obj
+        # Adjudication passed — extract the normalized JSON payload
+        assert isinstance(outcome_s1, StageAccepted)
+        stage1_json: dict = outcome_s1.payload
 
         # ── Step 9: Stage 1 done ──────────────────────────────────────────────
         on_event(OrchestratorEvent.Stage1Done)
@@ -768,14 +623,14 @@ class TwoStageOrchestrator:
             if on_stage2_content is not None:
                 on_stage2_content(chunk)
 
-        s2_validate_kwargs = {
-            "kline_frame": frame,
-            "decision_stance": record.meta.decision_stance,
-            "stage1_json": stage1_json,
-            "skip_next_bar": not _enable_next_bar,
-            "previous_record": previous_record,
-            "structure_flip_cooldown_bars": _flip_cooldown,
-        }
+        stage2_request = Stage2Request(
+            stage1_diagnosis=stage1_json,
+            kline_frame=frame,
+            decision_stance=record.meta.decision_stance,
+            include_next_bar_prediction=_enable_next_bar,
+            previous_record=previous_record,
+            structure_flip_cooldown_bars=_flip_cooldown,
+        )
 
         s2_usage_calls: list[Any] = []
         _exp_loaded = [
@@ -878,15 +733,13 @@ class TwoStageOrchestrator:
             return r
 
         try:
-            vr_s2 = validate_with_retry(
-                stage="stage2",
-                messages=messages_s2,
-                reply=reply_s2,
-                validator=self._validator,
-                validation_settings=self._validation_settings(),
-                validate_kwargs=s2_validate_kwargs,
-                call_api=_call_s2_retry,
-                provider_settings=getattr(self._settings, "provider", None),
+            outcome_s2 = self._adjudicator.adjudicate(
+                reply_s2,
+                stage2_request,
+                retry=RetrySession(
+                    messages=messages_s2,
+                    call_model=_call_s2_retry,
+                ),
             )
         except Exception as exc:
             if _is_cancel(exc):
@@ -900,19 +753,17 @@ class TwoStageOrchestrator:
                 usage_calls=[*s1_usage_calls, *s2_usage_calls],
                 on_event=on_event,
             )
-        messages_s2 = vr_s2.messages
-        reply_s2 = vr_s2.reply
-        result_s2 = vr_s2.result
-        if vr_s2.attempts > 1:
-            logger.info("Stage 2 validation succeeded after %d attempt(s)", vr_s2.attempts)
+        messages_s2 = outcome_s2.messages
+        if outcome_s2.reply is not None:
+            reply_s2 = outcome_s2.reply
+        if outcome_s2.attempts > 1:
+            logger.info("Stage 2 adjudication finished after %d attempt(s)", outcome_s2.attempts)
 
-        if isinstance(result_s2, ValidationError):
-            err = result_s2
-            err_message = _enrich_stage2_validation_message(err, reply_s2)
+        if isinstance(outcome_s2, StageRejected):
             logger.warning(
                 "Stage 2 validation failed: category=%s message=%s",
-                err.category,
-                err_message,
+                outcome_s2.category,
+                outcome_s2.user_message,
             )
             record = record.model_copy(
                 update={
@@ -927,21 +778,16 @@ class TwoStageOrchestrator:
                         _accumulate_usage_calls(record.usage_total, s1_usage_calls),
                         s2_usage_calls,
                     ),
-                    "exception": _validation_exception_fields(
-                        err, err_message, stage="stage2", attempts=vr_s2.attempts
-                    ),
+                    "exception": outcome_s2.to_record_exception(),
                 }
             )
-            self._pending_writer.save_partial(record, f"stage2_{err.category}")
+            self._pending_writer.save_partial(record, outcome_s2.partial_record_reason)
             on_event(OrchestratorEvent.Stage2Failed)
             return record
 
-        # Validation passed
-        assert isinstance(result_s2, Ok)
-        stage2_json: dict = result_s2.obj
-        if not _enable_next_bar and isinstance(stage2_json, dict):
-            stage2_json = copy.deepcopy(stage2_json)
-            stage2_json.pop("next_bar_prediction", None)
+        # Adjudication passed
+        assert isinstance(outcome_s2, StageAccepted)
+        stage2_json: dict = outcome_s2.payload
 
         # ── Step 19: Stage 2 done ─────────────────────────────────────────────
         on_event(OrchestratorEvent.Stage2Done)

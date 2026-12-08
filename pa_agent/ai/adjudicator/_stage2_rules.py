@@ -101,7 +101,7 @@ _NO_ORDER_CHECK_FIELDS: tuple[str, ...] = (
 def _schema_retryability(field_path: str) -> Retryability:
     if any(field_path.startswith(prefix) or prefix in field_path for prefix in _FORMAT_RETRY_PREFIXES):
         return "format"
-    return "semantic"
+    return "never"
 
 
 def _schema_hint_key(field_path: str) -> str | None:

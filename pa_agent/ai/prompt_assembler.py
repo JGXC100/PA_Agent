@@ -1,16 +1,16 @@
 """Prompt assembler for Stage 1 (diagnosis) and Stage 2 (decision)."""
 from __future__ import annotations
 
-import datetime
 import functools
 import json
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 from pa_agent.ai.decision_stance import build_decision_stance_guidance, normalize_stance
-from pa_agent.ai.incremental_shift import shift_kline_refs, shift_kline_refs_in_text
+from pa_agent.ai.incremental_shift import shift_kline_refs
 from pa_agent.ai.pattern_routing import (
     STAGE1_DETECTED_PATTERNS_GUIDE,
     STAGE1_PATTERN_BRIEFS_BLOCK,
@@ -26,6 +26,32 @@ from pa_agent.data.datetime_ts import format_epoch_for_display
 from pa_agent.records.schema import AnalysisRecord
 
 logger = logging.getLogger(__name__)
+
+_FENCE_JSON_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _format_legacy_model_json_for_context(raw_text: str) -> str | None:
+    """Extract and pretty-print a legacy JSON object from raw model text for prompts."""
+    if not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
+    if not text:
+        return None
+    match = _FENCE_JSON_RE.search(text)
+    if match:
+        text = match.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    candidate = text[start : end + 1].strip()
+    try:
+        obj = json.loads(candidate)
+    except json.JSONDecodeError:
+        return candidate
+    if isinstance(obj, dict):
+        return json.dumps(obj, ensure_ascii=False, indent=2)
+    return candidate
 
 _KLINE_INDICATOR_NOTE = (
     "说明：下表仅含最近 N 根已收盘 K 线；几何特征亦基于此 N 根。"
@@ -1073,14 +1099,12 @@ class PromptAssembler:
         mechanically shifted by +shift_n so that the numbers match this run's
         re-indexed K-line table (new bars occupy K1…K{shift_n}).
         """
-        from pa_agent.ai.json_validator import format_model_json_for_context
-
         diag = getattr(previous_record, "stage1_diagnosis", None) or {}
         if isinstance(diag, dict) and diag:
             shifted = shift_kline_refs(diag, shift_n) if shift_n > 0 else diag
             return json.dumps(shifted, ensure_ascii=False, indent=2)
 
-        formatted = format_model_json_for_context(raw_content)
+        formatted = _format_legacy_model_json_for_context(raw_content)
         if formatted:
             return formatted
 
@@ -1558,11 +1582,9 @@ class PromptAssembler:
         stage1_reply_content: str,
     ) -> str:
         """Compact validated Stage 1 JSON for assistant turn in prefix-chain mode."""
-        from pa_agent.ai.json_validator import format_model_json_for_context
-
         if isinstance(stage1_json, dict) and stage1_json:
             return json.dumps(stage1_json, ensure_ascii=False, indent=2)
-        formatted = format_model_json_for_context(stage1_reply_content)
+        formatted = _format_legacy_model_json_for_context(stage1_reply_content)
         if formatted:
             return formatted
         return stage1_reply_content or ""

@@ -11,11 +11,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
-from pa_agent.data.base import KlineFrame
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
-from pa_agent.util.threading import CancelToken, OrchestratorEvent
+from pa_agent.util.threading import CancelToken
 
 from .conftest import (
     VALID_STAGE1,
@@ -91,12 +90,12 @@ def test_orchestrator_passes_through_prediction(
         make_reply(stage2_with_pred),
     ]
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
@@ -123,12 +122,12 @@ def test_orchestrator_calls_client_twice_max(
         make_reply(_make_stage2_with_prediction(_PREDICTION_BULLISH)),
     ]
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
@@ -159,12 +158,12 @@ def test_short_circuit_emits_unpredictable(
     client = MagicMock()
     client.stream_chat.return_value = make_reply(wait_stage1)
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
@@ -185,12 +184,12 @@ def test_log_emits_prediction_line(
         make_reply(_make_stage2_with_prediction(_PREDICTION_BULLISH)),
     ]
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
@@ -213,17 +212,17 @@ def test_save_full_round_trip(
         make_reply(_make_stage2_with_prediction(_PREDICTION_BULLISH)),
     ]
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
 
-    record = orchestrator.submit(frame=frame, cancel_token=CancelToken(), on_event=lambda e: None)
+    orchestrator.submit(frame=frame, cancel_token=CancelToken(), on_event=lambda e: None)
 
     # Verify saved record has the prediction
     saved = pending_writer.save_full.call_args[0][0]
@@ -240,7 +239,7 @@ def test_demo_mode_replays_legacy_record(
     from PyQt6.QtWidgets import QApplication
     import sys
 
-    app = QApplication.instance() or QApplication(sys.argv)
+    _app = QApplication.instance() or QApplication(sys.argv)
     panel = FutureTrendPanel()
 
     # Legacy: no next_bar_prediction key
@@ -261,18 +260,18 @@ def test_cancel_no_prediction_required(
     cancel_token.set()  # Pre-cancel
 
     client = MagicMock()
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
 
     # Should not raise, and client should not be called
-    record = orchestrator.submit(frame=frame, cancel_token=cancel_token, on_event=lambda e: None)
+    orchestrator.submit(frame=frame, cancel_token=cancel_token, on_event=lambda e: None)
     assert client.stream_chat.call_count == 0
 
 
@@ -289,12 +288,12 @@ def test_network_error_no_prediction_required(
     client = MagicMock()
     client.stream_chat.side_effect = err
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )

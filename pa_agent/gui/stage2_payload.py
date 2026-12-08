@@ -30,10 +30,11 @@ def prepare_stage2_for_ui(
     from pa_agent.ai.decision_display import repair_legacy_display
 
     repair_legacy_display(out)
-    from pa_agent.ai.stage2_normalizer import ensure_stage2_predictions
+    from pa_agent.ai.adjudicator import complete_stage2_for_display
 
-    if skip_next_bar:
-        out.pop("next_bar_prediction", None)
-
-    ensure_stage2_predictions(out, stage1_json=stage1_json, skip_next_bar=skip_next_bar)
-    return merge_stage2_for_panels(out)
+    completed = complete_stage2_for_display(
+        out,
+        stage1_diagnosis=stage1_json,
+        include_next_bar_prediction=not skip_next_bar,
+    )
+    return merge_stage2_for_panels(completed)

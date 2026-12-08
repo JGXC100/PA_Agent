@@ -8,7 +8,7 @@ import copy
 import json
 from unittest.mock import MagicMock
 
-from tests.fixtures.validators import schema_test_validator
+from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
@@ -39,12 +39,12 @@ def test_stage2_invalid_confidence(frame, pending_writer, assembler, exp_reader)
         _make_reply(bad_stage2),
     ]
 
-    validator = schema_test_validator()
+    adjudicator = schema_test_adjudicator()
     orchestrator = TwoStageOrchestrator(
         client=client,
         assembler=assembler,
         router=route_strategy_files,
-        validator=validator,
+        adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
     )
