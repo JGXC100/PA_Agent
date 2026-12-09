@@ -452,3 +452,174 @@ def test_apply_settings_is_atomic_on_invalid_ledger_context_window() -> None:
     assert ctx.settings is initial_settings
     assert ctx.client is initial_client
     assert ledger.breakdown()["context_window"] == 1000
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def test_debug_widget_set_api_key_redacts_existing_and_subsequent_turns(qapp) -> None:
+    """DebugWidget.set_api_key immediately re-renders displayed turns and redacts future turns."""
+    from PyQt6.QtWidgets import QTextEdit
+
+    from pa_agent.gui.debug_widget import DebugWidget
+
+    widget = DebugWidget(api_key="")
+    try:
+        # Calling set_api_key on an empty widget is a clean no-op.
+        widget.set_api_key("sk-unused-initial-000000")
+        widget.set_api_key("")
+
+        first_key = "sk-debug-live-secret-987654"
+        widget.add_turn(
+            {
+                "label": "Stage1",
+                "system_prompt": f"sys header key={first_key}",
+                "user_prompt": f"user prompt key={first_key}",
+                "raw_response": {"body": f"Bearer {first_key}"},
+                "validation_info": f"error with {first_key}",
+            }
+        )
+
+        # Before updating API key, the plaintext key is visible in the text edits.
+        before_texts = [edit.toPlainText() for edit in widget.findChildren(QTextEdit)]
+        assert any(first_key in text for text in before_texts)
+
+        # Updating via public set_api_key immediately re-renders the selected turn with redaction.
+        widget.set_api_key(first_key)
+        after_texts = [edit.toPlainText() for edit in widget.findChildren(QTextEdit)]
+        assert len(after_texts) == 4
+        for text in after_texts:
+            assert first_key not in text
+            assert mask_secret(first_key) in text
+        bundle = widget.build_debug_bundle()
+        assert first_key not in bundle
+        assert mask_secret(first_key) in bundle
+
+        # Rotating to a second key redacts newly added turns as well.
+        rotated_key = "sk-debug-rotated-secret-112233"
+        widget.set_api_key(rotated_key)
+        widget.add_turn(
+            {
+                "label": "Stage2",
+                "system_prompt": f"stage2 {rotated_key}",
+                "user_prompt": f"prompt {rotated_key}",
+                "raw_response": {"error": rotated_key},
+                "validation_info": f"diag {rotated_key}",
+            }
+        )
+        rotated_texts = [edit.toPlainText() for edit in widget.findChildren(QTextEdit)]
+        for text in rotated_texts:
+            assert rotated_key not in text
+            assert mask_secret(rotated_key) in text
+        rotated_bundle = widget.build_debug_bundle()
+        assert rotated_key not in rotated_bundle
+        assert mask_secret(rotated_key) in rotated_bundle
+    finally:
+        widget.close()
+
+
+def test_main_window_general_settings_save_applies_settings_to_ledger_and_kline_adjust(
+    qapp,
+) -> None:
+    """Saving General settings via MainWindow delegates to ctx.apply_settings (updating warn_pct and kline_adjust)."""
+    from unittest.mock import patch
+
+    from PyQt6.QtWidgets import QDialog
+
+    from pa_agent.gui.main_window import MainWindow
+
+    prev_adjust = get_kline_adjust()
+    set_kline_adjust("qfq")
+    initial_settings = Settings(
+        provider=AIProviderSettings(context_window=1000),
+        general=GeneralSettings(
+            context_warning_threshold_pct=80.0,
+            kline_adjust="qfq",
+        ),
+    )
+    ledger = SessionTokenLedger(
+        context_window=initial_settings.provider.context_window,
+        warn_pct=initial_settings.general.context_warning_threshold_pct,
+    )
+    crossed: list[str] = []
+    ledger.threshold_crossed.connect(lambda level, _bd: crossed.append(level))
+
+    # Cross the initial 80% warning threshold (850 / 1000 = 85%).
+    ledger.add(AIUsage(prompt_tokens=850, completion_tokens=0, total_tokens=850))
+    assert crossed == ["yellow"]
+
+    ctx = AppContext(settings=initial_settings, ledger=ledger)
+
+    class _AcceptedGeneralDialog:
+        def __init__(self, settings: Settings, parent=None) -> None:
+            self._target_settings = settings
+
+        def set_decision_flow_play_handler(self, handler) -> None:
+            pass
+
+        def exec(self) -> int:
+            self._target_settings.general.context_warning_threshold_pct = 90.0
+            self._target_settings.general.kline_adjust = "hfq"
+            return int(QDialog.DialogCode.Accepted)
+
+    window = MainWindow(ctx)
+    try:
+        general_action = next(
+            (a for a in window.menuBar().actions() if a.text() == "其他通用设置"),
+            None,
+        )
+        assert general_action is not None
+
+        with patch(
+            "pa_agent.gui.general_settings_dialog.GeneralSettingsDialog",
+            _AcceptedGeneralDialog,
+        ):
+            general_action.trigger()
+
+        assert get_kline_adjust() == "hfq"
+
+        # Raising warn_pct to 90% re-armed the yellow warning (85% < 90%);
+        # crossing 90% (910 / 1000 = 91%) fires yellow again.
+        ledger.add(AIUsage(prompt_tokens=60, completion_tokens=0, total_tokens=60))
+        assert crossed == ["yellow", "yellow"]
+    finally:
+        window.close()
+        set_kline_adjust(prev_adjust)
+
+
+def test_main_window_has_no_direct_debug_api_key_writes_or_manual_llm_client_builds() -> None:
+    """Static AST guard: MainWindow never mutates _debug_widget._api_key or builds LLMClient directly."""
+    import ast
+
+    main_window_path = (
+        Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "main_window.py"
+    )
+    tree = ast.parse(main_window_path.read_text(encoding="utf-8"))
+
+    direct_api_key_writes: list[int] = []
+    manual_llm_client_calls: list[int] = []
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "_api_key"
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            direct_api_key_writes.append(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "LLMClient":
+                manual_llm_client_calls.append(node.lineno)
+            elif isinstance(func, ast.Attribute) and func.attr == "LLMClient":
+                manual_llm_client_calls.append(node.lineno)
+
+    assert direct_api_key_writes == [], (
+        f"Direct ._api_key writes found in main_window.py at lines {direct_api_key_writes}"
+    )
+    assert manual_llm_client_calls == [], (
+        f"Manual LLMClient() calls found in main_window.py at lines {manual_llm_client_calls}"
+    )
