@@ -366,6 +366,11 @@ def test_stage2_continuation_prefix_chain_reuses_stage1(assembler: PromptAssembl
     assert "阶段二任务" in s2_user
     assert "序号 | 时间" not in s2_user
     assert "完整 K 线表与几何特征已包含在上方阶段一用户消息中" in s2_user
+    # 文件16-K线信号识别.txt is already in messages[1] (Stage 1 user turn), so
+    # prefix-chained Stage 2 must not duplicate it in the delta turn.
+    assert "[CONTENT OF 文件16-K线信号识别.txt]" in messages[1]["content"]
+    assert "[CONTENT OF 文件16-K线信号识别.txt]" not in s2_user
+    assert "[CONTENT OF 文件17-止损和止盈与仓位管理.txt]" in s2_user
 
 
 def test_stage2_prompt_includes_balanced_stance_guidance(assembler: PromptAssembler):

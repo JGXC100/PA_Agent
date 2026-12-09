@@ -1692,20 +1692,28 @@ class PromptAssembler:
         conflict_block = self._render_trend_conflict_guidance(stage1_json)
         transition_block = self._render_transition_guidance(stage1_json)
         planned_limit_block = self._render_planned_limit_hint(stage1_json, frame)
+        # In prefix-chain mode Stage 1's user turn already sits above in the
+        # same conversation and carries STAGE1_TASK_PROMPT_TXT_FILES (e.g.
+        # 文件16-K线信号识别.txt); omit those duplicates from the Stage 2 delta.
+        already_in_prefix = (
+            frozenset(STAGE1_TASK_PROMPT_TXT_FILES) if omit_kline_block else frozenset()
+        )
+        stage2_txt_names = [
+            name
+            for name in stage2_user_task_txt_files(
+                strategy_files,
+                direction=str(stage1_json.get("direction", "") or ""),
+                load_full_strategy_library=self._load_full_strategy_library(),
+            )
+            if name not in already_in_prefix
+        ]
         stage2_parts = [
             stance_block,
             continuity_block,
             conflict_block,
             transition_block,
             planned_limit_block,
-            *(
-                self._load(name)
-                for name in stage2_user_task_txt_files(
-                    strategy_files,
-                    direction=str(stage1_json.get("direction", "") or ""),
-                    load_full_strategy_library=self._load_full_strategy_library(),
-                )
-            ),
+            *(self._load(name) for name in stage2_txt_names),
         ]
         if experience_entries:
             max_chars = 400
