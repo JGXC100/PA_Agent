@@ -16,15 +16,23 @@ entries are easy to correlate.
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
 import json
 import logging
 import math
-import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TradeRecordResult:
+    """Explicit artifact paths written by :func:`save_trade_record`."""
+
+    csv_path: Path | None = None
+    chart_image_path: Path | None = None
 
 _TRADE_RECORDS_DIR = Path("trade_records")
 
@@ -439,13 +447,15 @@ def save_trade_record(
     decision_stance: str,
     model_name: str,
     structure_flip_cooldown_bars: int = 3,
-) -> None:
+) -> TradeRecordResult:
     """Append one row to the trade CSV and generate the chart image.
 
     All arguments are best-effort; missing data is recorded as empty string.
+    Returns explicit artifact paths on success, or an empty
+    :class:`TradeRecordResult` on error without raising.
     """
     try:
-        _save_trade_record_impl(
+        return _save_trade_record_impl(
             decision_inner=decision_inner,
             stage2_full=stage2_full,
             stage1_diagnosis=stage1_diagnosis,
@@ -458,6 +468,7 @@ def save_trade_record(
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("save_trade_record failed: %s", exc, exc_info=True)
+        return TradeRecordResult()
 
 
 def _save_trade_record_impl(
@@ -471,8 +482,7 @@ def _save_trade_record_impl(
     decision_stance: str,
     model_name: str,
     structure_flip_cooldown_bars: int = 3,
-) -> None:
-    s1 = stage1_diagnosis or {}
+) -> TradeRecordResult:
     dec = decision_inner or {}
     diag = stage2_full.get("diagnosis_summary") or {}
     bar_analysis = stage2_full.get("bar_analysis") or {}
@@ -624,3 +634,7 @@ def _save_trade_record_impl(
             writer.writerow({k: r.get(k, "") for k in _CSV_FIELDNAMES})
 
     logger.info("Trade record appended: %s", csv_path)
+    return TradeRecordResult(
+        csv_path=csv_path,
+        chart_image_path=image_path if chart_written else None,
+    )
