@@ -28,8 +28,13 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 
-from pa_agent.ai.response_extract import reasoning_from_response
 from pa_agent.app_context import AppContext
+from pa_agent.gui import post_order_followup
+from pa_agent.gui.analysis_presenter import (
+    AnalysisResultProjection,
+    build_exception_debug_bundle,
+    project_analysis_result,
+)
 from pa_agent.gui.validation_debug_dialog import show_validation_debug_dialog
 
 logger = logging.getLogger(__name__)
@@ -85,21 +90,6 @@ def _parse_sr_price(raw: object) -> float | None:
     if m2:
         return float(m2.group(0))
     return None
-
-
-def _best_probability_key(probs: dict) -> str | None:
-    """Return the key with highest numeric probability; tolerate bad values."""
-    best_key: str | None = None
-    best_val = -1
-    for key, raw in probs.items():
-        try:
-            val = int(raw)
-        except (TypeError, ValueError):
-            continue
-        if val > best_val:
-            best_val = val
-            best_key = str(key)
-    return best_key
 
 
 # ── AI Worker ─────────────────────────────────────────────────────────────────
@@ -275,6 +265,8 @@ class MainWindow(QMainWindow):
         self._free_chat_session: Any = None
         self._last_stage1_diagnosis: dict | None = None
         self._last_analysis_record: Any = None
+        self._record_rendered_for_run: bool = False
+        self._last_analysis_projection: AnalysisResultProjection | None = None
         self._last_analysis_frame: Any = None  # KlineFrame of the most recent analysis
         self._analysis_previous_record: Any = None  # incremental base record for chart continuity
         self._demo_mode = False
@@ -2711,11 +2703,7 @@ class MainWindow(QMainWindow):
         from pa_agent.demo.record_loader import frame_from_record_klines
         from pa_agent.demo.replayer import DemoReplayer
 
-        if self._worker is not None and self._worker.isRunning():
-            if self._cancel_token is not None:
-                self._cancel_token.set()
-            self._worker.wait(_WORKER_JOIN_TIMEOUT_MS)
-            self._worker = None
+        self._cancel_analysis_worker(join_ms=_WORKER_JOIN_TIMEOUT_MS)
 
         # When auto-chaining records, we reuse the same demo "kind".
         prev_kind = self._demo_mode_kind
@@ -2798,6 +2786,11 @@ class MainWindow(QMainWindow):
         self._prompt_files_panel.clear()
         self._prompt_files_panel.set_stage1_files(stage1_prompt_txt_files())
         self._prompt_files_panel.set_extras(stage1_builtin=True)
+
+        self._last_analysis_frame = frame
+        self._analysis_previous_record = None
+        self._record_rendered_for_run = False
+        self._last_analysis_projection = None
 
         self._demo_replayer = DemoReplayer(record, parent=self)
         self._demo_replayer.status_update.connect(self._on_status_update)
@@ -2884,6 +2877,8 @@ class MainWindow(QMainWindow):
         self._sync_tv_exchange_visibility()
         self._demo_mode_label.hide()
         self._analysis_in_progress = False
+        self._record_rendered_for_run = False
+        self._last_analysis_projection = None
         self._set_chart_refresh_paused(False)
         self._update_submit_button_state()
         self._decision_badge.setText("")
@@ -3198,6 +3193,8 @@ class MainWindow(QMainWindow):
         self._cancel_token = CancelToken()
         worker_id = object()
         self._analysis_worker_id = worker_id
+        self._record_rendered_for_run = False
+        self._last_analysis_projection = None
 
         self._worker = _AnalysisWorker(
             orchestrator=orchestrator,
@@ -3207,6 +3204,14 @@ class MainWindow(QMainWindow):
             incremental_new_bar_count=incremental_new_bar_count,
             parent=None,
         )
+
+        def _on_worker_record_ready(record: Any) -> None:
+            if getattr(self, "_analysis_worker_id", None) is not worker_id:
+                return
+            if not _qobject_alive(self):
+                return
+            self._on_record_ready(record)
+
         def _on_worker_finished(decision: dict) -> None:
             if getattr(self, "_analysis_worker_id", None) is not worker_id:
                 return
@@ -3220,7 +3225,7 @@ class MainWindow(QMainWindow):
             finally:
                 self._on_worker_done()
 
-        self._worker.record_ready.connect(self._on_record_ready)
+        self._worker.record_ready.connect(_on_worker_record_ready)
         self._worker.finished.connect(_on_worker_finished)
         self._worker.error_occurred.connect(self._on_analysis_error)
         self._worker.status_update.connect(self._on_status_update)
@@ -3411,137 +3416,147 @@ class MainWindow(QMainWindow):
         s1 = getattr(self, "_last_stage1_diagnosis", None)
         return s1 if isinstance(s1, dict) else {}
 
-    def _on_analysis_finished(self, decision: dict) -> None:
-        """Called on the main thread when the AI worker completes.
+    def _clear_decision_views(self) -> None:
+        """Clear all decision overlays, panels, badge, and summary metrics."""
+        chart = getattr(self, "_chart_widget", None)
+        if chart is not None:
+            chart.clear_decision_overlay()
+            chart.clear_support_resistance()
+        decision_panel = getattr(self, "_decision_panel", None)
+        if decision_panel is not None:
+            decision_panel.clear()
+        future_trend = getattr(self, "_future_trend_panel", None)
+        if future_trend is not None:
+            future_trend.clear()
+        decision_tree = getattr(self, "_decision_tree_panel", None)
+        if decision_tree is not None:
+            decision_tree.clear()
+        flow_viz = getattr(self, "_decision_flow_viz_panel", None)
+        if flow_viz is not None:
+            flow_viz.clear()
+        badge = getattr(self, "_decision_badge", None)
+        if badge is not None:
+            badge.setText("")
+        strip = getattr(self, "_summary_strip", None)
+        if strip is not None:
+            strip.reset()
 
-        *decision* is the full stage2 JSON dict (``{"decision": {...},
-        "diagnosis_summary": {...}}``).  The chart and panel widgets expect
-        the inner ``decision`` sub-dict, so we extract it here.
+    def _render_decision_views(self, projection: AnalysisResultProjection) -> None:
+        """Render chart overlays, decision/trend/tree panels, badge, flow bar, and summary strip once."""
+        if (
+            not projection.has_decision
+            or projection.decision_inner is None
+            or projection.stage2_full is None
+        ):
+            clear_fn = getattr(self, "_clear_decision_views", None)
+            if callable(clear_fn):
+                clear_fn()
+            else:
+                MainWindow._clear_decision_views(self)
+            return
+
+        inner = projection.decision_inner
+        stage2_full = projection.stage2_full
+        stage1_diag = projection.stage1_diagnosis or None
+
+        chart = getattr(self, "_chart_widget", None)
+        if chart is not None:
+            chart.set_decision(projection.chart_decision)
+            if getattr(self, "_demo_mode", False):
+                chart.fit_view()
+            try:
+                chart.set_support_resistance(list(projection.support_resistance_levels))
+            except Exception:  # noqa: BLE001
+                pass
+
+        decision_panel = getattr(self, "_decision_panel", None)
+        if decision_panel is not None:
+            decision_panel.set_decision(
+                inner,
+                diagnosis_summary=stage2_full.get("diagnosis_summary"),
+                stage1_diagnosis=stage1_diag,
+                decision_stance=projection.decision_stance,
+                confidence_threshold=self._confidence_threshold(),
+            )
+
+        future_trend = getattr(self, "_future_trend_panel", None)
+        if future_trend is not None:
+            future_trend.set_prediction(inner)
+
+        self._bind_decision_tree(stage2_full, stage1_diag)
+
+        badge = getattr(self, "_decision_badge", None)
+        if badge is not None:
+            badge.setText(projection.order_badge_text)
+
+        flow = getattr(self, "_flow_bar", None)
+        if flow is not None:
+            flow.set_step_status(3, "done")
+            flow.set_step_caption(3, "已完成")
+            flow.set_step_status(4, "active")
+            flow.set_step_caption(4, "可追问")
+
+        strip = getattr(self, "_summary_strip", None)
+        if strip is not None:
+            strip.set_metrics(dict(projection.summary_metrics))
+
+    def _trigger_post_decision_side_effects(
+        self, projection: AnalysisResultProjection
+    ) -> None:
+        """Run post-completion order alert / followup or demo decision-flow playback."""
+        if (
+            not projection.has_decision
+            or projection.decision_inner is None
+            or projection.stage2_full is None
+        ):
+            return
+        if self._maybe_alert_order_opportunity(projection.decision_inner):
+            self._spawn_post_order_followup(
+                projection.decision_inner,
+                projection.stage2_full,
+            )
+        elif getattr(self, "_demo_mode", False):
+            self._present_decision_flow_playback(force_play=True)
+
+    def _on_analysis_finished(self, decision: dict) -> None:
+        """Called on the main thread when the AI worker or demo replayer completes.
+
+        When ``record_ready`` already projected and rendered this run, only
+        post-completion side effects (order alert/followup or demo flow
+        playback) execute from the cached projection.  When ``finished``
+        arrives without a prior ``record_ready`` (e.g. ``CancelledError`` or a
+        standalone call), views either clear on empty decision or project once.
         """
         if not self._ui_is_alive():
             return
-        if decision:
-            from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
 
-            stage1_diag = self._current_stage1_diagnosis()
-            inner = prepare_stage2_for_ui(
-                decision,
-                stage1_json=stage1_diag or None,
-                skip_next_bar=not bool(
-                    getattr(getattr(self._ctx.settings, "general", None), "enable_next_bar_prediction", False)
-                ) if self._ctx.settings is not None else False,
-            )
-            from pa_agent.gui.chart_decision_overlay import enrich_decision_for_chart_overlay
+        if getattr(self, "_record_rendered_for_run", False):
+            projection = getattr(self, "_last_analysis_projection", None)
+            if projection is not None:
+                self._trigger_post_decision_side_effects(projection)
+            return
 
-            cooldown = 3
-            if self._ctx.settings is not None:
-                cooldown = int(
-                    getattr(self._ctx.settings.general, "structure_flip_cooldown_bars", 3) or 3
-                )
-            chart_decision = enrich_decision_for_chart_overlay(
-                inner,
-                stage2_full=decision if isinstance(decision, dict) else None,
-                frame=getattr(self, "_last_analysis_frame", None),
-                stage1_json=stage1_diag or None,
-                previous_record=getattr(self, "_analysis_previous_record", None),
-                cooldown_bars=cooldown,
-            )
-            self._chart_widget.set_decision(chart_decision)
-            if getattr(self, "_demo_mode", False):
-                self._chart_widget.fit_view()
-            stance = None
-            if self._ctx.settings is not None:
-                stance = getattr(self._ctx.settings.general, "decision_stance", None)
-            self._decision_panel.set_decision(
-                inner,
-                diagnosis_summary=decision.get("diagnosis_summary"),
-                stage1_diagnosis=stage1_diag or None,
-                decision_stance=stance,
-                confidence_threshold=self._confidence_threshold(),
-            )
-            self._future_trend_panel.set_prediction(inner)
-            self._bind_decision_tree(decision, stage1_diag or None)
-            order = inner.get("order_type", "—")
-            self._decision_badge.setText(f"决策: {order}")
-            if self._maybe_alert_order_opportunity(inner):
-                self._spawn_post_order_followup(inner, decision)
+        if not decision:
+            self._clear_decision_views()
+            return
 
-            elif getattr(self, "_demo_mode", False):
-                self._present_decision_flow_playback(force_play=True)
+        from types import SimpleNamespace
 
-            # ── FlowBar: mark Stage 2 done ────────────────────────────────────
-            flow = getattr(self, "_flow_bar", None)
-            if flow is not None:
-                flow.set_step_status(3, "done")
-                flow.set_step_caption(3, "已完成")
-                flow.set_step_status(4, "active")
-                flow.set_step_caption(4, "可追问")
-
-            # ── SummaryStrip: populate key metrics ────────────────────────────
-            strip = getattr(self, "_summary_strip", None)
-            if strip is not None:
-                diag = decision.get("diagnosis_summary") or {}
-
-                from pa_agent.ai.cycle_enums import (
-                    format_cycle_with_direction,
-                    format_trend_label,
-                )
-
-                # Current market cycle from diagnosis_summary
-                cur_cycle = diag.get("cycle_position") or ""
-                # Include direction prefix for cycle labels (e.g. 下跌宽通道 / 震荡交易区间).
-                cur_cycle_zh = format_cycle_with_direction(cur_cycle, diag.get("direction"))
-
-                # Next cycle: pick the highest-probability from next_cycle_prediction
-                next_cycle_zh = "—"
-                ncp = decision.get("next_cycle_prediction") or {}
-                probs = ncp.get("probabilities") or {}
-                if probs:
-                    best_key = _best_probability_key(probs)
-                    if best_key:
-                        next_cycle_zh = format_cycle_with_direction(best_key, ncp.get("direction"))
-                else:
-                    cycle_key = ncp.get("cycle")
-                    if cycle_key:
-                        next_cycle_zh = format_cycle_with_direction(cycle_key, ncp.get("direction"))
-
-                # Current trend: align with decision panel (range cycles → 震荡偏空/偏多).
-                cur_trend_zh = format_trend_label(diag.get("direction"), cur_cycle)
-
-                metrics: dict[str, str] = {
-                    "当前趋势": cur_trend_zh,
-                    "当前市场周期": cur_cycle_zh,
-                    "下一个市场周期": next_cycle_zh,
-                    "支撑区": "—",
-                    "阻力区": "—",
-                }
-                from pa_agent.gui.support_resistance import (
-                    chart_levels_from_stage1_diagnosis,
-                    nearest_support_resistance_labels,
-                )
-
-                sup_label, res_label = nearest_support_resistance_labels(stage1_diag)
-                metrics["支撑区"] = sup_label
-                metrics["阻力区"] = res_label
-
-                try:
-                    chart_levels = chart_levels_from_stage1_diagnosis(stage1_diag)
-                    self._chart_widget.set_support_resistance(chart_levels)
-                except Exception:  # noqa: BLE001
-                    pass
-                strip.set_metrics(metrics)
-        else:
-            self._chart_widget.clear_decision_overlay()
-            self._chart_widget.clear_support_resistance()
-            self._decision_panel.clear()
-            self._future_trend_panel.clear()
-            self._decision_tree_panel.clear()
-            if getattr(self, "_decision_flow_viz_panel", None) is not None:
-                self._decision_flow_viz_panel.clear()
-            self._decision_badge.setText("")
-            strip = getattr(self, "_summary_strip", None)
-            if strip is not None:
-                strip.reset()
+        synthetic_record = SimpleNamespace(
+            stage1_diagnosis=self._current_stage1_diagnosis(),
+            stage2_decision=decision,
+            meta=None,
+        )
+        projection = project_analysis_result(
+            synthetic_record,
+            settings=getattr(self._ctx, "settings", None),
+            frame=getattr(self, "_last_analysis_frame", None),
+            previous_record=getattr(self, "_analysis_previous_record", None),
+            demo_mode=bool(getattr(self, "_demo_mode", False)),
+        )
+        self._last_analysis_projection = projection
+        self._render_decision_views(projection)
+        self._trigger_post_decision_side_effects(projection)
 
     def _build_exception_debug_bundle(
         self,
@@ -3550,54 +3565,7 @@ class MainWindow(QMainWindow):
         record: Any = None,
     ) -> str:
         """Full text for validation-failure dialogs (exception + optional raw response)."""
-        import json as _json
-
-        parts: list[str] = []
-        stage = exc_info.get("stage", "")
-        from pa_agent.ai.provider_errors import format_call_error_dialog
-
-        call_dialog = format_call_error_dialog(exc_info)
-        if call_dialog is not None:
-            parts.append(call_dialog.note)
-        elif stage == "stage2":
-            parts.append(
-                "【说明】阶段二校验失败时程序会自动重试（格式类错误，见 ValidationSettings）；"
-                "请根据下方信息修改提示词/模型输出或手动重新「提交分析」。\n"
-            )
-        elif stage == "stage1":
-            parts.append(
-                "【说明】阶段一校验失败时程序会自动重试（格式类错误，见 ValidationSettings）；"
-                "请根据下方信息排查后手动重新「提交分析」。\n"
-            )
-
-        parts.append("--- Exception JSON ---\n")
-        parts.append(_json.dumps(exc_info, ensure_ascii=False, indent=2))
-
-        from pa_agent.ai.adjudicator import format_exception_diagnostics
-
-        rule_summary = format_exception_diagnostics(exc_info)
-        if rule_summary:
-            parts.append("\n--- 规则摘要 ---\n")
-            parts.append(rule_summary)
-
-        raw_text = exc_info.get("raw_text")
-        if isinstance(raw_text, str) and raw_text.strip():
-            parts.append("\n--- AI 原始正文（截断）---\n")
-            parts.append(raw_text[:8000])
-            if len(raw_text) > 8000:
-                parts.append(f"\n…（共 {len(raw_text)} 字符，完整内容见「原始」页 Raw Response）")
-
-        if record is not None:
-            stage_key = f"{stage}_response" if stage in ("stage1", "stage2") else ""
-            raw = getattr(record, stage_key, None) if stage_key else None
-            if raw:
-                parts.append(f"\n--- {stage} API raw（节选）---\n")
-                try:
-                    parts.append(_json.dumps(raw, ensure_ascii=False, indent=2)[:6000])
-                except TypeError:
-                    parts.append(str(raw)[:6000])
-
-        return "\n".join(parts).strip()
+        return build_exception_debug_bundle(exc_info, record=record)
 
     def _prompt_debug_report_for_bug_fix(
         self,
@@ -3606,6 +3574,8 @@ class MainWindow(QMainWindow):
         *,
         exc_info: dict | None = None,
         record: Any = None,
+        title: str | None = None,
+        debug_bundle: str | None = None,
     ) -> None:
         """Switch to 原始 tab and show debug dialog (no automatic API retry)."""
         sidebar = getattr(self, "_ai_sidebar", None)
@@ -3615,10 +3585,12 @@ class MainWindow(QMainWindow):
         if debug is not None:
             debug.focus_exception_turn()
 
-        if exc_info:
-            from pa_agent.ai.provider_errors import format_call_error_dialog
-
-            body = self._build_exception_debug_bundle(exc_info, record=record)
+        if exc_info or debug_bundle is not None:
+            body = (
+                debug_bundle
+                if debug_bundle is not None
+                else self._build_exception_debug_bundle(exc_info or {}, record=record)
+            )
             summary = (
                 f"{headline}\n\n"
                 "已切换到右侧「原始」页，可对照 Raw Response / Validation。\n"
@@ -3626,10 +3598,15 @@ class MainWindow(QMainWindow):
             )
             if detail:
                 summary += f"\n\n摘要：{detail}"
-            call_dialog = format_call_error_dialog(exc_info)
+            dialog_title = title
+            if dialog_title is None:
+                from pa_agent.ai.provider_errors import format_call_error_dialog
+
+                call_dialog = format_call_error_dialog(exc_info or {})
+                dialog_title = call_dialog.title if call_dialog is not None else "分析校验失败"
             show_validation_debug_dialog(
                 self,
-                title=call_dialog.title if call_dialog is not None else "分析校验失败",
+                title=dialog_title,
                 summary=summary,
                 body=body,
             )
@@ -3645,30 +3622,36 @@ class MainWindow(QMainWindow):
             body += f"\n\n摘要：{detail}"
         QMessageBox.warning(self, "需要排查错误", body)
 
-    def _maybe_show_truncation_help_dialog(self, exc_info: dict | None) -> None:
+    def _maybe_show_truncation_help_dialog(
+        self,
+        exc_info: dict | None,
+        *,
+        truncation_key: str | None = None,
+    ) -> None:
         """If validation indicates truncation/context shortage, prompt user actions."""
-        if not exc_info or not isinstance(exc_info, dict):
-            return
-        msg = str(exc_info.get("message", "") or "")
-        if not msg:
-            return
-
-        # Heuristic: two_stage.py enriches messages with clear truncation keywords.
-        is_trunc = any(
-            token in msg
-            for token in (
-                "被截断",
-                "未闭合对象",
-                "正文 content 为空",
-                "思考占满输出额度",
-                "思考在输出阶段",
+        key = truncation_key
+        if key is None:
+            if not exc_info or not isinstance(exc_info, dict):
+                return
+            msg = str(exc_info.get("message", "") or "")
+            if not msg:
+                return
+            # Heuristic: two_stage.py enriches messages with clear truncation keywords.
+            is_trunc = any(
+                token in msg
+                for token in (
+                    "被截断",
+                    "未闭合对象",
+                    "正文 content 为空",
+                    "思考占满输出额度",
+                    "思考在输出阶段",
+                )
             )
-        )
-        if not is_trunc:
-            return
+            if not is_trunc:
+                return
+            key = msg[:300]
 
         # Prevent repeated popups for the same error message.
-        key = msg[:300]
         if getattr(self, "_last_truncation_hint_key", None) == key:
             return
         self._last_truncation_hint_key = key
@@ -3749,249 +3732,116 @@ class MainWindow(QMainWindow):
             logger.exception("Record ready handler failed: %s", exc)
 
     def _on_record_ready_impl(self, record: Any) -> None:
-        self._last_analysis_record = record
-        import json as _json
-
-        exc_info = getattr(record, "exception", None)
-        exc_json = (
-            _json.dumps(exc_info, ensure_ascii=False, indent=2) if exc_info else ""
+        projection = project_analysis_result(
+            record,
+            settings=getattr(self._ctx, "settings", None),
+            frame=getattr(self, "_last_analysis_frame", None),
+            previous_record=getattr(self, "_analysis_previous_record", None),
+            demo_mode=bool(getattr(self, "_demo_mode", False)),
         )
+        self._last_analysis_record = record
+        self._last_stage1_diagnosis = projection.stage1_diagnosis or None
+        self._last_analysis_projection = projection
+        self._record_rendered_for_run = True
 
-        # ── Debug tab: add Stage1 and Stage2 turns ────────────────────────────
+        # ── Debug tab turns (Stage1, Stage2, optional Exception) ──────────
         debug = getattr(self, "_debug_widget", None)
         if debug is not None:
-            # Stage 1 turn
-            s1_msgs = getattr(record, "stage1_messages", []) or []
-            s1_system = next((m.get("content", "") for m in s1_msgs if m.get("role") == "system"), "")
-            s1_user = next((m.get("content", "") for m in s1_msgs if m.get("role") == "user"), "")
-            s1_raw = getattr(record, "stage1_response", {}) or {}
-            s1_diag = getattr(record, "stage1_diagnosis", None)
-            if exc_info and exc_info.get("stage") == "stage1":
-                s1_validation = exc_json
-            elif s1_diag:
-                s1_validation = _json.dumps(s1_diag, ensure_ascii=False, indent=2)
-            else:
-                s1_validation = "（验证失败或无数据）"
-            debug.add_turn({
-                "label": "Stage1 诊断",
-                "system_prompt": s1_system,
-                "user_prompt": s1_user,
-                "raw_response": s1_raw,
-                "validation_info": s1_validation,
-            })
+            for turn in projection.debug_turns:
+                debug.add_turn(turn)
 
-            # Stage 2 turn
-            s2_msgs = getattr(record, "stage2_messages", []) or []
-            s2_system = next((m.get("content", "") for m in s2_msgs if m.get("role") == "system"), "")
-            s2_user = next((m.get("content", "") for m in reversed(s2_msgs) if m.get("role") == "user"), "")
-            s2_raw = getattr(record, "stage2_response", {}) or {}
-            s2_decision = getattr(record, "stage2_decision", None)
-            if exc_info and exc_info.get("stage") == "stage2":
-                s2_validation = exc_json
-            elif s2_decision:
-                s2_validation = _json.dumps(s2_decision, ensure_ascii=False, indent=2)
-            else:
-                s2_validation = "（验证失败或无数据）"
-            debug.add_turn({
-                "label": "Stage2 决策",
-                "system_prompt": s2_system,
-                "user_prompt": s2_user,
-                "raw_response": s2_raw,
-                "validation_info": s2_validation,
-            })
-
-        # If the analysis failed due to truncation/context issues, prompt actionable help.
-        if exc_info:
-            self._maybe_show_truncation_help_dialog(exc_info)
-
-            if exc_info:
-                debug.add_turn({
-                    "label": "⚠ 异常",
-                    "system_prompt": "",
-                    "user_prompt": "",
-                    "raw_response": {},
-                    "validation_info": exc_json,
-                })
-                self._last_analysis_had_error = True
-                from pa_agent.ai.provider_errors import format_call_error_dialog
-
-                call_dialog = format_call_error_dialog(exc_info)
-                if call_dialog is not None:
-                    headline = call_dialog.headline
-                    detail = call_dialog.detail
-                    self._status_bar.showMessage(call_dialog.status_message)
-                else:
-                    err_type = exc_info.get("type", "error")
-                    category = exc_info.get("category", "")
-                    msg = exc_info.get("message", "")
-                    detail = f"{category}: {msg}" if category else (msg or err_type)
-                    headline = f"分析未通过（{err_type}）"
-                self._prompt_debug_report_for_bug_fix(
-                    headline,
-                    detail,
-                    exc_info=exc_info,
-                    record=record,
+        # ── Exception handling (truncation hint, status bar, debug dialog) ─
+        exc_dialog = projection.exception_dialog
+        if exc_dialog is not None:
+            self._last_analysis_had_error = True
+            exc_info = getattr(record, "exception", None)
+            if exc_dialog.is_truncation_hint and exc_dialog.truncation_key:
+                self._maybe_show_truncation_help_dialog(
+                    exc_info,
+                    truncation_key=exc_dialog.truncation_key,
                 )
-            else:
-                self._last_analysis_had_error = False
+            if exc_dialog.status_message:
+                status_bar = getattr(self, "_status_bar", None)
+                if status_bar is not None:
+                    status_bar.showMessage(exc_dialog.status_message)
+            self._prompt_debug_report_for_bug_fix(
+                exc_dialog.headline,
+                exc_dialog.detail,
+                exc_info=exc_info,
+                record=record,
+                title=exc_dialog.title,
+                debug_bundle=exc_dialog.debug_bundle,
+            )
+        else:
+            self._last_analysis_had_error = False
 
+        # ── Prompt files panel ────────────────────────────────────────────
         pf = getattr(self, "_prompt_files_panel", None)
-        if pf is not None:
-            from pa_agent.ai.prompt_assembler import (
-                stage1_prompt_txt_files,
-                stage2_prompt_txt_files,
-            )
-
-            strategy = getattr(record, "strategy_files_used", None) or []
-            experience = getattr(record, "experience_loaded", None) or []
+        if pf is not None and projection.prompt_files is not None:
             pf.set_latest_run(
-                stage1_prompt_txt_files(),
-                stage2_prompt_txt_files(strategy),
-                experience_count=len(experience),
+                list(projection.prompt_files.stage1_files),
+                list(projection.prompt_files.stage2_files),
+                experience_count=projection.prompt_files.experience_count,
             )
 
-        s1_diag = getattr(record, "stage1_diagnosis", None) or {}
-        self._last_analysis_record = record
-        self._last_stage1_diagnosis = s1_diag if isinstance(s1_diag, dict) else None
-        s2_full = getattr(record, "stage2_decision", None)
-        if s2_full:
-            from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
+        # ── Decision views (single pass, or clear when no decision) ───────
+        render_fn = getattr(self, "_render_decision_views", None)
+        if callable(render_fn):
+            render_fn(projection)
+        else:
+            MainWindow._render_decision_views(self, projection)
 
-            s1_diag = getattr(record, "stage1_diagnosis", None) or {}
-            inner = prepare_stage2_for_ui(
-                s2_full if isinstance(s2_full, dict) else {},
-                stage1_json=s1_diag if isinstance(s1_diag, dict) else None,
-                skip_next_bar=not bool(
-                    getattr(getattr(self._ctx.settings, "general", None), "enable_next_bar_prediction", False)
-                ) if self._ctx.settings is not None else False,
-            )
-            meta = getattr(record, "meta", None)
-            stance = getattr(meta, "decision_stance", None) if meta is not None else None
-            diag_summary = s2_full.get("diagnosis_summary")
-            self._decision_panel.set_decision(
-                inner,
-                diagnosis_summary=diag_summary,
-                stage1_diagnosis=s1_diag if isinstance(s1_diag, dict) else None,
-                decision_stance=stance,
-                confidence_threshold=self._confidence_threshold(),
-            )
-            self._future_trend_panel.set_prediction(inner)
-            self._bind_decision_tree(
-                s2_full,
-                s1_diag if isinstance(s1_diag, dict) else None,
-            )
-
+        # ── AIStreamPanel (stage results, cache hits, free chat, tokens) ──
         panel = getattr(self, "_stream_panel", None)
         if panel is not None:
-            s1_diag = getattr(record, "stage1_diagnosis", None)
-            s1_raw = getattr(record, "stage1_response", {}) or {}
-            if s1_diag:
-                s1_content = _json.dumps(s1_diag, ensure_ascii=False, indent=2)
-                s1_reasoning = reasoning_from_response(
-                    s1_raw if isinstance(s1_raw, dict) else None
+            for stage_result in projection.stream_stage_results:
+                panel.show_stage_result(
+                    stage_result.title,
+                    stage_result.content_json,
+                    stage_result.reasoning,
                 )
-                panel.show_stage_result("阶段一：市场诊断", s1_content, s1_reasoning)
-            # Push per-stage cache hit rate to stats label
-            if isinstance(s1_raw, dict):
-                s1_usage = s1_raw.get("usage") or {}
-                s1_hit_pct = s1_usage.get("cache_hit_rate_pct")
-                if s1_hit_pct is not None and hasattr(panel, "set_stage_cache_hit"):
-                    panel.set_stage_cache_hit("stage1", s1_hit_pct)
+            if hasattr(panel, "set_stage_cache_hit"):
+                for stage_key, hit_pct in projection.cache_hits.items():
+                    panel.set_stage_cache_hit(stage_key, hit_pct)
 
-            s2_decision = getattr(record, "stage2_decision", None)
-            s2_raw = getattr(record, "stage2_response", {}) or {}
-            if s2_decision:
-                s2_content = _json.dumps(s2_decision, ensure_ascii=False, indent=2)
-                s2_reasoning = reasoning_from_response(
-                    s2_raw if isinstance(s2_raw, dict) else None
-                )
-                panel.show_stage_result("阶段二：交易决策", s2_content, s2_reasoning)
-            if isinstance(s2_raw, dict):
-                s2_usage = s2_raw.get("usage") or {}
-                s2_hit_pct = s2_usage.get("cache_hit_rate_pct")
-                if s2_hit_pct is not None and hasattr(panel, "set_stage_cache_hit"):
-                    panel.set_stage_cache_hit("stage2", s2_hit_pct)
+            is_demo = bool(getattr(self, "_demo_mode", False))
+            if not is_demo:
+                try:
+                    from pa_agent.orchestrator.free_chat import FreeChatSession
+                    from pa_agent.util.threading import CancelToken as _CancelToken
 
-            if getattr(self, "_demo_mode", False):
-                panel.on_record_saved()
-                panel.set_input_enabled(False)
-                usage_total = getattr(record, "usage_total", {}) or {}
-                if usage_total:
+                    client = getattr(self._ctx, "client", None)
+                    assembler = getattr(self._ctx, "assembler", None)
+                    pending_writer = getattr(self._ctx, "pending_writer", None)
+                    ledger = getattr(self._ctx, "ledger", None)
                     settings = getattr(self._ctx, "settings", None)
-                    context_window = 1_000_000
-                    if settings is not None:
-                        context_window = (
-                            getattr(settings.provider, "context_window", 1_000_000)
-                            or 1_000_000
+
+                    if all(x is not None for x in [client, assembler, pending_writer, ledger]):
+                        kline_snapshot_fn = self._make_kline_snapshot_fn()
+                        session = FreeChatSession(
+                            base_record=record,
+                            client=client,
+                            assembler=assembler,
+                            pending_writer=pending_writer,
+                            ledger=ledger,
+                            settings=settings,
+                            kline_snapshot_fn=kline_snapshot_fn,
                         )
-                    prompt_tokens = usage_total.get("prompt_tokens", 0)
-                    cached_tokens = usage_total.get("cached_prompt_tokens", 0)
-                    completion_tokens = usage_total.get("completion_tokens", 0)
-                    total_tokens = usage_total.get("total_tokens", 0) or (
-                        prompt_tokens + completion_tokens
-                    )
-                    panel.update_token_display(
-                        {
-                            "context_used": total_tokens,
-                            "context_window": context_window,
-                            "total_input": prompt_tokens,
-                            "total_cached_input": cached_tokens,
-                            "total_output": completion_tokens,
-                        }
-                    )
-                return
-
-            # ── Create FreeChatSession and wire to stream panel ───────────────
-            try:
-                from pa_agent.orchestrator.free_chat import FreeChatSession
-                from pa_agent.util.threading import CancelToken as _CancelToken
-
-                client = getattr(self._ctx, "client", None)
-                assembler = getattr(self._ctx, "assembler", None)
-                pending_writer = getattr(self._ctx, "pending_writer", None)
-                ledger = getattr(self._ctx, "ledger", None)
-                settings = getattr(self._ctx, "settings", None)
-
-                if all(x is not None for x in [client, assembler, pending_writer, ledger]):
-                    # Build a snapshot function that returns the latest closed K-line data
-                    kline_snapshot_fn = self._make_kline_snapshot_fn()
-
-                    session = FreeChatSession(
-                        base_record=record,
-                        client=client,
-                        assembler=assembler,
-                        pending_writer=pending_writer,
-                        ledger=ledger,
-                        settings=settings,
-                        kline_snapshot_fn=kline_snapshot_fn,
-                    )
-                    chat_cancel_token = _CancelToken()
-                    panel.set_session(session, chat_cancel_token)
-                    logger.info("FreeChatSession created for record %s", getattr(record.meta, "timestamp_local_iso", "?"))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to create FreeChatSession: %s", exc)
+                        chat_cancel_token = _CancelToken()
+                        panel.set_session(session, chat_cancel_token)
+                        logger.info(
+                            "FreeChatSession created for record %s",
+                            getattr(getattr(record, "meta", None), "timestamp_local_iso", "?"),
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to create FreeChatSession: %s", exc)
 
             panel.on_record_saved()
+            if is_demo:
+                panel.set_input_enabled(False)
 
-            usage_total = getattr(record, "usage_total", {}) or {}
-            if usage_total:
-                settings = getattr(self._ctx, "settings", None)
-                context_window = 1_000_000
-                if settings is not None:
-                    context_window = getattr(settings.provider, "context_window", 1_000_000) or 1_000_000
-
-                prompt_tokens = usage_total.get("prompt_tokens", 0)
-                cached_tokens = usage_total.get("cached_prompt_tokens", 0)
-                completion_tokens = usage_total.get("completion_tokens", 0)
-                total_tokens = usage_total.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
-
-                panel.update_token_display({
-                    "context_used": total_tokens,
-                    "context_window": context_window,
-                    "total_input": prompt_tokens,
-                    "total_cached_input": cached_tokens,
-                    "total_output": completion_tokens,
-                })
+            if projection.token_display is not None:
+                panel.update_token_display(dict(projection.token_display))
 
     def _bind_decision_tree(
         self,
@@ -4057,75 +3907,54 @@ class MainWindow(QMainWindow):
         import threading
 
         settings = getattr(self._ctx, "settings", None)
-        model_name = ""
-        meta_symbol = ""
-        meta_timeframe = ""
-        decision_stance = ""
-        if settings is not None:
-            model_name = getattr(settings.provider, "model", "") or ""
-            meta_symbol = getattr(settings.general, "last_symbol", "") or ""
-            meta_timeframe = getattr(settings.general, "last_timeframe", "") or ""
-            decision_stance = getattr(settings.general, "decision_stance", "") or ""
-        stage1_diag = self._current_stage1_diagnosis() or None
+        projection = getattr(self, "_last_analysis_projection", None)
+        record = (
+            getattr(self, "_last_analysis_record", None)
+            if getattr(self, "_record_rendered_for_run", False)
+            else None
+        )
+        record_meta = getattr(record, "meta", None) if record is not None else None
+
+        model_name = (
+            (getattr(settings.provider, "model", "") or "")
+            if settings is not None
+            else ""
+        )
+        symbol = (
+            getattr(record_meta, "symbol", None)
+            or (getattr(settings.general, "last_symbol", "") if settings is not None else "")
+            or ""
+        )
+        timeframe = (
+            getattr(record_meta, "timeframe", None)
+            or (getattr(settings.general, "last_timeframe", "") if settings is not None else "")
+            or ""
+        )
+        decision_stance = (
+            (getattr(projection, "decision_stance", None) if projection is not None else None)
+            or getattr(record_meta, "decision_stance", None)
+            or (getattr(settings.general, "decision_stance", "") if settings is not None else "")
+            or ""
+        )
+        stage1_diag = (
+            (projection.stage1_diagnosis or None)
+            if projection is not None
+            else (self._current_stage1_diagnosis() or None)
+        )
         frame = getattr(self, "_last_analysis_frame", None)
 
         def _run() -> None:
-            try:
-                from pa_agent.records.trade_logger import save_trade_record
-
-                save_trade_record(
-                    decision_inner=inner,
-                    stage2_full=decision,
-                    stage1_diagnosis=stage1_diag,
-                    frame=frame,
-                    meta_symbol=meta_symbol,
-                    meta_timeframe=meta_timeframe,
-                    decision_stance=decision_stance,
-                    model_name=model_name,
-                    structure_flip_cooldown_bars=int(
-                        getattr(settings.general, "structure_flip_cooldown_bars", 3) or 3
-                    )
-                    if settings is not None
-                    else 3,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Trade record logging failed: %s", exc)
-
-            try:
-                from pa_agent.notify.feishu_notifier import send_order_signal as send_feishu_order
-                from pa_agent.notify.pushplus_notifier import send_order_signal as send_pushplus_order
-                from pa_agent.records.trade_logger import _TRADE_RECORDS_DIR
-
-                safe_sym = meta_symbol.replace("/", "-").replace("\\", "-")
-                safe_tf = meta_timeframe.replace("/", "-")
-                img_glob = f"{safe_sym}_{safe_tf}_*.png"
-                candidates = sorted(
-                    _TRADE_RECORDS_DIR.glob(img_glob),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                latest_img = candidates[0] if candidates else None
-
-                send_feishu_order(
-                    decision_inner=inner,
-                    stage2_full=decision,
-                    symbol=meta_symbol,
-                    timeframe=meta_timeframe,
-                    chart_image_path=latest_img,
-                    settings=settings,
-                )
-                from pa_agent.notify.pushplus_notifier import pushplus_is_active
-
-                if pushplus_is_active(settings):
-                    send_pushplus_order(
-                        decision_inner=inner,
-                        stage2_full=decision,
-                        symbol=meta_symbol,
-                        timeframe=meta_timeframe,
-                        settings=settings,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("下单信号通知失败（不影响主流程）: %s", exc)
+            post_order_followup.run_post_order_followup(
+                decision_inner=inner,
+                stage2_full=decision,
+                stage1_diagnosis=stage1_diag,
+                frame=frame,
+                symbol=symbol,
+                timeframe=timeframe,
+                decision_stance=decision_stance,
+                model_name=model_name,
+                settings=settings,
+            )
 
         threading.Thread(
             target=_run,
