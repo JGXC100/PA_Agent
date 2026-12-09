@@ -939,6 +939,10 @@ class PromptAssembler:
         self._prompt_settings = prompt_settings
         self._txt_cache: dict[str, str] = {}
 
+    def set_prompt_settings(self, prompt_settings: Any) -> None:
+        """Update prompt settings used by subsequent prompt assembly calls."""
+        self._prompt_settings = prompt_settings
+
     def _load_full_strategy_library(self) -> bool:
         cfg = self._prompt_settings
         if cfg is None:

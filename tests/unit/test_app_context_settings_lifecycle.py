@@ -1,0 +1,454 @@
+"""End-to-end seam tests for AppContext.apply_settings() and runtime component updates."""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import pa_agent.util.logging as logging_module
+from pa_agent.ai.adjudicator import (
+    RetrySession,
+    Stage1Request,
+    StageAccepted,
+    StageAdjudicator,
+    StageRejected,
+)
+from pa_agent.ai.pattern_routing import STAGE1_DETECTED_PATTERNS_GUIDE
+from pa_agent.ai.prompt_assembler import (
+    COMMON_SYSTEM_PROMPT_TXT_FILES,
+    STAGE1_TASK_PROMPT_TXT_FILES,
+    PromptAssembler,
+)
+from pa_agent.ai.provider import AIUsage, LLMClient
+from pa_agent.ai.session_ledger import SessionTokenLedger
+from pa_agent.app_context import AppContext
+from pa_agent.config.settings import (
+    AIProviderSettings,
+    GeneralSettings,
+    PromptSettings,
+    Settings,
+    ValidationSettings,
+)
+from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
+from pa_agent.data.kline_adjust import get_kline_adjust, set_kline_adjust
+from pa_agent.records.pending_writer import PendingWriter
+from pa_agent.records.schema import AnalysisRecord, RecordMeta
+from pa_agent.util.mask_secret import mask_secret
+from tests.fixtures.ai_payloads import VALID_STAGE1
+
+
+def _make_record_with_secret(secret: str, *, timestamp_iso: str = "2026-05-18T14:00:00+08:00") -> AnalysisRecord:
+    meta = RecordMeta(
+        timestamp_local_iso=timestamp_iso,
+        timestamp_local_ms=1_700_000_000_000,
+        symbol="XAUUSD",
+        timeframe="1h",
+        bar_count=50,
+        ai_provider={"note": f"key={secret}"},
+    )
+    return AnalysisRecord(
+        meta=meta,
+        kline_data=[],
+        htf_text=f"htf header {secret}",
+        stage1_messages=[{"role": "user", "content": f"Authorization: Bearer {secret}"}],
+        stage1_response=None,
+        stage1_diagnosis=None,
+        stage2_messages=[],
+        stage2_response=None,
+        stage2_decision=None,
+        strategy_files_used=[],
+        experience_loaded=[],
+        exception={"type": "api_error", "message": f"failed with {secret}"},
+        usage_total={"prompt_tokens": 0, "completion_tokens": 0},
+    )
+
+
+def _detach_logging_handlers() -> None:
+    for name in ("", "urllib3", "openai", "httpx"):
+        lg = logging.getLogger(name)
+        for handler in list(lg.handlers):
+            try:
+                handler.flush()
+            except ValueError:
+                pass
+            try:
+                handler.close()
+            except ValueError:
+                pass
+            lg.removeHandler(handler)
+
+
+@pytest.fixture
+def isolated_logging_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    log_file = tmp_path / "pa_agent.log"
+    monkeypatch.setattr(logging_module, "LOG_FILE_PATH", log_file)
+    _detach_logging_handlers()
+    yield log_file
+    _detach_logging_handlers()
+
+
+def test_apply_settings_updates_pending_writer_and_log_masking_for_new_api_key(
+    tmp_path: Path,
+    isolated_logging_file: Path,
+) -> None:
+    """After starting with an empty/old key, apply_settings redacts the NEW key on disk and in logs."""
+    initial_settings = Settings(
+        provider=AIProviderSettings(
+            model="deepseek-reasoner",
+            base_url="https://api.deepseek.com/v1",
+            api_key="",
+        )
+    )
+    logging_module.configure_logging(api_key=initial_settings.provider.api_key)
+
+    pending_dir = tmp_path / "pending"
+    writer = PendingWriter(pending_dir=pending_dir, api_key=initial_settings.provider.api_key)
+    ctx = AppContext(settings=initial_settings, pending_writer=writer)
+
+    new_key = "sk-runtime-rotated-secret-987654"
+    new_settings = Settings(
+        provider=AIProviderSettings(
+            model="deepseek-reasoner",
+            base_url="https://api.deepseek.com/v1",
+            api_key=new_key,
+        )
+    )
+    ctx.apply_settings(new_settings)
+
+    # 1. save_full redacts the new key on disk.
+    full_path = writer.save_full(
+        _make_record_with_secret(new_key, timestamp_iso="2026-05-18T14:00:01+08:00")
+    )
+    full_text = full_path.read_text(encoding="utf-8")
+    assert new_key not in full_text
+    assert mask_secret(new_key) in full_text
+
+    # 2. save_partial redacts the new key on disk.
+    partial_path = writer.save_partial(
+        _make_record_with_secret(new_key, timestamp_iso="2026-05-18T14:00:02+08:00"),
+        reason="timeout",
+    )
+    partial_text = partial_path.read_text(encoding="utf-8")
+    assert new_key not in partial_text
+    assert mask_secret(new_key) in partial_text
+
+    # 3. Logging MaskingFormatter redacts the new key.
+    logging.getLogger("pa_agent.ai.provider").error("request failed key=%s", new_key)
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    log_text = isolated_logging_file.read_text(encoding="utf-8")
+    assert new_key not in log_text
+    assert mask_secret(new_key) in log_text
+
+    # 4. Rotating again to a second key redacts the rotated key on disk and in logs.
+    rotated_key = "sk-second-rotated-secret-112233"
+    ctx.apply_settings(
+        Settings(
+            provider=AIProviderSettings(
+                model="deepseek-reasoner",
+                base_url="https://api.deepseek.com/v1",
+                api_key=rotated_key,
+            )
+        )
+    )
+    rotated_path = writer.save_full(
+        _make_record_with_secret(rotated_key, timestamp_iso="2026-05-18T14:00:03+08:00")
+    )
+    rotated_text = rotated_path.read_text(encoding="utf-8")
+    assert rotated_key not in rotated_text
+    assert mask_secret(rotated_key) in rotated_text
+
+    logging.getLogger("pa_agent.ai.provider").error("second failure key=%s", rotated_key)
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    log_text_after = isolated_logging_file.read_text(encoding="utf-8")
+    assert rotated_key not in log_text_after
+    assert mask_secret(rotated_key) in log_text_after
+
+
+def test_apply_settings_updates_session_ledger_preserves_tokens_and_rearms_thresholds() -> None:
+    """apply_settings updates ledger limits, preserves session totals, and re-arms threshold alerts."""
+    initial_settings = Settings(
+        provider=AIProviderSettings(context_window=1000),
+        general=GeneralSettings(context_warning_threshold_pct=80.0),
+    )
+    ledger = SessionTokenLedger(
+        context_window=initial_settings.provider.context_window,
+        warn_pct=initial_settings.general.context_warning_threshold_pct,
+    )
+    ctx = AppContext(settings=initial_settings, ledger=ledger)
+
+    threshold_events: list[str] = []
+    updated_events: list[dict] = []
+    ledger.threshold_crossed.connect(lambda level, _data: threshold_events.append(level))
+    ledger.updated.connect(updated_events.append)
+
+    ledger.add(AIUsage(prompt_tokens=700, cached_prompt_tokens=100, completion_tokens=150, total_tokens=850))
+    assert threshold_events == ["yellow"]
+
+    new_settings = Settings(
+        provider=AIProviderSettings(context_window=2000),
+        general=GeneralSettings(context_warning_threshold_pct=75.0),
+    )
+    updated_events.clear()
+    ctx.apply_settings(new_settings)
+
+    # Counters preserved and breakdown updated immediately.
+    bd = ledger.breakdown()
+    assert bd["total_input"] == 700
+    assert bd["total_cached_input"] == 100
+    assert bd["total_output"] == 150
+    assert bd["context_used"] == 850
+    assert bd["context_window"] == 2000
+    assert bd["context_pct"] == 42.5
+    assert updated_events == [bd]
+
+    # Threshold re-armed because 850 / 2000 (42.5%) < 75.0%; crossing 75% fires yellow again.
+    ledger.add(AIUsage(prompt_tokens=700, completion_tokens=0, total_tokens=700))  # 1550 / 2000 = 77.5%
+    assert threshold_events == ["yellow", "yellow"]
+
+
+def _make_kline_frame(n: int = 10) -> KlineFrame:
+    base_ts = 1_700_000_000
+    bars = tuple(
+        KlineBar(
+            seq=i + 1,
+            ts_open=float(base_ts - i * 3600),
+            open=2600.0 + i,
+            high=2610.0 + i,
+            low=2590.0 + i,
+            close=2605.0 + i,
+            volume=1000.0,
+            closed=True,
+        )
+        for i in range(n)
+    )
+    indicators = IndicatorBundle(
+        ema20=tuple(2600.0 + i for i in range(n)),
+        atr14=tuple(5.0 for _ in range(n)),
+    )
+    return KlineFrame(
+        symbol="XAUUSD",
+        timeframe="1h",
+        bars=bars,
+        indicators=indicators,
+        snapshot_ts_local_ms=1_700_000_000_000,
+    )
+
+
+def _make_prompt_dir(tmp_path: Path) -> Path:
+    prompt_dir = tmp_path / "prompts"
+    prompt_dir.mkdir(parents=True, exist_ok=True)
+    for name in (*COMMON_SYSTEM_PROMPT_TXT_FILES, *STAGE1_TASK_PROMPT_TXT_FILES):
+        (prompt_dir / name).write_text(f"stub {name}", encoding="utf-8")
+    return prompt_dir
+
+
+def test_apply_settings_refreshes_client_assembler_adjudicator_and_kline_adjust(
+    tmp_path: Path,
+) -> None:
+    """Replacing Settings synchronizes LLMClient, PromptAssembler, StageAdjudicator, and kline_adjust."""
+    prev_adjust = get_kline_adjust()
+    try:
+        initial_settings = Settings(
+            provider=AIProviderSettings(
+                model="deepseek-reasoner",
+                base_url="https://api.deepseek.com/v1",
+                api_key="sk-old-1111111111",
+            ),
+            general=GeneralSettings(kline_adjust="qfq"),
+            prompt=PromptSettings(stage1_inject_pattern_briefs=True),
+            validation=ValidationSettings(retry_enabled=False, retry_max=0),
+        )
+        old_client = LLMClient(initial_settings.provider)
+        assembler = PromptAssembler(
+            prompt_dir=_make_prompt_dir(tmp_path),
+            prompt_settings=initial_settings.prompt,
+        )
+        old_adjudicator = StageAdjudicator(initial_settings.validation)
+
+        ctx = AppContext(
+            settings=initial_settings,
+            client=old_client,
+            assembler=assembler,
+            adjudicator=old_adjudicator,
+        )
+
+        frame = _make_kline_frame()
+        # Before apply_settings: pattern briefs injected; adjudicator does not retry.
+        stage1_before = ctx.assembler.build_stage1(frame)
+        assert STAGE1_DETECTED_PATTERNS_GUIDE in stage1_before[1]["content"]
+
+        bad_reply = SimpleNamespace(
+            content="{not valid json",
+            reasoning_content="bad thought",
+            raw={"content": "{not valid json"},
+            usage=AIUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+        good_reply = SimpleNamespace(
+            content=json.dumps(VALID_STAGE1, ensure_ascii=False),
+            reasoning_content="mimo step-by-step thought",
+            raw={"content": "ok"},
+            usage=AIUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+        base_messages = [{"role": "user", "content": "diagnose"}]
+
+        calls_before = 0
+
+        def _call_before(_msgs):
+            nonlocal calls_before
+            calls_before += 1
+            return good_reply
+
+        rejected_before = ctx.adjudicator.adjudicate(
+            bad_reply,
+            Stage1Request(),
+            retry=RetrySession(messages=base_messages, call_model=_call_before),
+        )
+        assert isinstance(rejected_before, StageRejected)
+        assert calls_before == 0
+
+        # Apply replaced Settings with MiMo provider, disabled pattern briefs, retry enabled, and hfq.
+        new_settings = Settings(
+            provider=AIProviderSettings(
+                model="mimo-v2.5-pro",
+                base_url="https://api.xiaomimimo.com/v1",
+                api_key="sk-new-2222222222",
+            ),
+            general=GeneralSettings(kline_adjust="hfq"),
+            prompt=PromptSettings(stage1_inject_pattern_briefs=False),
+            validation=ValidationSettings(retry_enabled=True, retry_max=2),
+        )
+        ctx.apply_settings(new_settings)
+
+        # 1. Settings & kline_adjust updated.
+        assert ctx.settings is new_settings
+        assert get_kline_adjust() == "hfq"
+
+        # 2. Client rebuilt as LLMClient bound to new MiMo Provider Profile.
+        assert type(ctx.client) is LLMClient
+        assert ctx.client is not old_client
+        assert ctx.client.profile.provider_id == "mimo"
+
+        # 3. Assembler reflects toggled PromptSettings in observable Stage 1 prompt.
+        stage1_after = ctx.assembler.build_stage1(frame)
+        assert STAGE1_DETECTED_PATTERNS_GUIDE not in stage1_after[1]["content"]
+
+        # 4. Adjudicator rebuilt with new ValidationSettings (retries now execute)
+        #    and dynamic MiMo/B.AI assistant-turn formatting.
+        assert isinstance(ctx.adjudicator, StageAdjudicator)
+        assert ctx.adjudicator is not old_adjudicator
+
+        calls_after = 0
+
+        def _call_after(_msgs):
+            nonlocal calls_after
+            calls_after += 1
+            return good_reply
+
+        accepted_mimo = ctx.adjudicator.adjudicate(
+            bad_reply,
+            Stage1Request(),
+            retry=RetrySession(messages=base_messages, call_model=_call_after),
+        )
+        assert isinstance(accepted_mimo, StageAccepted)
+        assert calls_after == 1
+        assert accepted_mimo.messages[-1]["role"] == "assistant"
+        assert accepted_mimo.messages[-1].get("reasoning_content") == "mimo step-by-step thought"
+
+        # Switching to non-MiMo via apply_settings omits reasoning_content on assistant turns.
+        ctx.apply_settings(
+            Settings(
+                provider=AIProviderSettings(
+                    model="deepseek-reasoner",
+                    base_url="https://api.deepseek.com/v1",
+                    api_key="sk-ds-3333333333",
+                ),
+                general=GeneralSettings(kline_adjust="none"),
+                prompt=PromptSettings(stage1_inject_pattern_briefs=True),
+                validation=ValidationSettings(retry_enabled=True, retry_max=1),
+            )
+        )
+        assert get_kline_adjust() == "none"
+        assert ctx.client.profile.provider_id == "deepseek"
+        assert STAGE1_DETECTED_PATTERNS_GUIDE in ctx.assembler.build_stage1(frame)[1]["content"]
+        outcome_ds = ctx.adjudicator.adjudicate(
+            good_reply,
+            Stage1Request(),
+            retry=RetrySession(messages=base_messages, call_model=lambda _m: good_reply),
+        )
+        assert isinstance(outcome_ds, StageAccepted)
+        assert "reasoning_content" not in outcome_ds.messages[-1]
+
+        # Dynamic turn formatter reacts even to subsequent in-place B.AI provider mutation.
+        ctx.settings.provider.model = "deepseek-v4-flash"
+        ctx.settings.provider.base_url = "https://api.b.ai/v1"
+        outcome_bai = ctx.adjudicator.adjudicate(
+            good_reply,
+            Stage1Request(),
+            retry=RetrySession(messages=base_messages, call_model=lambda _m: good_reply),
+        )
+        assert isinstance(outcome_bai, StageAccepted)
+        assert outcome_bai.messages[-1].get("reasoning_content") == "mimo step-by-step thought"
+    finally:
+        set_kline_adjust(prev_adjust)
+
+
+def test_apply_settings_handles_partially_populated_app_context() -> None:
+    """AppContext() with None optional components applies settings cleanly without error."""
+    prev_adjust = get_kline_adjust()
+    try:
+        ctx = AppContext()
+        new_settings = Settings(
+            provider=AIProviderSettings(
+                model="deepseek-reasoner",
+                base_url="https://api.deepseek.com/v1",
+                api_key="sk-partial-ctx-44444444",
+            ),
+            general=GeneralSettings(kline_adjust="hfq"),
+        )
+        ctx.apply_settings(new_settings)
+
+        assert ctx.settings is new_settings
+        assert type(ctx.client) is LLMClient
+        assert ctx.client.profile.provider_id == "deepseek"
+        assert ctx.pending_writer is None
+        assert ctx.ledger is None
+        assert ctx.assembler is None
+        assert ctx.adjudicator is None
+        assert get_kline_adjust() == "hfq"
+    finally:
+        set_kline_adjust(prev_adjust)
+
+
+def test_apply_settings_is_atomic_on_invalid_ledger_context_window() -> None:
+    """Invalid context_window raises ValueError without mutating ctx.settings or ctx.client."""
+    initial_settings = Settings(
+        provider=AIProviderSettings(
+            model="deepseek-reasoner",
+            base_url="https://api.deepseek.com/v1",
+            context_window=1000,
+        ),
+        general=GeneralSettings(context_warning_threshold_pct=80.0),
+    )
+    initial_client = LLMClient(initial_settings.provider)
+    ledger = SessionTokenLedger(context_window=1000, warn_pct=80.0)
+    ctx = AppContext(settings=initial_settings, client=initial_client, ledger=ledger)
+
+    bad_settings = Settings(
+        provider=AIProviderSettings(
+            model="mimo-v2.5-pro",
+            base_url="https://api.xiaomimimo.com/v1",
+            context_window=0,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="context_window must be positive"):
+        ctx.apply_settings(bad_settings)
+
+    assert ctx.settings is initial_settings
+    assert ctx.client is initial_client
+    assert ledger.breakdown()["context_window"] == 1000

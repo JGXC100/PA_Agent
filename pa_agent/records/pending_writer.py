@@ -53,6 +53,10 @@ class PendingWriter:
     # Public API
     # ------------------------------------------------------------------
 
+    def set_api_key(self, api_key: str) -> None:
+        """Update the API key redacted from subsequent persisted analysis records."""
+        self._api_key = api_key
+
     def save_full(self, record: AnalysisRecord) -> Path:
         """Serialize and save a complete analysis record.
 
