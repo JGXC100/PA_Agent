@@ -700,3 +700,296 @@ def test_main_window_ast_has_no_trade_records_dir_or_png_glob_and_delegates() ->
     assert "project_analysis_result" in referenced_names
     assert "build_exception_debug_bundle" in referenced_names
     assert "run_post_order_followup" in referenced_names
+
+    # Single source of truth: no duplicated truncation keywords or call-error title logic in main_window.py
+    assert "思考占满输出额度" not in source
+    assert "正文 content 为空" not in source
+    assert "format_call_error_dialog" not in referenced_names
+
+    from pa_agent.ai import provider_errors
+
+    assert callable(getattr(provider_errors, "detect_truncation_hint", None))
+
+
+def test_main_window_consumes_projected_trace_kwargs_and_decision_inner(
+    window_harness: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MainWindow passes projection.decision_trace_kwargs and projection.decision_inner to decision tree binding."""
+    from dataclasses import replace
+
+    from pa_agent.gui.ai_sidebar import AISidebar
+    from pa_agent.gui.decision_flow_viz import DecisionFlowVizPanel
+
+    window = window_harness.window
+    spies = window_harness.spies
+
+    # Raw stage2_decision claims "限价单", whereas projected decision_inner was normalized to "不下单".
+    window_harness.settings.general.alert_on_order_opportunity = True
+    record = _make_record(decision_stance="balanced", order_type="限价单")
+
+    sentinel_trace_kwargs = {
+        "gate_trace": [{"node_id": "0.1", "answer": "是", "reason": "projected-sentinel"}],
+        "decision_trace": [{"node_id": "3.1", "answer": "否", "reason": "projected-wait"}],
+        "terminal": {"node_id": "3.1", "outcome": "wait", "label": "观望"},
+        "gate_result": "proceed",
+        "gate_shortcircuited": False,
+    }
+    projected_wait_inner = {
+        "order_type": "不下单",
+        "reasoning": "投影后的不下单决策",
+    }
+
+    real_project = analysis_presenter.project_analysis_result
+
+    def custom_project(*args: Any, **kwargs: Any) -> Any:
+        proj = real_project(*args, **kwargs)
+        return replace(
+            proj,
+            decision_trace_kwargs=sentinel_trace_kwargs,
+            decision_inner=projected_wait_inner,
+        )
+
+    monkeypatch.setattr(main_window, "project_analysis_result", custom_project)
+
+    # Make flow_viz report a valid path + auto-play enabled, and spy on public AISidebar.focus_decision_flow_viz.
+    monkeypatch.setattr(DecisionFlowVizPanel, "set_trace", lambda *_a, **_k: True)
+    monkeypatch.setattr(DecisionFlowVizPanel, "should_auto_play_after_load", lambda _self: True)
+    monkeypatch.setattr(DecisionFlowVizPanel, "play_path", lambda _self: None)
+    focus_flow_calls = 0
+    orig_focus_flow = AISidebar.focus_decision_flow_viz
+
+    def spy_focus_flow(sidebar_self: AISidebar) -> None:
+        nonlocal focus_flow_calls
+        focus_flow_calls += 1
+        orig_focus_flow(sidebar_self)
+
+    monkeypatch.setattr(AISidebar, "focus_decision_flow_viz", spy_focus_flow)
+
+    _find_button(window, "提交分析").click()
+    worker = window_harness.workers[-1]
+    spies.reset()
+
+    worker.record_ready.emit(record)
+    worker.finished.emit(record.stage2_decision)
+    window_harness.app.processEvents()
+
+    assert len(spies.decision_tree_calls) == 1
+    _, tree_kwargs = spies.decision_tree_calls[0]
+    assert tree_kwargs == sentinel_trace_kwargs
+
+    # Because projection.decision_inner is "不下单" (not raw stage2 "限价单"),
+    # flow-viz auto-play was NOT skipped on record_ready.
+    assert focus_flow_calls == 1
+
+
+def test_demo_replay_triggers_flow_playback_on_finished_not_record_ready(
+    window_harness: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Demo replay defers forced decision-flow playback until finished, never on record_ready."""
+    from pa_agent.gui.ai_sidebar import AISidebar
+    from pa_agent.gui.decision_flow_viz import DecisionFlowVizPanel
+
+    window = window_harness.window
+    spies = window_harness.spies
+
+    record = _make_record(decision_stance="balanced", order_type="不下单")
+    demo_path = tmp_path / "2026-10-12_10-30-00_XAUUSD_1h.json"
+    demo_path.write_text(record.model_dump_json(indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda *_a, **_k: (str(demo_path), "分析记录 (*.json)"),
+    )
+    # Disable auto-play so ONLY force_play=True can focus the decision-flow tab.
+    monkeypatch.setattr(DecisionFlowVizPanel, "set_trace", lambda *_a, **_k: True)
+    monkeypatch.setattr(DecisionFlowVizPanel, "should_auto_play_after_load", lambda _self: False)
+    monkeypatch.setattr(DecisionFlowVizPanel, "play_path", lambda _self: None)
+
+    focus_flow_calls = 0
+    orig_focus_flow = AISidebar.focus_decision_flow_viz
+
+    def spy_focus_flow(sidebar_self: AISidebar) -> None:
+        nonlocal focus_flow_calls
+        focus_flow_calls += 1
+        orig_focus_flow(sidebar_self)
+
+    monkeypatch.setattr(AISidebar, "focus_decision_flow_viz", spy_focus_flow)
+
+    _find_action(window, "手动选择记录…").trigger()
+    assert len(window_harness.replayers) == 1
+    replayer = window_harness.replayers[-1]
+    spies.reset()
+
+    # Step 1: record_ready renders panels once, but does NOT start flow playback.
+    replayer.record_ready.emit(record)
+    window_harness.app.processEvents()
+
+    assert len(spies.decision_panel_calls) == 1
+    assert focus_flow_calls == 0
+
+    # Step 2: finished triggers forced flow playback (force_play=True) without re-rendering.
+    replayer.finished.emit(record.stage2_decision)
+    window_harness.app.processEvents()
+
+    assert focus_flow_calls == 1
+    assert len(spies.decision_panel_calls) == 1
+    assert len(spies.prepare_calls) == 1
+
+
+def test_standalone_finished_renders_once_and_subsequent_empty_finished_clears_without_replaying_side_effects(
+    window_harness: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Standalone finished(decision) projects & renders once; a later finished({}) clears views without replaying stale side effects."""
+    from pa_agent.gui import order_opportunity, post_order_followup
+
+    window = window_harness.window
+    spies = window_harness.spies
+
+    # Part A: standalone finished(decision) without preceding record_ready projects and renders once.
+    record_standalone = _make_record(decision_stance="balanced", order_type="不下单")
+    _find_button(window, "提交分析").click()
+    worker_a = window_harness.workers[-1]
+    spies.reset()
+
+    worker_a.finished.emit(record_standalone.stage2_decision)
+    window_harness.app.processEvents()
+
+    assert len(spies.prepare_calls) == 1
+    assert len(spies.decision_panel_calls) == 1
+    assert len(spies.future_trend_calls) == 1
+    assert len(spies.decision_tree_calls) == 1
+    assert len(spies.chart_decision_calls) == 1
+    assert len(spies.summary_strip_calls) == 1
+
+    # Part B: completed record_ready -> finished run with order opportunity, followed by finished({}).
+    window_harness.settings.general.alert_on_order_opportunity = True
+    alert_calls: list[dict[str, Any]] = []
+    followup_calls: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(order_opportunity, "play_order_alert_sound", lambda: False)
+    monkeypatch.setattr(
+        order_opportunity,
+        "show_order_opportunity_alert",
+        lambda _parent, decision: alert_calls.append(decision),
+    )
+    monkeypatch.setattr(
+        post_order_followup,
+        "run_post_order_followup",
+        lambda **kwargs: (followup_calls.append(kwargs), TradeRecordResult())[1],
+    )
+
+    order_record = _make_record(decision_stance="aggressive", order_type="限价单")
+    _find_button(window, "提交分析").click()
+    worker_b = window_harness.workers[-1]
+    spies.reset()
+
+    worker_b.record_ready.emit(order_record)
+    worker_b.finished.emit(order_record.stage2_decision)
+    window_harness.app.processEvents()
+
+    assert len(alert_calls) == 1
+
+    # Now emit an empty finished({}) after the run already completed:
+    # must clear views and MUST NOT replay the stale cached projection's alert/followup side effects.
+    spies.reset()
+    worker_b.finished.emit({})
+    window_harness.app.processEvents()
+
+    assert len(alert_calls) == 1
+    assert spies.decision_panel_clear_calls == 1
+    assert spies.chart_clear_overlay_calls == 1
+    assert spies.chart_clear_sr_calls == 1
+    assert spies.future_trend_clear_calls == 1
+    assert spies.decision_tree_clear_calls == 1
+    assert spies.summary_strip_reset_calls == 1
+
+
+def test_error_before_render_in_record_ready_leaves_rendered_flag_false(
+    window_harness: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If an error occurs in record_ready before decision views render, finished does not treat views as rendered."""
+    from pa_agent.gui.prompt_files_panel import PromptFilesPanel
+
+    window = window_harness.window
+    spies = window_harness.spies
+
+    record = _make_record(decision_stance="balanced", order_type="不下单")
+
+    # Fail inside record_ready right before decision views are rendered.
+    monkeypatch.setattr(
+        PromptFilesPanel,
+        "set_latest_run",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom before render")),
+    )
+
+    _find_button(window, "提交分析").click()
+    worker = window_harness.workers[-1]
+    spies.reset()
+
+    worker.record_ready.emit(record)
+    window_harness.app.processEvents()
+
+    # Decision views did not render because record_ready aborted early.
+    assert len(spies.decision_panel_calls) == 0
+
+    # Because rendered flag stayed False, finished(decision) falls back to rendering views cleanly.
+    worker.finished.emit(record.stage2_decision)
+    window_harness.app.processEvents()
+
+    assert len(spies.decision_panel_calls) == 1
+    assert len(spies.future_trend_calls) == 1
+    assert len(spies.decision_tree_calls) == 1
+    assert len(spies.chart_decision_calls) == 1
+
+
+def test_truncation_exception_record_prompts_help_dialog_once_and_deduplicates(
+    window_harness: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Truncation exception record uses presenter's truncation_key to prompt help dialog and deduplicates repeats."""
+    window = window_harness.window
+
+    monkeypatch.setattr(main_window, "show_validation_debug_dialog", lambda *_a, **_k: None)
+
+    shown_infos: list[tuple[str, str]] = []
+
+    def spy_exec(box_self: QMessageBox) -> QMessageBox.StandardButton:
+        shown_infos.append((box_self.text(), box_self.informativeText()))
+        return QMessageBox.StandardButton.Ok
+
+    monkeypatch.setattr(QMessageBox, "exec", spy_exec)
+
+    exc_info = {
+        "stage": "stage2",
+        "type": "validation_error",
+        "category": "a",
+        "message": "思考占满输出额度，正文被截断",
+    }
+    record = _make_record(with_decision=False, exception=exc_info)
+
+    # First run shows the truncation help dialog once.
+    _find_button(window, "提交分析").click()
+    worker1 = window_harness.workers[-1]
+    worker1.record_ready.emit(record)
+    worker1.finished.emit({})
+    window_harness.app.processEvents()
+
+    assert len(shown_infos) == 1
+    assert "被截断" in shown_infos[0][0]
+    assert "思考占满输出额度，正文被截断" in shown_infos[0][1]
+
+    # Second run with the identical truncation message deduplicates the popup.
+    _find_button(window, "提交分析").click()
+    worker2 = window_harness.workers[-1]
+    worker2.record_ready.emit(record)
+    worker2.finished.emit({})
+    window_harness.app.processEvents()
+
+    assert len(shown_infos) == 1
+

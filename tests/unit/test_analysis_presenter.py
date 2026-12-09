@@ -570,4 +570,48 @@ def test_build_exception_debug_bundle_truncates_raw_text_and_handles_stage2_and_
     assert "non_serializable" in bundle
 
 
+def test_detect_truncation_hint_lives_in_provider_errors_and_presenter_has_no_duplicate() -> None:
+    """Truncation keyword classification has a single source of truth in provider_errors."""
+    from pa_agent.ai import provider_errors
+
+    detect = provider_errors.detect_truncation_hint
+
+    assert detect(None) is None
+    assert detect({}) is None
+    assert detect({"message": "普通字段校验失败"}) is None
+
+    for kw in (
+        "被截断",
+        "未闭合对象",
+        "正文 content 为空",
+        "思考占满输出额度",
+        "思考在输出阶段",
+    ):
+        long_msg = f"prefix {kw} " + ("z" * 400)
+        key = detect({"message": long_msg})
+        assert key == long_msg[:300]
+        assert len(key) == 300
+
+    presenter_source = Path(analysis_presenter.__file__).resolve().read_text(encoding="utf-8")
+    assert "_TRUNCATION_KEYWORDS" not in presenter_source
+    assert "思考占满输出额度" not in presenter_source
+
+
+def test_projection_closed_set_typing_for_cache_hits_and_decision_stance() -> None:
+    """StageKey literal types cache_hits and decision_stance normalizes aliases to DecisionStance."""
+    from typing import get_args, get_type_hints
+
+    assert hasattr(analysis_presenter, "StageKey")
+    assert set(get_args(analysis_presenter.StageKey)) == {"stage1", "stage2"}
+
+    hints = get_type_hints(AnalysisResultProjection)
+    assert hints["cache_hits"] == dict[analysis_presenter.StageKey, float]
+
+    # Alias stance in record meta normalizes to canonical DecisionStance
+    record_zh = _make_full_record(decision_stance="激进")
+    proj_zh = project_analysis_result(record_zh)
+    assert proj_zh.decision_stance == "aggressive"
+
+
+
 

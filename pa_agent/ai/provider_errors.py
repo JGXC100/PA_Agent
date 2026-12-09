@@ -31,6 +31,29 @@ def is_provider_quota_exhausted(text: str | None) -> bool:
     return any(marker.lower() in lower for marker in _QUOTA_MARKERS)
 
 
+# ── Output truncation classification ──────────────────────────────────────────
+
+_TRUNCATION_KEYWORDS: tuple[str, ...] = (
+    "被截断",
+    "未闭合对象",
+    "正文 content 为空",
+    "思考占满输出额度",
+    "思考在输出阶段",
+)
+
+
+def detect_truncation_hint(exc_info: Mapping[str, Any] | None) -> str | None:
+    """Return a 300-char diagnostic key when *exc_info* indicates output truncation, else None."""
+    if not isinstance(exc_info, Mapping):
+        return None
+    msg = str(exc_info.get("message") or "")
+    if not msg:
+        return None
+    if any(token in msg for token in _TRUNCATION_KEYWORDS):
+        return msg[:300]
+    return None
+
+
 # ── Call failures ─────────────────────────────────────────────────────────────
 
 CallErrorType = Literal[
