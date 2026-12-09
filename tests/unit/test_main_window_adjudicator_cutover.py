@@ -19,6 +19,7 @@ from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from tests.fixtures.ai_payloads import VALID_STAGE1
 
 _MAIN_WINDOW_PATH = Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "main_window.py"
+_PRESENTER_PATH = Path(__file__).resolve().parents[2] / "pa_agent" / "gui" / "analysis_presenter.py"
 
 
 def test_structured_and_legacy_exception_diagnostics_via_public_seam() -> None:
@@ -89,25 +90,34 @@ def test_app_context_bootstrap_wires_adjudicator_and_two_stage_orchestrator(tmp_
 
 
 def test_main_window_wires_public_adjudicator_seam_without_legacy_validator() -> None:
-    """AST guard: MainWindow consumes public adjudicator seams and drops legacy validator imports."""
-    tree = ast.parse(_MAIN_WINDOW_PATH.read_text(encoding="utf-8"), filename=str(_MAIN_WINDOW_PATH))
+    """AST guard: MainWindow/presenter consume public adjudicator seams and drop legacy validator imports."""
+    mw_tree = ast.parse(_MAIN_WINDOW_PATH.read_text(encoding="utf-8"), filename=str(_MAIN_WINDOW_PATH))
+    presenter_tree = ast.parse(_PRESENTER_PATH.read_text(encoding="utf-8"), filename=str(_PRESENTER_PATH))
 
-    imported_names: set[str] = set()
+    mw_imported_names: set[str] = set()
+    presenter_imported_names: set[str] = set()
     orchestrator_kwarg_sets: list[set[str]] = []
 
-    for node in ast.walk(tree):
+    for node in ast.walk(mw_tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                imported_names.add(alias.name)
+                mw_imported_names.add(alias.name)
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "TwoStageOrchestrator":
                 orchestrator_kwarg_sets.append(
                     {kw.arg for kw in node.keywords if kw.arg is not None}
                 )
 
-    assert "format_exception_diagnostics" in imported_names
-    assert "JsonValidator" not in imported_names
-    assert "format_invalid_fields_summary" not in imported_names
+    for node in ast.walk(presenter_tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                presenter_imported_names.add(alias.name)
+
+    assert "build_exception_debug_bundle" in mw_imported_names
+    assert "format_exception_diagnostics" in presenter_imported_names
+    for imported in (mw_imported_names, presenter_imported_names):
+        assert "JsonValidator" not in imported
+        assert "format_invalid_fields_summary" not in imported
     assert orchestrator_kwarg_sets, "Expected MainWindow to construct TwoStageOrchestrator"
     for kwargs in orchestrator_kwarg_sets:
         assert "adjudicator" in kwargs
