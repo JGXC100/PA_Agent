@@ -4293,7 +4293,6 @@ class MainWindow(QMainWindow):
         """打开 AI 模型设置对话框."""
         from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
         from pa_agent.config.settings import Settings
-        from pa_agent.util.logging import update_api_key
 
         settings: Settings = self._ctx.settings  # type: ignore[assignment]
         if settings is None:
@@ -4303,15 +4302,10 @@ class MainWindow(QMainWindow):
         if focus_api_key:
             dlg.focus_api_key_field()
         if dlg.exec():
-            self._ctx.settings = settings
-            from pa_agent.ai.provider import LLMClient
-
-            self._ctx.client = LLMClient(settings.provider, logger_=logger)
-            if settings is not None:
-                key = getattr(settings.provider, "api_key", "") or ""
-                self._debug_widget._api_key = key
-                self._ai_sidebar.bind_settings(settings)
-                update_api_key(key)
+            self._ctx.apply_settings(settings)
+            key = getattr(settings.provider, "api_key", "") or ""
+            self._debug_widget.set_api_key(key)
+            self._ai_sidebar.bind_settings(settings)
             self._update_ai_mode_label()
             self._refresh_api_key_ui_state()
 
@@ -4339,7 +4333,7 @@ class MainWindow(QMainWindow):
         dlg = GeneralSettingsDialog(settings, parent=self)
         dlg.set_decision_flow_play_handler(self._trigger_decision_flow_playback)
         if dlg.exec():
-            self._ctx.settings = settings
+            self._ctx.apply_settings(settings)
             self._ai_sidebar.bind_settings(settings)
             self._apply_chart_display_settings()
 
