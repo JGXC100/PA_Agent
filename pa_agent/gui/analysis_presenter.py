@@ -4,18 +4,19 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pa_agent.ai.adjudicator import format_exception_diagnostics
 from pa_agent.ai.cycle_enums import (
     format_cycle_with_direction,
     format_trend_label,
 )
+from pa_agent.ai.decision_stance import DecisionStance, normalize_stance
 from pa_agent.ai.prompt_assembler import (
     stage1_prompt_txt_files,
     stage2_prompt_txt_files,
 )
-from pa_agent.ai.provider_errors import format_call_error_dialog
+from pa_agent.ai.provider_errors import detect_truncation_hint, format_call_error_dialog
 from pa_agent.ai.response_extract import reasoning_from_response
 from pa_agent.gui.chart_decision_overlay import enrich_decision_for_chart_overlay
 from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
@@ -23,6 +24,8 @@ from pa_agent.gui.support_resistance import (
     chart_levels_from_stage1_diagnosis,
     nearest_support_resistance_labels,
 )
+
+StageKey = Literal["stage1", "stage2"]
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,7 @@ class AnalysisResultProjection:
     has_decision: bool
     decision_inner: dict[str, Any] | None
     chart_decision: dict[str, Any] | None
-    decision_stance: str | None
+    decision_stance: DecisionStance | None
     order_badge_text: str
     summary_metrics: dict[str, str]
     support_resistance_levels: tuple[Any, ...]
@@ -73,7 +76,7 @@ class AnalysisResultProjection:
     debug_turns: tuple[dict[str, Any], ...]
     prompt_files: PromptFilesProjection
     stream_stage_results: tuple[StreamStageResult, ...]
-    cache_hits: dict[str, float]
+    cache_hits: dict[StageKey, float]
     token_display: dict[str, Any] | None
     exception_dialog: ExceptionDialogProjection | None
 
@@ -234,9 +237,9 @@ def _build_stream_stages_and_cache_hits(
     record: Any,
     stage1_diagnosis: dict[str, Any],
     stage2_full: dict[str, Any] | None,
-) -> tuple[tuple[StreamStageResult, ...], dict[str, float]]:
+) -> tuple[tuple[StreamStageResult, ...], dict[StageKey, float]]:
     stages: list[StreamStageResult] = []
-    cache_hits: dict[str, float] = {}
+    cache_hits: dict[StageKey, float] = {}
 
     s1_raw = getattr(record, "stage1_response", None) or {}
     if stage1_diagnosis:
@@ -290,7 +293,7 @@ def _build_token_display(record: Any, settings: Any) -> dict[str, Any] | None:
     }
 
 
-def _resolve_decision_stance(record: Any, settings: Any) -> str | None:
+def _resolve_decision_stance(record: Any, settings: Any) -> DecisionStance | None:
     meta = getattr(record, "meta", None)
     record_stance = getattr(meta, "decision_stance", None) if meta is not None else None
     if isinstance(record_stance, str):
@@ -305,16 +308,8 @@ def _resolve_decision_stance(record: Any, settings: Any) -> str | None:
     if isinstance(settings_stance, str):
         settings_stance = settings_stance.strip() or None
 
-    return record_stance or settings_stance
-
-
-_TRUNCATION_KEYWORDS: tuple[str, ...] = (
-    "被截断",
-    "未闭合对象",
-    "正文 content 为空",
-    "思考占满输出额度",
-    "思考在输出阶段",
-)
+    raw = record_stance or settings_stance
+    return normalize_stance(raw) if raw is not None else None
 
 
 def build_exception_debug_bundle(
@@ -375,10 +370,8 @@ def _build_exception_dialog(
     record: Any = None,
 ) -> ExceptionDialogProjection:
     msg = str(exc_info.get("message", "") or "")
-    is_truncation_hint = bool(msg) and any(
-        token in msg for token in _TRUNCATION_KEYWORDS
-    )
-    truncation_key = msg[:300] if is_truncation_hint else None
+    truncation_key = detect_truncation_hint(exc_info)
+    is_truncation_hint = truncation_key is not None
 
     call_dialog = format_call_error_dialog(exc_info)
     if call_dialog is not None:

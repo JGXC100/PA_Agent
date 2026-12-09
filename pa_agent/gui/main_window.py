@@ -2809,6 +2809,7 @@ class MainWindow(QMainWindow):
         from PyQt6.QtCore import QTimer
 
         self._analysis_in_progress = False
+        self._record_rendered_for_run = False
         self._update_submit_button_state()
         if self._demo_mode:
             name = Path(self._demo_record_path).name if self._demo_record_path else ""
@@ -3483,7 +3484,30 @@ class MainWindow(QMainWindow):
         if future_trend is not None:
             future_trend.set_prediction(inner)
 
-        self._bind_decision_tree(stage2_full, stage1_diag)
+        bind_fn = getattr(self, "_bind_decision_tree", None)
+        if callable(bind_fn):
+            import inspect
+
+            params = inspect.signature(bind_fn).parameters
+            if "trace_kwargs" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                bind_fn(
+                    stage2_full,
+                    stage1_diag,
+                    trace_kwargs=projection.decision_trace_kwargs,
+                    decision_inner=projection.decision_inner,
+                )
+            else:
+                bind_fn(stage2_full, stage1_diag)
+        else:
+            MainWindow._bind_decision_tree(
+                self,
+                stage2_full,
+                stage1_diag,
+                trace_kwargs=projection.decision_trace_kwargs,
+                decision_inner=projection.decision_inner,
+            )
 
         badge = getattr(self, "_decision_badge", None)
         if badge is not None:
@@ -3501,7 +3525,10 @@ class MainWindow(QMainWindow):
             strip.set_metrics(dict(projection.summary_metrics))
 
     def _trigger_post_decision_side_effects(
-        self, projection: AnalysisResultProjection
+        self,
+        projection: AnalysisResultProjection,
+        *,
+        record: Any = None,
     ) -> None:
         """Run post-completion order alert / followup or demo decision-flow playback."""
         if (
@@ -3514,6 +3541,7 @@ class MainWindow(QMainWindow):
             self._spawn_post_order_followup(
                 projection.decision_inner,
                 projection.stage2_full,
+                record=record,
             )
         elif getattr(self, "_demo_mode", False):
             self._present_decision_flow_playback(force_play=True)
@@ -3530,10 +3558,15 @@ class MainWindow(QMainWindow):
         if not self._ui_is_alive():
             return
 
-        if getattr(self, "_record_rendered_for_run", False):
+        already_rendered = bool(getattr(self, "_record_rendered_for_run", False))
+        self._record_rendered_for_run = False
+        if already_rendered:
             projection = getattr(self, "_last_analysis_projection", None)
             if projection is not None:
-                self._trigger_post_decision_side_effects(projection)
+                self._trigger_post_decision_side_effects(
+                    projection,
+                    record=getattr(self, "_last_analysis_record", None),
+                )
             return
 
         if not decision:
@@ -3556,7 +3589,7 @@ class MainWindow(QMainWindow):
         )
         self._last_analysis_projection = projection
         self._render_decision_views(projection)
-        self._trigger_post_decision_side_effects(projection)
+        self._trigger_post_decision_side_effects(projection, record=None)
 
     def _build_exception_debug_bundle(
         self,
@@ -3598,12 +3631,7 @@ class MainWindow(QMainWindow):
             )
             if detail:
                 summary += f"\n\n摘要：{detail}"
-            dialog_title = title
-            if dialog_title is None:
-                from pa_agent.ai.provider_errors import format_call_error_dialog
-
-                call_dialog = format_call_error_dialog(exc_info or {})
-                dialog_title = call_dialog.title if call_dialog is not None else "分析校验失败"
+            dialog_title = title or headline
             show_validation_debug_dialog(
                 self,
                 title=dialog_title,
@@ -3624,32 +3652,12 @@ class MainWindow(QMainWindow):
 
     def _maybe_show_truncation_help_dialog(
         self,
-        exc_info: dict | None,
-        *,
-        truncation_key: str | None = None,
+        truncation_key: str | None,
     ) -> None:
         """If validation indicates truncation/context shortage, prompt user actions."""
+        if not truncation_key:
+            return
         key = truncation_key
-        if key is None:
-            if not exc_info or not isinstance(exc_info, dict):
-                return
-            msg = str(exc_info.get("message", "") or "")
-            if not msg:
-                return
-            # Heuristic: two_stage.py enriches messages with clear truncation keywords.
-            is_trunc = any(
-                token in msg
-                for token in (
-                    "被截断",
-                    "未闭合对象",
-                    "正文 content 为空",
-                    "思考占满输出额度",
-                    "思考在输出阶段",
-                )
-            )
-            if not is_trunc:
-                return
-            key = msg[:300]
 
         # Prevent repeated popups for the same error message.
         if getattr(self, "_last_truncation_hint_key", None) == key:
@@ -3742,7 +3750,7 @@ class MainWindow(QMainWindow):
         self._last_analysis_record = record
         self._last_stage1_diagnosis = projection.stage1_diagnosis or None
         self._last_analysis_projection = projection
-        self._record_rendered_for_run = True
+        self._record_rendered_for_run = False
 
         # ── Debug tab turns (Stage1, Stage2, optional Exception) ──────────
         debug = getattr(self, "_debug_widget", None)
@@ -3756,10 +3764,7 @@ class MainWindow(QMainWindow):
             self._last_analysis_had_error = True
             exc_info = getattr(record, "exception", None)
             if exc_dialog.is_truncation_hint and exc_dialog.truncation_key:
-                self._maybe_show_truncation_help_dialog(
-                    exc_info,
-                    truncation_key=exc_dialog.truncation_key,
-                )
+                self._maybe_show_truncation_help_dialog(exc_dialog.truncation_key)
             if exc_dialog.status_message:
                 status_bar = getattr(self, "_status_bar", None)
                 if status_bar is not None:
@@ -3790,6 +3795,7 @@ class MainWindow(QMainWindow):
             render_fn(projection)
         else:
             MainWindow._render_decision_views(self, projection)
+        self._record_rendered_for_run = True
 
         # ── AIStreamPanel (stage results, cache hits, free chat, tokens) ──
         panel = getattr(self, "_stream_panel", None)
@@ -3847,19 +3853,25 @@ class MainWindow(QMainWindow):
         self,
         stage2_full: dict,
         stage1_diagnosis: dict | None,
+        *,
+        trace_kwargs: dict[str, Any] | None = None,
+        decision_inner: dict[str, Any] | None = None,
     ) -> None:
         """Push gate + decision traces to the decision tree tab."""
         panel = getattr(self, "_decision_tree_panel", None)
         if panel is None:
             return
-        s1 = stage1_diagnosis or {}
-        trace_kw = dict(
-            gate_trace=s1.get("gate_trace"),
-            decision_trace=stage2_full.get("decision_trace"),
-            terminal=stage2_full.get("terminal"),
-            gate_result=s1.get("gate_result"),
-            gate_shortcircuited=bool(stage2_full.get("gate_shortcircuited")),
-        )
+        if trace_kwargs is not None:
+            trace_kw = dict(trace_kwargs)
+        else:
+            s1 = stage1_diagnosis or {}
+            trace_kw = dict(
+                gate_trace=s1.get("gate_trace"),
+                decision_trace=stage2_full.get("decision_trace"),
+                terminal=stage2_full.get("terminal"),
+                gate_result=s1.get("gate_result"),
+                gate_shortcircuited=bool(stage2_full.get("gate_shortcircuited")),
+            )
         panel.set_trace(**trace_kw)
         flow_viz = getattr(self, "_decision_flow_viz_panel", None)
         has_path = False
@@ -3867,11 +3879,15 @@ class MainWindow(QMainWindow):
             has_path = bool(flow_viz.set_trace(**trace_kw))
             flow_viz.schedule_refit_view(delay_ms=150)
         if has_path and flow_viz is not None:
-            decision_inner = stage2_full.get("decision")
+            inner = (
+                decision_inner
+                if decision_inner is not None
+                else stage2_full.get("decision")
+            )
             skip_flow_viz = (
                 self._order_opportunity_alert_enabled()
-                and isinstance(decision_inner, dict)
-                and self._has_order_opportunity(decision_inner)
+                and isinstance(inner, dict)
+                and self._has_order_opportunity(inner)
             )
             # 演示模式：等 finished 回调后再切「决策树可视化」，与真实流式结束顺序一致
             if getattr(self, "_demo_mode", False):
@@ -3902,17 +3918,18 @@ class MainWindow(QMainWindow):
             confidence_threshold=self._confidence_threshold(),
         )
 
-    def _spawn_post_order_followup(self, inner: dict, decision: dict) -> None:
+    def _spawn_post_order_followup(
+        self,
+        inner: dict,
+        decision: dict,
+        *,
+        record: Any = None,
+    ) -> None:
         """Run trade CSV/chart + notifications off the UI thread (can take seconds)."""
         import threading
 
         settings = getattr(self._ctx, "settings", None)
         projection = getattr(self, "_last_analysis_projection", None)
-        record = (
-            getattr(self, "_last_analysis_record", None)
-            if getattr(self, "_record_rendered_for_run", False)
-            else None
-        )
         record_meta = getattr(record, "meta", None) if record is not None else None
 
         model_name = (
@@ -4005,6 +4022,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self._analysis_in_progress = False
+            self._record_rendered_for_run = False
             self._auto_incremental_pending = False
             self._worker = None
             self._update_submit_button_state()
