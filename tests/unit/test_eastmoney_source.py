@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -18,8 +19,22 @@ from pa_agent.data.eastmoney_client import (
     fetch_stock_order_book,
     fetch_stock_quote,
 )
-from pa_agent.data.eastmoney_quote import OrderBookLevel, StockOrderBook
-from pa_agent.data.eastmoney_source import EastMoneySource
+from pa_agent.data.eastmoney_quote import DepthSource, OrderBookLevel, StockOrderBook
+from pa_agent.data.eastmoney_source import EastMoneySource, reset_quote_cooldown
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+# Saturday (non-trading day) for off-session kline fallback tests
+_WEEKEND_CN = datetime(2026, 3, 7, 12, 0, tzinfo=_CN_TZ)
+# Tuesday 10:30 (live A-share trading session) for intraday quote/circuit-breaker tests
+_TRADING_SESSION_CN = datetime(2026, 3, 3, 10, 30, tzinfo=_CN_TZ)
+
+
+@pytest.fixture(autouse=True)
+def _clean_quote_cooldown() -> Any:
+    """Keep process-wide quote circuit-breaker state isolated across tests."""
+    reset_quote_cooldown()
+    yield
+    reset_quote_cooldown()
 
 
 def _sample_daily_rows(count: int, *, start: datetime = datetime(2026, 1, 2)) -> list[dict[str, Any]]:
@@ -65,7 +80,11 @@ def _sample_minute_rows(
     return rows
 
 
-def _sample_book(code: str = "000001", price: float = 12.34, source: str = "tencent_free") -> StockOrderBook:
+def _sample_book(
+    code: str = "000001",
+    price: float = 12.34,
+    source: DepthSource = "tencent_free",
+) -> StockOrderBook:
     return StockOrderBook(
         code=code,
         name="平安银行",
@@ -140,15 +159,27 @@ def test_fetch_stock_daily_uses_fallback_on_transient_error_and_raises_when_both
     def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise EastMoneyTransientError("connection reset")
 
-    monkeypatch.setattr(em_client, "_get_json_on_hosts", _boom)
     expected = _sample_daily_rows(5)
     monkeypatch.setattr(em_client, "fallback_daily", lambda *_a, **_kw: expected)
-    assert fetch_stock_daily("000001", start_date="20260101", end_date="20260110") == expected
+    assert (
+        fetch_stock_daily(
+            "000001",
+            start_date="20260101",
+            end_date="20260110",
+            fetch_json=_boom,
+        )
+        == expected
+    )
 
     # When fallback also returns empty, the original transient error propagates.
     monkeypatch.setattr(em_client, "fallback_daily", lambda *_a, **_kw: [])
     with pytest.raises(EastMoneyTransientError):
-        fetch_stock_daily("000001", start_date="20260101", end_date="20260110")
+        fetch_stock_daily(
+            "000001",
+            start_date="20260101",
+            end_date="20260110",
+            fetch_json=_boom,
+        )
 
 
 def test_fetch_stock_minute_uses_fallback_on_transient_error(
@@ -157,7 +188,6 @@ def test_fetch_stock_minute_uses_fallback_on_transient_error(
     def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise EastMoneyTransientError("timeout")
 
-    monkeypatch.setattr(em_client, "_get_json_on_hosts", _boom)
     expected = _sample_minute_rows(6)
     monkeypatch.setattr(em_client, "fallback_minute", lambda *_a, **_kw: expected)
 
@@ -166,24 +196,12 @@ def test_fetch_stock_minute_uses_fallback_on_transient_error(
         period="15",
         start_date="2026-03-01 09:30:00",
         end_date="2026-03-03 15:00:00",
+        fetch_json=_boom,
     )
     assert rows == expected
 
 
 # ── EastMoneySource public lifecycle & fallback chains ────────────────────────
-
-
-@pytest.fixture()
-def _isolated_market_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Keep EastMoneySource tests deterministic, off-session, and isolated from cooldown."""
-    now = [10_000.0]
-    monkeypatch.setattr(em_source.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(em_source, "_ashare_trading_day", lambda *_a, **_kw: False)
-    monkeypatch.setattr(em_source, "_ashare_session_open", lambda *_a, **_kw: False)
-    monkeypatch.setattr(em_source, "_ashare_after_close_today", lambda *_a, **_kw: False)
-    monkeypatch.setattr(em_source, "_ashare_head_bar_live", lambda *_a, **_kw: False)
-    monkeypatch.setattr(em_source, "get_kline_adjust", lambda: "qfq")
-    return now
 
 
 def test_eastmoney_source_subscribe_validation_and_disconnect_calls_public_logout(
@@ -206,10 +224,10 @@ def test_eastmoney_source_subscribe_validation_and_disconnect_calls_public_logou
 
 def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
     monkeypatch: pytest.MonkeyPatch,
-    _isolated_market_clock: list[float],
 ) -> None:
-    now = _isolated_market_clock
+    now_mono = [10_000.0]
     calls: list[str] = []
+    monkeypatch.setattr(em_source, "get_kline_adjust", lambda: "qfq")
 
     # 1. Tencent succeeds first -> East Money & Baostock not called
     monkeypatch.setattr(
@@ -228,7 +246,12 @@ def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
         lambda *_a, **_kw: (calls.append("baostock") or []),
     )
 
-    src = EastMoneySource(kline_budget_s=2.0, baostock_budget_s=2.0)
+    src = EastMoneySource(
+        kline_budget_s=2.0,
+        baostock_budget_s=2.0,
+        now_fn=lambda: _WEEKEND_CN,
+        monotonic_fn=lambda: now_mono[0],
+    )
     src.connect()
     src.subscribe("000001", "1d")
     bars = src.latest_snapshot(10)
@@ -242,7 +265,7 @@ def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
     assert calls == ["tencent"]
 
     # 2. Advance past cache TTL; Tencent empty -> falls back to East Money
-    now[0] += 3600.0
+    now_mono[0] += 3600.0
     calls.clear()
     monkeypatch.setattr(em_source, "tencent_period", lambda *_a, **_kw: (calls.append("tencent") or []))
     bars2 = src.latest_snapshot(10)
@@ -250,7 +273,7 @@ def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
     assert calls == ["tencent", "eastmoney"]
 
     # 3. Tencent & East Money empty -> falls back to Baostock
-    now[0] += 3600.0
+    now_mono[0] += 3600.0
     calls.clear()
     monkeypatch.setattr(em_source, "fetch_stock_daily", lambda *_a, **_kw: (calls.append("eastmoney") or []))
     baostock_rows = [
@@ -276,7 +299,7 @@ def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
     assert calls == ["tencent", "eastmoney", "baostock"]
 
     # 4. All three fail -> DataSourceTransientError
-    now[0] += 3600.0
+    now_mono[0] += 3600.0
     monkeypatch.setattr(em_source, "fetch_daily_history_baostock", lambda *_a, **_kw: [])
     with pytest.raises(DataSourceTransientError):
         src.latest_snapshot(10)
@@ -284,13 +307,20 @@ def test_eastmoney_source_daily_chain_tencent_then_eastmoney_then_baostock(
 
 def test_eastmoney_source_4h_resamples_from_60m_minute_rows(
     monkeypatch: pytest.MonkeyPatch,
-    _isolated_market_clock: list[float],
 ) -> None:
-    # 40 hourly bars across 10 days -> resamples cleanly to 4h bars
+    def _unexpected(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Unexpected fallback call when Tencent 60m succeeds")
+
     hourly = _sample_minute_rows(40, start=datetime(2026, 3, 2, 10, 30), step_minutes=60)
     monkeypatch.setattr(em_source, "tencent_minute", lambda *_a, **_kw: hourly)
+    monkeypatch.setattr(em_source, "fetch_stock_minute", _unexpected)
+    monkeypatch.setattr(em_source, "fetch_minute_history_baostock", _unexpected)
 
-    src = EastMoneySource(kline_budget_s=2.0)
+    src = EastMoneySource(
+        kline_budget_s=2.0,
+        now_fn=lambda: _WEEKEND_CN,
+        monotonic_fn=lambda: 1000.0,
+    )
     src.connect()
     src.subscribe("600519", "4h")
     bars = src.latest_snapshot(5)
@@ -301,24 +331,22 @@ def test_eastmoney_source_4h_resamples_from_60m_minute_rows(
 def test_eastmoney_source_quote_timeout_trips_circuit_breaker_to_free_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Jump far ahead in monotonic time so any prior cooldown is expired
-    now = [900_000.0]
-    monkeypatch.setattr(em_source.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(em_source, "_ashare_trading_day", lambda *_a, **_kw: True)
-    monkeypatch.setattr(em_source, "_ashare_session_open", lambda *_a, **_kw: True)
-    monkeypatch.setattr(em_source, "_ashare_after_close_today", lambda *_a, **_kw: False)
-    monkeypatch.setattr(em_source, "_ashare_head_bar_live", lambda *_a, **_kw: True)
+    now_mono = [1_000.0]
     monkeypatch.setattr(em_source, "get_kline_adjust", lambda: "qfq")
 
     release = threading.Event()
+    done = threading.Event()
     em_book_calls = 0
     free_book_calls = 0
 
     def _slow_em_book(_sym: str) -> StockOrderBook | None:
         nonlocal em_book_calls
-        em_book_calls += 1
-        release.wait(timeout=2.0)
-        return None
+        try:
+            em_book_calls += 1
+            release.wait(timeout=2.0)
+            return None
+        finally:
+            done.set()
 
     def _fast_free_book(_sym: str) -> StockOrderBook:
         nonlocal free_book_calls
@@ -329,13 +357,19 @@ def test_eastmoney_source_quote_timeout_trips_circuit_breaker_to_free_fallback(
     monkeypatch.setattr(em_source, "fallback_order_book", _fast_free_book)
     monkeypatch.setattr(em_source, "tencent_period", lambda *_a, **_kw: _sample_daily_rows(20))
 
-    src = EastMoneySource(quote_budget_s=0.05, kline_budget_s=2.0)
+    src = EastMoneySource(
+        quote_budget_s=0.05,
+        kline_budget_s=2.0,
+        now_fn=lambda: _TRADING_SESSION_CN,
+        monotonic_fn=lambda: now_mono[0],
+    )
     src.connect()
     src.subscribe("000001", "1d")
     try:
         bars = src.latest_snapshot(10)
     finally:
         release.set()
+        assert done.wait(timeout=2.0), "Timed-out quote worker thread did not exit cleanly"
 
     assert len(bars) == 10
     # First call timed out East Money once, tripped cooldown, and subsequent

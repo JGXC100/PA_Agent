@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from pa_agent.data.ashare_fallback import (
     fallback_daily,
@@ -356,19 +356,28 @@ def _parse_klines(raw: list[str]) -> list[dict[str, Any]]:
     return rows
 
 
-def _fetch_kline(params: dict[str, Any], *, resilient: bool = False) -> list[dict[str, Any]]:
+def _fetch_kline(
+    params: dict[str, Any],
+    *,
+    resilient: bool = False,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     kw: dict[str, Any] = {}
     if resilient:
         kw = {"max_rounds": 4, "timeout": 30.0}
-    data = _get_json_on_hosts(
-        _KLINE_HOSTS, "/api/qt/stock/kline/get", params, **kw
-    )
+    getter = fetch_json or _get_json_on_hosts
+    data = getter(_KLINE_HOSTS, "/api/qt/stock/kline/get", params, **kw)
     klines = (data.get("data") or {}).get("klines") or []
     return _parse_klines(klines)
 
 
-def _fetch_trends(params: dict[str, Any]) -> list[dict[str, Any]]:
-    data = _get_json_on_hosts(_KLINE_HOSTS, "/api/qt/stock/trends2/get", params)
+def _fetch_trends(
+    params: dict[str, Any],
+    *,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    getter = fetch_json or _get_json_on_hosts
+    data = getter(_KLINE_HOSTS, "/api/qt/stock/trends2/get", params)
     trends = (data.get("data") or {}).get("trends") or []
     return _parse_klines(trends)
 
@@ -426,6 +435,7 @@ def fetch_stock_daily(
     start_date: str,
     end_date: str,
     adjust: str = "qfq",
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     params = _daily_kline_params(
         symbol,
@@ -434,7 +444,7 @@ def fetch_stock_daily(
         end=end_date,
     )
     try:
-        rows = _fetch_kline(params)
+        rows = _fetch_kline(params, fetch_json=fetch_json)
     except EastMoneyTransientError as exc:
         rows = _fallback_daily_rows(symbol, start_date, end_date, adjust)
         if rows:
@@ -484,6 +494,7 @@ def fetch_stock_minute(
     end_date: str,
     adjust: str = "qfq",
     is_index: bool = False,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     adjust_map = {"qfq": "1", "hfq": "2", "": "0", "none": "0"}
     secid = _secid(symbol, is_index=is_index)
@@ -499,7 +510,7 @@ def fetch_stock_minute(
                 "iscr": "0",
                 "secid": secid,
             }
-            rows = _fetch_trends(params)
+            rows = _fetch_trends(params, fetch_json=fetch_json)
         else:
             params = {
                 "fields1": "f1,f2,f3,f4,f5,f6",
@@ -511,7 +522,7 @@ def fetch_stock_minute(
                 "beg": "0",
                 "end": "20500000",
             }
-            rows = _fetch_kline(params)
+            rows = _fetch_kline(params, fetch_json=fetch_json)
     except EastMoneyTransientError as exc:
         logger.info("fetch_stock_minute fallback for %s: %s", symbol, exc)
         return _fallback_minute_rows(symbol, period, start_date, end_date)

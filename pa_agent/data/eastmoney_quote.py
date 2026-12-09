@@ -6,10 +6,11 @@ Pure leaf module with zero internal ``pa_agent`` imports so both
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 FREE_DEPTH_LEVELS = 5
 L2_DEPTH_LEVELS = 10
+DepthSource = Literal["push2_free", "push2_l2", "tencent_free", "zzshare_free"]
 
 # Sell price/volume field pairs: (卖1)..(卖5)
 _ASK_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
@@ -90,7 +91,7 @@ class StockOrderBook:
     bids: list[OrderBookLevel] = field(default_factory=list)
     asks: list[OrderBookLevel] = field(default_factory=list)
     depth_levels: int = FREE_DEPTH_LEVELS
-    depth_source: str = "push2_free"  # push2_free | push2_l2 | tencent_free | zzshare_free
+    depth_source: DepthSource = "push2_free"
 
 
 def _to_float(raw: Any) -> float | None:
@@ -173,6 +174,7 @@ def parse_order_book_payload(
 
     l2_asks = _levels_from_pairs(payload, _L2_ASK_EXTENDED, fltt=flt)
     l2_bids = _levels_from_pairs(payload, _L2_BID_EXTENDED, fltt=flt)
+    source: DepthSource
     if l2_asks or l2_bids:
         asks = asks + l2_asks
         bids = bids + l2_bids

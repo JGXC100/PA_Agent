@@ -4,25 +4,25 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import timedelta
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Any, Callable
 
 from pa_agent.data.ashare_common import (
     apply_session_quote_to_forming_row,
-    ashare_after_close_today as _ashare_after_close_today,
-    ashare_head_bar_live as _ashare_head_bar_live,
-    ashare_session_open as _ashare_session_open,
-    ashare_trading_day as _ashare_trading_day,
+    ashare_after_close_today,
+    ashare_head_bar_live,
+    ashare_session_open,
+    ashare_trading_day,
     bar_trade_date,
-    cn_now as _cn_now,
+    cn_now,
     ensure_today_closed_daily_bar,
     ensure_today_forming_daily_bar,
-    index_symbol_for_api as _index_symbol_for_api,
+    index_symbol_for_api,
     is_index_symbol,
     normalize_ashare_symbol,
-    resample_rows_to_4h as _resample_rows_to_4h,
-    row_time_to_ts_ms as _row_time_to_ts_ms,
-    rows_to_kline_bars as _rows_to_kline_bars,
+    resample_rows_to_4h,
+    row_time_to_ts_ms,
+    rows_to_kline_bars,
 )
 from pa_agent.data.ashare_fallback import (
     TENCENT_MINUTE_MAX_BARS,
@@ -31,7 +31,6 @@ from pa_agent.data.ashare_fallback import (
     tencent_period,
 )
 from pa_agent.data.base import DataSource, DataSourceTransientError, KlineBar
-from pa_agent.data.refresh_policy import snapshot_cache_ttl_s
 from pa_agent.data.eastmoney_baostock import (
     eastmoney_rolling_cap,
     fetch_daily_history_baostock,
@@ -49,7 +48,9 @@ from pa_agent.data.eastmoney_client import (
     fetch_stock_period_recent,
     is_transient_http_error,
 )
+from pa_agent.data.eastmoney_quote import StockOrderBook
 from pa_agent.data.kline_adjust import get_kline_adjust
+from pa_agent.data.refresh_policy import snapshot_cache_ttl_s
 
 logger = logging.getLogger(__name__)
 
@@ -100,19 +101,27 @@ _KLINE_BUDGET_S = 8.0
 _BAOSTOCK_BUDGET_S = 25.0
 
 
-def _quote_cooling_down() -> bool:
-    return time.monotonic() < _quote_down_until
-
-
-def _mark_quote_down(reason: str) -> None:
+def reset_quote_cooldown() -> None:
+    """Clear the process-wide quote circuit-breaker cooldown."""
     global _quote_down_until
-    if not _quote_cooling_down():
+    _quote_down_until = 0.0
+
+
+def _quote_cooling_down(now_mono: float | None = None) -> bool:
+    current = time.monotonic() if now_mono is None else now_mono
+    return current < _quote_down_until
+
+
+def _mark_quote_down(reason: str, now_mono: float | None = None) -> None:
+    global _quote_down_until
+    current = time.monotonic() if now_mono is None else now_mono
+    if not _quote_cooling_down(current):
         logger.info(
             "东方财富盘口接口暂不可用（%s）：%d 秒内改用免费备用源",
             reason,
             int(_QUOTE_COOLDOWN_S),
         )
-    _quote_down_until = time.monotonic() + _QUOTE_COOLDOWN_S
+    _quote_down_until = current + _QUOTE_COOLDOWN_S
 
 
 def _call_within_budget(fn: Any, budget_s: float) -> tuple[bool, Any]:
@@ -136,7 +145,7 @@ def _call_within_budget(fn: Any, budget_s: float) -> tuple[bool, Any]:
     return True, box.get("value")
 
 
-def _free_order_book(symbol: str) -> Any:
+def _free_order_book(symbol: str) -> StockOrderBook | None:
     """免费备用源盘口（腾讯 → zzshare），约 0.2s。"""
     try:
         return fallback_order_book(symbol)
@@ -148,7 +157,7 @@ def _free_order_book(symbol: str) -> Any:
 def _em_rows_to_bars_asc(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in rows:
-        ts = _row_time_to_ts_ms(row["time"])
+        ts = row_time_to_ts_ms(row["time"])
         out.append(
             {
                 "ts_open": ts,
@@ -173,6 +182,8 @@ class EastMoneySource(DataSource):
         quote_budget_s: float = _QUOTE_BUDGET_S,
         kline_budget_s: float = _KLINE_BUDGET_S,
         baostock_budget_s: float = _BAOSTOCK_BUDGET_S,
+        now_fn: Callable[[], datetime] = cn_now,
+        monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._symbol: str = ""
         self._timeframe: str = ""
@@ -183,6 +194,8 @@ class EastMoneySource(DataSource):
         self._quote_budget_s: float = quote_budget_s
         self._kline_budget_s: float = kline_budget_s
         self._baostock_budget_s: float = baostock_budget_s
+        self._now_fn: Callable[[], datetime] = now_fn
+        self._monotonic_fn: Callable[[], float] = monotonic_fn
 
     def connect(self) -> None:
         self._connected = True
@@ -232,29 +245,31 @@ class EastMoneySource(DataSource):
         self._snap_cache_n = 0
         logger.info("EastMoneySource unsubscribed")
 
-    def _order_book(self) -> Any:
+    def _order_book(self) -> StockOrderBook | None:
         """盘口（五档）：东方财富优先；超预算/熔断时改用免费备用源。"""
-        if _quote_cooling_down():
+        now_mono = self._monotonic_fn()
+        if _quote_cooling_down(now_mono):
             return _free_order_book(self._symbol)
         ok, book = _call_within_budget(
             lambda: fetch_stock_order_book(self._symbol), self._quote_budget_s
         )
         if not ok:
-            _mark_quote_down("盘口超时")
+            _mark_quote_down("盘口超时", self._monotonic_fn())
             return _free_order_book(self._symbol)
         return book
 
     def _spot_price(self) -> float | None:
         """最新价：东方财富优先；超预算/熔断时用免费备用源盘口价。"""
-        if not _quote_cooling_down():
+        now_mono = self._monotonic_fn()
+        if not _quote_cooling_down(now_mono):
             ok, price = _call_within_budget(
                 lambda: fetch_spot_price(self._symbol), self._quote_budget_s
             )
             if ok:
                 return price
-            _mark_quote_down("现价超时")
+            _mark_quote_down("现价超时", self._monotonic_fn())
         book = _free_order_book(self._symbol)
-        if book is not None and getattr(book, "price", 0) and book.price > 0:
+        if book is not None and book.price > 0:
             return float(book.price)
         return None
 
@@ -264,12 +279,12 @@ class EastMoneySource(DataSource):
         if not self._symbol or not self._timeframe:
             raise DataSourceTransientError("东方财富未订阅品种/周期")
 
-        now = time.monotonic()
+        now_mono = self._monotonic_fn()
         cache_ttl = snapshot_cache_ttl_s(self._timeframe)
         if (
             self._snap_cache_bars
             and self._snap_cache_n == n
-            and now - self._snap_cache_ts < cache_ttl
+            and now_mono - self._snap_cache_ts < cache_ttl
         ):
             return list(self._snap_cache_bars)
 
@@ -293,7 +308,8 @@ class EastMoneySource(DataSource):
                 f"东方财富未返回数据: {self._symbol} {self._timeframe}"
             )
 
-        if self._timeframe == "1d" and _ashare_trading_day():
+        now_cn = self._now_fn()
+        if self._timeframe == "1d" and ashare_trading_day(now_cn):
             book = None
             if not is_index_symbol(self._symbol):
                 book = self._order_book()
@@ -311,23 +327,24 @@ class EastMoneySource(DataSource):
                 session_low=float(book.low) if book else 0.0,
                 session_volume_lots=float(book.volume) if book else 0.0,
                 session_amount=float(book.amount) if book else 0.0,
+                now=now_cn,
             )
-        if self._timeframe == "1d" and _ashare_trading_day():
-            self._apply_spot_to_forming(rows_asc)
-        elif _ashare_session_open():
-            self._apply_spot_to_forming(rows_asc)
+        if self._timeframe == "1d" and ashare_trading_day(now_cn):
+            self._apply_spot_to_forming(rows_asc, now_cn=now_cn)
+        elif ashare_session_open(now_cn):
+            self._apply_spot_to_forming(rows_asc, now_cn=now_cn)
 
         # 收盘后（15:00之后）若数据源未返回当天日线，用盘口数据补一根已收盘K线
-        if self._timeframe == "1d" and _ashare_after_close_today():
-            self._ensure_today_closed_bar(rows_asc)
+        if self._timeframe == "1d" and ashare_after_close_today(now_cn):
+            self._ensure_today_closed_bar(rows_asc, now_cn=now_cn)
 
         rows_newest = list(reversed(rows_asc[-fetch_n:]))
         for i, row in enumerate(rows_newest):
-            row["closed"] = not (i == 0 and _ashare_head_bar_live(self._timeframe))
+            row["closed"] = not (i == 0 and ashare_head_bar_live(self._timeframe, now_cn))
 
-        bars = _rows_to_kline_bars(rows_newest, n)
+        bars = rows_to_kline_bars(rows_newest, n)
         self._snap_cache_n = n
-        self._snap_cache_ts = time.monotonic()
+        self._snap_cache_ts = self._monotonic_fn()
         self._snap_cache_bars = list(bars)
         return bars
 
@@ -345,7 +362,7 @@ class EastMoneySource(DataSource):
         if timeframe == "4h":
             rows_60 = self._minute_rows(symbol, timeframe, "60", n * 4 + 8)
             if rows_60:
-                return _resample_rows_to_4h(rows_60)[-n:]
+                return resample_rows_to_4h(rows_60)[-n:]
             return []
         period = _TF_MINUTE_PERIOD.get(timeframe)
         if period:
@@ -395,7 +412,7 @@ class EastMoneySource(DataSource):
     def _try_eastmoney_minute(
         self, symbol: str, period: str, want: int
     ) -> list[dict[str, Any]]:
-        end_dt = _cn_now()
+        end_dt = self._now_fn()
         days = max(30, (want // 4) + 15)
         start_dt = end_dt - timedelta(days=days)
         code = normalize_ashare_symbol(symbol)
@@ -403,7 +420,7 @@ class EastMoneySource(DataSource):
         adjust = get_kline_adjust()
         ok, raw = _call_within_budget(
             lambda: fetch_stock_minute(
-                _index_symbol_for_api(symbol) if idx else code,
+                index_symbol_for_api(symbol) if idx else code,
                 period=period,
                 start_date=start_dt.strftime("%Y-%m-%d 09:30:00"),
                 end_date=end_dt.strftime("%Y-%m-%d 15:00:00"),
@@ -477,12 +494,13 @@ class EastMoneySource(DataSource):
     def _try_eastmoney_daily(
         self, symbol: str, timeframe: str, want: int, adjust: str
     ) -> list[dict[str, Any]]:
-        end = _cn_now().strftime("%Y%m%d")
+        now_cn = self._now_fn()
+        end = now_cn.strftime("%Y%m%d")
         cal_days = min(max(int(want * 1.45) + 25, 75), 3000)
-        start = (_cn_now() - timedelta(days=cal_days)).strftime("%Y%m%d")
+        start = (now_cn - timedelta(days=cal_days)).strftime("%Y%m%d")
 
         if is_index_symbol(symbol):
-            idx = _index_symbol_for_api(symbol)
+            idx = index_symbol_for_api(symbol)
             ok, raw = _call_within_budget(
                 lambda: fetch_index_daily(idx, start_date=start, end_date=end),
                 self._kline_budget_s,
@@ -525,14 +543,20 @@ class EastMoneySource(DataSource):
             return []
         return list(rows or [])
 
-    def _apply_spot_to_forming(self, rows_asc: list[dict[str, Any]]) -> None:
+    def _apply_spot_to_forming(
+        self,
+        rows_asc: list[dict[str, Any]],
+        *,
+        now_cn: datetime | None = None,
+    ) -> None:
         if not rows_asc:
             return
+        current = self._now_fn() if now_cn is None else now_cn
         daily = self._timeframe == "1d"
         if daily:
-            if not _ashare_trading_day():
+            if not ashare_trading_day(current):
                 return
-        elif not _ashare_session_open():
+        elif not ashare_session_open(current):
             return
         last = rows_asc[-1]
 
@@ -564,7 +588,12 @@ class EastMoneySource(DataSource):
             return
         apply_session_quote_to_forming_row(last, price=price, daily=False)
 
-    def _ensure_today_closed_bar(self, rows_asc: list[dict[str, Any]]) -> None:
+    def _ensure_today_closed_bar(
+        self,
+        rows_asc: list[dict[str, Any]],
+        *,
+        now_cn: datetime | None = None,
+    ) -> None:
         """收盘后若数据源（Baostock等）未包含当日日线，从东方财富盘口补一根已收盘K线。
 
         Baostock 数据通常在收盘后有数小时延迟，导致 15:00-18:00 之间
@@ -573,7 +602,8 @@ class EastMoneySource(DataSource):
         """
         if not rows_asc:
             return
-        today = _cn_now().date()
+        current = self._now_fn() if now_cn is None else now_cn
+        today = current.date()
         # 如果最后一根 bar 已经是今天的，无需补充
         if bar_trade_date(int(rows_asc[-1]["ts_open"])) >= today:
             return
@@ -593,6 +623,7 @@ class EastMoneySource(DataSource):
                 session_close=float(book.price),
                 session_volume_lots=float(book.volume) if book.volume else 0.0,
                 session_amount=float(book.amount) if book.amount else 0.0,
+                now=current,
             )
             return
 
@@ -603,4 +634,5 @@ class EastMoneySource(DataSource):
                 rows_asc,
                 symbol=self._symbol,
                 session_close=float(spot),
+                now=current,
             )
