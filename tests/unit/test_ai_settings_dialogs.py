@@ -70,43 +70,6 @@ def test_ai_model_settings_dialog_save_persists_single_config(qapp, monkeypatch,
     assert loaded.provider.api_key == "sk-primary"
 
 
-def test_settings_dialog_has_no_backup_key_input(qapp):
-    from pa_agent.gui.settings_dialog import SettingsDialog
-
-    s = Settings()
-    s.provider.base_url = SENSENOVA_URL
-    dlg = SettingsDialog(s)
-    try:
-        assert not _has_backup_key_widget(dlg)
-    finally:
-        dlg.close()
-
-
-def test_settings_dialog_save_persists_single_config(qapp, monkeypatch, tmp_path):
-    import pa_agent.gui.settings_dialog as mod
-
-    path = tmp_path / "settings.json"
-    monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", path)
-    s = Settings()
-    s.provider.model = "deepseek-v4-flash"
-    s.provider.base_url = SENSENOVA_URL
-    s.provider.api_key = "sk-primary"
-
-    dlg = mod.SettingsDialog(s)
-    try:
-        _click_save(dlg)
-    finally:
-        dlg.close()
-
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    assert "fallbacks" not in raw["provider"]
-    assert "backup_glm_api_key" not in raw["provider"]
-    loaded = load_settings(path)
-    assert loaded.provider.model == "deepseek-v4-flash"
-    assert loaded.provider.base_url == SENSENOVA_URL
-    assert loaded.provider.api_key == "sk-primary"
-
-
 def test_validate_provider_fields_shared_helper():
     from pa_agent.config.settings import validate_provider_fields
 
@@ -125,31 +88,31 @@ def test_validate_provider_fields_shared_helper():
     assert "MiMo" in invalid
 
 
-def test_both_dialogs_reject_invalid_base_url_with_same_shared_hint(qapp, monkeypatch, tmp_path):
+def test_ai_model_settings_dialog_rejects_invalid_base_url_with_shared_hint(
+    qapp, monkeypatch, tmp_path
+):
     from PyQt6.QtWidgets import QMessageBox
 
     import pa_agent.gui.ai_model_settings_dialog as ai_mod
-    import pa_agent.gui.settings_dialog as cfg_mod
+    from pa_agent.config.settings import validate_provider_fields
 
     path = tmp_path / "settings.json"
     monkeypatch.setattr(ai_mod, "SETTINGS_JSON_PATH", path)
-    monkeypatch.setattr(cfg_mod, "SETTINGS_JSON_PATH", path)
 
     warnings: list[str] = []
     monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, msg: warnings.append(msg))
 
-    for dialog_cls in (ai_mod.AIModelSettingsDialog, cfg_mod.SettingsDialog):
-        s = Settings()
-        s.provider.model = "deepseek-chat"
-        s.provider.base_url = "not-a-url"
-        dlg = dialog_cls(s)
-        try:
-            _click_save(dlg)
-        finally:
-            dlg.close()
+    s = Settings()
+    s.provider.model = "deepseek-chat"
+    s.provider.base_url = "not-a-url"
+    dlg = ai_mod.AIModelSettingsDialog(s)
+    try:
+        _click_save(dlg)
+    finally:
+        dlg.close()
 
-    assert len(warnings) == 2
-    assert warnings[0] == warnings[1]
+    expected = validate_provider_fields("deepseek-chat", "not-a-url")
+    assert warnings == [expected]
     assert "MiMo" in warnings[0]
     assert not path.exists()
 

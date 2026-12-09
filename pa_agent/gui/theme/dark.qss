@@ -228,11 +228,6 @@ QLabel#stageHeader {
     color: #38bdf8;
 }
 
-QFrame#aiTurnCard {
-    background-color: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 6px;
-}
 QFrame#reasoningFrame {
     background-color: #1c2128;
     border-left: 3px solid #2dd4bf;

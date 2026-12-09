@@ -145,7 +145,7 @@ def test_ai_stream_panel_bind_none_clears_mode_label(qapp) -> None:
     panel.close()
 
 
-def _parse_gui_module(rel_path: str) -> ast.Module:
+def _parse_module(rel_path: str) -> ast.Module:
     src = (_REPO_ROOT / rel_path).read_text(encoding="utf-8-sig")
     return ast.parse(src, filename=rel_path)
 
@@ -179,14 +179,16 @@ def _status_label_styles_called_in(tree: ast.Module) -> set[str]:
 
 def test_gui_views_delegate_status_labels_and_provider_symbols_to_public_seam() -> None:
     """MainWindow and AIStreamPanel wire directly to pa_agent.ai.provider public symbols."""
-    main_tree = _parse_gui_module("pa_agent/gui/main_window.py")
+    main_tree = _parse_module("pa_agent/gui/main_window.py")
     main_imports = _provider_imports_in(main_tree)
-    assert {"format_provider_status_label", "LLMClient", "CancelledError"}.issubset(
-        main_imports
-    )
+    assert {"format_provider_status_label", "CancelledError"}.issubset(main_imports)
+    assert "LLMClient" not in main_imports
     assert "toolbar" in _status_label_styles_called_in(main_tree)
 
-    stream_tree = _parse_gui_module("pa_agent/gui/ai_stream_window.py")
+    app_ctx_tree = _parse_module("pa_agent/app_context.py")
+    assert "LLMClient" in _provider_imports_in(app_ctx_tree)
+
+    stream_tree = _parse_module("pa_agent/gui/ai_stream_window.py")
     assert "format_provider_status_label" in _provider_imports_in(stream_tree)
     assert "panel" in _status_label_styles_called_in(stream_tree)
 

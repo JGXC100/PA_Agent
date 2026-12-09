@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtWidgets import (
@@ -16,7 +16,9 @@ from PyQt6.QtWidgets import (
 )
 
 from pa_agent.ai.provider import LLMClient
+from pa_agent.app_context import AppContext
 from pa_agent.config.settings import Settings, load_settings
+from pa_agent.data.kline_adjust import get_kline_adjust, set_kline_adjust
 
 _FORBIDDEN_WORDS = ("qclaw", "workbuddy", "trae", "qoder", "openclaw")
 
@@ -48,64 +50,52 @@ def _all_widget_text(dlg: QDialog) -> str:
     return "\n".join(parts).lower()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
-def test_settings_dialog_contains_no_local_connector_ui_or_hints(qapp, dialog_kind: str) -> None:
+def test_ai_model_settings_dialog_contains_no_local_connector_ui_or_hints(qapp) -> None:
+    from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
+
     s = Settings()
-    if dialog_kind == "ai_model":
-        from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
-
-        dlg: QDialog = AIModelSettingsDialog(s)
-    else:
-        from pa_agent.gui.settings_dialog import SettingsDialog
-
-        dlg = SettingsDialog(s)
-
-    text = _all_widget_text(dlg)
-    for word in _FORBIDDEN_WORDS:
-        assert word not in text
-    dlg.close()
+    dlg = AIModelSettingsDialog(s)
+    try:
+        text = _all_widget_text(dlg)
+        for word in _FORBIDDEN_WORDS:
+            assert word not in text
+    finally:
+        dlg.close()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
 @pytest.mark.parametrize("model", ["openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc"])
-def test_settings_dialog_saves_legacy_openclaw_model_verbatim(
+def test_ai_model_settings_dialog_saves_legacy_openclaw_model_verbatim(
     qapp,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    dialog_kind: str,
     model: str,
 ) -> None:
     """Legacy openclaw* model names with a valid base_url save verbatim without invoking connectors."""
+    import pa_agent.gui.ai_model_settings_dialog as mod
+
     settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
     s = Settings()
     s.provider.model = model
     s.provider.base_url = "https://api.example.com/v1"
     s.provider.api_key = "sk-verbatim"
 
-    if dialog_kind == "ai_model":
-        import pa_agent.gui.ai_model_settings_dialog as mod
+    dlg = mod.AIModelSettingsDialog(s)
+    try:
+        with patch.object(QMessageBox, "warning") as mock_warn:
+            _click_save(dlg)
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg: QDialog = mod.AIModelSettingsDialog(s)
-    else:
-        import pa_agent.gui.settings_dialog as mod
+        mock_warn.assert_not_called()
+        assert dlg.result() == QDialog.DialogCode.Accepted
+    finally:
+        dlg.close()
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg = mod.SettingsDialog(s)
-
-    with patch.object(QMessageBox, "warning") as mock_warn:
-        _click_save(dlg)
-
-    mock_warn.assert_not_called()
-    assert dlg.result() == QDialog.DialogCode.Accepted
     loaded = load_settings(settings_path)
     assert loaded.provider.model == model
     assert loaded.provider.base_url == "https://api.example.com/v1"
     assert loaded.provider.api_key == "sk-verbatim"
-    dlg.close()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
 @pytest.mark.parametrize(
     ("model", "base_url"),
     [
@@ -116,65 +106,82 @@ def test_settings_dialog_saves_legacy_openclaw_model_verbatim(
         ("https://api.deepseek.com", "deepseek-reasoner"),
     ],
 )
-def test_settings_dialog_validation_warnings_never_mention_local_tools(
+def test_ai_model_settings_dialog_validation_warnings_never_mention_local_tools(
     qapp,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    dialog_kind: str,
     model: str,
     base_url: str,
 ) -> None:
     """Missing or invalid Base URL always triggers a generic warning with no local-tool hints."""
+    import pa_agent.gui.ai_model_settings_dialog as mod
+
     settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
     s = Settings()
     s.provider.model = model
     s.provider.base_url = base_url
     s.provider.api_key = "sk-test"
 
-    if dialog_kind == "ai_model":
-        import pa_agent.gui.ai_model_settings_dialog as mod
+    dlg = mod.AIModelSettingsDialog(s)
+    try:
+        with patch.object(QMessageBox, "warning") as mock_warn:
+            _click_save(dlg)
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg: QDialog = mod.AIModelSettingsDialog(s)
-    else:
-        import pa_agent.gui.settings_dialog as mod
-
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg = mod.SettingsDialog(s)
-
-    with patch.object(QMessageBox, "warning") as mock_warn:
-        _click_save(dlg)
-
-    mock_warn.assert_called_once()
-    title = str(mock_warn.call_args.args[1]).lower()
-    body = str(mock_warn.call_args.args[2]).lower()
-    for word in _FORBIDDEN_WORDS:
-        assert word not in title
-        assert word not in body
-    assert not settings_path.exists()
-    dlg.close()
+        mock_warn.assert_called_once()
+        title = str(mock_warn.call_args.args[1]).lower()
+        body = str(mock_warn.call_args.args[2]).lower()
+        for word in _FORBIDDEN_WORDS:
+            assert word not in title
+            assert word not in body
+        assert not settings_path.exists()
+    finally:
+        dlg.close()
 
 
 def test_main_window_rebuilds_llm_client_after_ai_settings_save(qapp) -> None:
-    """Saving AI settings in MainWindow rebuilds ctx.client as LLMClient even for openclaw_twc."""
+    """Saving AI settings via MainWindow rebuilds ctx.client as an openai_compat LLMClient without local connectors."""
     from pa_agent.gui.main_window import MainWindow
 
-    settings = Settings()
-    settings.provider.model = "openclaw_twc"
-    settings.provider.base_url = "https://api.example.com/v1"
-    settings.provider.api_key = "sk-new-key"
+    prev_adjust = get_kline_adjust()
+    initial_settings = Settings()
+    initial_settings.provider.model = "deepseek-reasoner"
+    initial_settings.provider.base_url = "https://api.deepseek.com/v1"
+    initial_settings.provider.api_key = ""
 
-    fake_win = MagicMock()
-    fake_win._ctx = MagicMock()
-    fake_win._ctx.settings = settings
-    fake_win._ctx.client = None
+    initial_client = LLMClient(initial_settings.provider)
+    ctx = AppContext(settings=initial_settings, client=initial_client)
 
-    with (
-        patch("pa_agent.gui.ai_model_settings_dialog.AIModelSettingsDialog") as mock_dlg_cls,
-        patch("pa_agent.util.logging.update_api_key"),
-    ):
-        mock_dlg_cls.return_value.exec.return_value = QDialog.DialogCode.Accepted
-        MainWindow._open_ai_model_settings_dialog(fake_win)
+    class _AcceptedAIDialog:
+        def __init__(self, settings: Settings, parent=None) -> None:
+            self._target_settings = settings
 
-    assert type(fake_win._ctx.client) is LLMClient
-    assert fake_win._ctx.client._settings is settings.provider
+        def focus_api_key_field(self) -> None:
+            pass
+
+        def exec(self) -> int:
+            self._target_settings.provider.model = "openclaw_twc"
+            self._target_settings.provider.base_url = "https://api.example.com/v1"
+            self._target_settings.provider.api_key = "sk-new-live-secret-987654"
+            return int(QDialog.DialogCode.Accepted)
+
+    window = MainWindow(ctx)
+    try:
+        ai_model_action = next(
+            (a for a in window.menuBar().actions() if a.text() == "AI 模型设置"),
+            None,
+        )
+        assert ai_model_action is not None
+
+        with patch(
+            "pa_agent.gui.ai_model_settings_dialog.AIModelSettingsDialog",
+            _AcceptedAIDialog,
+        ):
+            ai_model_action.trigger()
+
+        assert type(ctx.client) is LLMClient
+        assert ctx.client is not initial_client
+        assert ctx.client.profile.provider_id == "openai_compat"
+    finally:
+        window.close()
+        set_kline_adjust(prev_adjust)

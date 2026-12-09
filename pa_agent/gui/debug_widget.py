@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-from pathlib import Path
-from typing import TYPE_CHECKING, Optional
 
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -156,6 +154,13 @@ class DebugWidget(QWidget):
         return row
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    def set_api_key(self, api_key: str) -> None:
+        """Update the plaintext API key masked in displayed turns and bundles."""
+        self._api_key = api_key or ""
+        row = self._current_row()
+        if 0 <= row < len(self._turns):
+            self._on_turn_selected(row)
 
     def add_turn(self, turn_data: dict) -> None:
         """Append a turn to the list.
@@ -346,7 +351,7 @@ class DebugWidget(QWidget):
             RECORDS_PENDING_DIR.mkdir(parents=True, exist_ok=True)
             out_path = RECORDS_PENDING_DIR / filename
             out_path.write_text(
-                json.dumps(turn, ensure_ascii=False, indent=2),
+                self._mask(json.dumps(turn, ensure_ascii=False, indent=2)),
                 encoding="utf-8",
             )
             logger.info("Debug turn exported to %s", out_path)
