@@ -216,16 +216,18 @@ def test_stage2_plain_text_is_category_d_not_stub():
     assert result.category == "d"
 
 
-def test_no_order_with_non_null_price_is_category_c():
-    """不下单 with non-null entry_price is classified as category c.
-
-    **Validates: Requirements PR7.1 / PR3.1**
-    """
+def test_no_order_with_non_null_price_is_normalized_to_null():
+    """不下单 with stray entry_price is normalized cleanly to null prices (no wasted retry)."""
     obj = _valid_stage2()
-    obj["decision"]["entry_price"] = 2650.0  # must be null for 不下单
+    obj["decision"]["entry_price"] = 2650.0  # stray price for 不下单
     result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
-    assert isinstance(result, StageRejected)
-    assert result.category == "c"
+    assert isinstance(result, StageAccepted)
+    decision = result.payload["decision"]
+    assert decision["order_type"] == "不下单"
+    assert decision["entry_price"] is None
+    assert decision["stop_loss_price"] is None
+    assert decision["take_profit_price"] is None
+    assert decision["take_profit_price_2"] is None
 
 
 def test_markdown_fenced_json_is_accepted():
@@ -235,13 +237,16 @@ def test_markdown_fenced_json_is_accepted():
     assert isinstance(result, StageAccepted)
 
 
-def test_truncated_stage1_after_bar_by_bar_summary_fails_by_default():
-    """Strict mode does not inject stub gate_trace on truncation."""
+def test_truncated_stage1_after_bar_by_bar_summary_fails_when_repair_disabled():
+    """Strict mode (disable_truncation_repair=True) rejects truncated Stage 1 as category a."""
+    strict_adjudicator = StageAdjudicator(
+        ValidationSettings(disable_truncation_repair=True)
+    )
     obj = _valid_stage1()
     del obj["gate_trace"]
     del obj["gate_result"]
     truncated = json.dumps(obj, ensure_ascii=False)[:-1] + ","
-    result = adjudicator.adjudicate(truncated, Stage1Request())
+    result = strict_adjudicator.adjudicate(truncated, Stage1Request())
     assert isinstance(result, StageRejected)
     assert result.category == "a"
 

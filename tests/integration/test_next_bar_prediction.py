@@ -13,6 +13,7 @@ import pytest
 
 from tests.fixtures.adjudicators import schema_test_adjudicator
 from pa_agent.ai.router import route_strategy_files
+from pa_agent.config.settings import GeneralSettings, Settings
 from pa_agent.orchestrator.two_stage import TwoStageOrchestrator
 from pa_agent.util.threading import CancelToken
 
@@ -79,10 +80,14 @@ def exp_reader():
 # ?? Tests ????????????????????????????????????????????????????????????????????
 
 
+def _settings_with_next_bar_enabled() -> Settings:
+    return Settings(general=GeneralSettings(enable_next_bar_prediction=True))
+
+
 def test_orchestrator_passes_through_prediction(
     frame, pending_writer, assembler, exp_reader
 ):
-    """AI returns prediction ? record.stage2_decision contains it (R1.1)."""
+    """When enable_next_bar_prediction=True, record.stage2_decision preserves prediction."""
     client = MagicMock()
     stage2_with_pred = _make_stage2_with_prediction(_PREDICTION_BULLISH)
     client.stream_chat.side_effect = [
@@ -98,6 +103,7 @@ def test_orchestrator_passes_through_prediction(
         adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
+        settings=_settings_with_next_bar_enabled(),
     )
 
     record = orchestrator.submit(
@@ -110,6 +116,33 @@ def test_orchestrator_passes_through_prediction(
     assert isinstance(pred, dict), f"Expected dict, got {type(pred)}"
     assert pred["direction"] == "bullish"
     assert pred["probabilities"]["bullish"] == 60
+
+
+def test_orchestrator_strips_prediction_when_feature_disabled_by_default(
+    frame, pending_writer, assembler, exp_reader
+):
+    """Default enable_next_bar_prediction=False strips unsolicited next_bar_prediction."""
+    client = MagicMock()
+    client.stream_chat.side_effect = [
+        make_reply(VALID_STAGE1),
+        make_reply(_make_stage2_with_prediction(_PREDICTION_BULLISH)),
+    ]
+
+    orchestrator = TwoStageOrchestrator(
+        client=client,
+        assembler=assembler,
+        router=route_strategy_files,
+        adjudicator=schema_test_adjudicator(),
+        pending_writer=pending_writer,
+        exp_reader=exp_reader,
+    )
+
+    record = orchestrator.submit(
+        frame=frame,
+        cancel_token=CancelToken(),
+        on_event=lambda e: None,
+    )
+    assert "next_bar_prediction" not in record.stage2_decision
 
 
 def test_orchestrator_calls_client_twice_max(
@@ -205,7 +238,7 @@ def test_log_emits_prediction_line(
 def test_save_full_round_trip(
     frame, pending_writer, assembler, exp_reader
 ):
-    """Write ? reload ? prediction fields preserved (R9.4)."""
+    """When enabled, saved record preserves next_bar_prediction fields (R9.4)."""
     client = MagicMock()
     client.stream_chat.side_effect = [
         make_reply(VALID_STAGE1),
@@ -220,6 +253,7 @@ def test_save_full_round_trip(
         adjudicator=adjudicator,
         pending_writer=pending_writer,
         exp_reader=exp_reader,
+        settings=_settings_with_next_bar_enabled(),
     )
 
     orchestrator.submit(frame=frame, cancel_token=CancelToken(), on_event=lambda e: None)

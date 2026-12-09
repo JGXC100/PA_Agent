@@ -127,19 +127,21 @@ def test_no_order_all_null_accepted():
     )
 )
 @h_settings(max_examples=100)
-def test_no_order_with_non_null_price_rejected(price_val) -> None:
-    """不下单 with any non-null price field is rejected as category c.
-
-    **Validates: Requirements PR3.1**
-    """
+def test_no_order_with_non_null_price_sanitized_to_null(price_val) -> None:
+    """不下单 with any stray non-null price field is normalized so all output prices are None."""
     for field in _PRICE_FIELDS:
         decision = _base_decision(order_type="不下单", **{field: price_val})
         obj = _base_stage2(decision)
         result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
-        assert isinstance(result, StageRejected), (
-            f"Expected StageRejected for {field}={price_val!r}, got StageAccepted"
+        assert isinstance(result, StageAccepted), (
+            f"Expected StageAccepted with nullified prices for {field}={price_val!r}, got {result}"
         )
-        assert result.category == "c", f"Expected category c, got {result.category!r}"
+        out_decision = result.payload["decision"]
+        assert out_decision["order_type"] == "不下单"
+        for pfield in _PRICE_FIELDS:
+            assert out_decision[pfield] is None, (
+                f"Expected {pfield} to be None for 不下单, got {out_decision[pfield]!r}"
+            )
 
 
 # ── 有下单 side ────────────────────────────────────────────────────────────────
@@ -173,7 +175,8 @@ def test_with_order_all_fields_present_accepted(order_type: str) -> None:
     assert isinstance(result, StageAccepted), f"Expected StageAccepted for {order_type}, got {result}"
 
 
-def test_breakout_order_requires_extreme_basis() -> None:
+def test_breakout_order_without_extreme_basis_coerced_to_limit() -> None:
+    """Breakout order missing entry_basis_bar/extreme is coerced to 限价单."""
     decision = _base_decision(
         order_type="突破单",
         order_direction="做多",
@@ -185,9 +188,9 @@ def test_breakout_order_requires_extreme_basis() -> None:
     )
     obj = _base_stage2(decision)
     result = adjudicator.adjudicate(json.dumps(obj), Stage2Request())
-    assert isinstance(result, StageRejected)
-    assert result.category == "c"
-    assert "entry_basis_bar" in result.to_record_exception()["missing_fields"]
+    assert isinstance(result, StageAccepted)
+    assert result.payload["decision"]["order_type"] == "限价单"
+    assert "coerced_breakout_without_basis_to_limit" in result.repairs
 
 
 def test_breakout_order_direction_extreme_mismatch_auto_corrected() -> None:
