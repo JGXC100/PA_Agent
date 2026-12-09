@@ -1,4 +1,4 @@
-"""Tests for ConversationWidget token indicator thresholds.
+"""Tests for AIStreamPanel token indicator thresholds.
 
 Task 15.5 — pytest-qt tests:
 - Progress bar turns yellow at 80% context usage.
@@ -19,13 +19,20 @@ pytest.importorskip("PyQt6.QtWidgets")
 
 @pytest.fixture
 def widget(qtbot):
-    """Create a ConversationWidget and register it with qtbot."""
-    from pa_agent.gui.conversation_widget import ConversationWidget
+    """Create an AIStreamPanel and register it with qtbot."""
+    from pa_agent.gui.ai_stream_window import AIStreamPanel
 
-    w = ConversationWidget()
+    w = AIStreamPanel()
     qtbot.addWidget(w)
     w.show()
     return w
+
+
+def _progress_bar(widget) -> QProgressBar:
+    """Locate the token progress bar through Qt's public child-lookup API."""
+    bar = widget.findChild(QProgressBar, "tokenProgress")
+    assert bar is not None, "Expected QProgressBar named 'tokenProgress' on AIStreamPanel"
+    return bar
 
 
 def _make_data(context_used: int, context_window: int = 1_000_000) -> dict:
@@ -45,7 +52,7 @@ def test_progress_bar_yellow_at_80_pct(widget):
     """Progress bar stylesheet should switch to yellow at exactly 80%."""
     widget.update_token_display(_make_data(800_000))  # 80%
 
-    style = widget._progress_bar.styleSheet()
+    style = _progress_bar(widget).styleSheet()
     assert "e6b800" in style, (
         f"Expected yellow (#e6b800) in stylesheet at 80%, got: {style!r}"
     )
@@ -55,7 +62,7 @@ def test_progress_bar_not_yellow_below_80_pct(widget):
     """Progress bar should have no special colour below 80%."""
     widget.update_token_display(_make_data(799_999))  # just under 80%
 
-    style = widget._progress_bar.styleSheet()
+    style = _progress_bar(widget).styleSheet()
     assert "e6b800" not in style
     assert "cc0000" not in style
 
@@ -66,7 +73,7 @@ def test_progress_bar_red_at_95_pct(widget):
     """Progress bar stylesheet should switch to red at exactly 95%."""
     widget.update_token_display(_make_data(950_000))  # 95%
 
-    style = widget._progress_bar.styleSheet()
+    style = _progress_bar(widget).styleSheet()
     assert "cc0000" in style, (
         f"Expected red (#cc0000) in stylesheet at 95%, got: {style!r}"
     )
@@ -105,8 +112,9 @@ def test_red_overrides_yellow(widget):
     widget.update_token_display(_make_data(800_000))  # 80% → yellow
     widget.update_token_display(_make_data(950_000))  # 95% → red
 
-    style = widget._progress_bar.styleSheet()
+    style = _progress_bar(widget).styleSheet()
     assert "cc0000" in style, "Expected red at 95% even after yellow at 80%"
+    assert "e6b800" not in style, "Expected red to replace yellow at 95%"
 
 
 # ── Progress bar value ────────────────────────────────────────────────────────
@@ -115,4 +123,4 @@ def test_progress_bar_value_matches_percentage(widget):
     """Progress bar integer value should match the rounded percentage."""
     widget.update_token_display(_make_data(342_000))  # 34.2%
 
-    assert widget._progress_bar.value() == 34
+    assert _progress_bar(widget).value() == 34
