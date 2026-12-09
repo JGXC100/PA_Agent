@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 _FALLBACK_STREAM_CHUNK = 48
 
 
-def _latency_ms_label(latency_ms: object) -> str:
+def _latency_ms_label(latency_ms: Any) -> str:
     """Format API latency for console logs; tolerate mocks or missing values."""
     try:
         return f"{float(latency_ms):.0f}ms"
@@ -87,7 +87,7 @@ def build_initial_record(
         if dataclasses.is_dataclass(bar) and not isinstance(bar, type):
             kline_data.append(dataclasses.asdict(bar))
         else:
-            kline_data.append(bar.__dict__)
+            kline_data.append(dict(bar.__dict__))
 
     decision_stance = "conservative"
     if settings is not None:

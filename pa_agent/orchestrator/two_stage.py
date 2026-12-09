@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from pa_agent.records.pending_writer import PendingWriter
 
 from pa_agent.ai.adjudicator import Stage1Request, Stage2Request, StageAdjudicator, StageName
+from pa_agent.ai.decision_stance import normalize_stance
 from pa_agent.config.settings import ReasoningEffort
 from pa_agent.data.base import KlineFrame
 from pa_agent.orchestrator._stage_runner import (
@@ -347,7 +348,7 @@ class TwoStageOrchestrator:
             Stage2Request(
                 stage1_diagnosis=stage1_json,
                 kline_frame=frame,
-                decision_stance=record.meta.decision_stance,
+                decision_stance=normalize_stance(record.meta.decision_stance),
                 include_next_bar_prediction=enable_next_bar,
                 previous_record=previous_record,
                 structure_flip_cooldown_bars=flip_cooldown,
@@ -367,7 +368,7 @@ class TwoStageOrchestrator:
 
         messages_s2 = stage2_outcome.messages
         reply_s2 = stage2_outcome.reply
-        stage2_json: dict[str, Any] = stage2_outcome.payload
+        stage2_json = stage2_outcome.payload
 
         # ── Step 8: Stage 2 done, log predictions & persist full record ───────
         on_event(OrchestratorEvent.Stage2Done)

@@ -47,6 +47,7 @@ dev = [
     "hypothesis>=6",
     "ruff>=0.5",
     "black>=24.4",
+    "mypy>=1.11",
 ]
 
 [project.scripts]
@@ -83,4 +84,25 @@ markers = [
     "integration: integration tests crossing module boundaries",
     "e2e: end-to-end smoke tests",
     "live: requires real API key via environment variable (never uses config/settings.json)",
+]
+
+[tool.mypy]
+python_version = "3.11"
+follow_imports = "silent"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+# Single source of truth for scoped type-checking of deepened packages and pure modules.
+# Add newly deepened modules here; CI runs `python -m mypy` directly against this list.
+files = [
+    "pa_agent/ai/adjudicator",
+    "pa_agent/ai/provider",
+    "pa_agent/orchestrator",
+    "pa_agent/app_context.py",
+    "pa_agent/gui/analysis_presenter.py",
+    "pa_agent/gui/post_order_followup.py",
+    "pa_agent/data/eastmoney_quote.py",
+    "pa_agent/records/schema.py",
+    "pa_agent/records/trade_logger.py",
 ]

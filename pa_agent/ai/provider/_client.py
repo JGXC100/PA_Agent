@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from pa_agent.util.threading import CancelToken
 
 try:
-    from openai import OpenAI as _OpenAI  # type: ignore[import]
+    from openai import OpenAI as _OpenAI
 except ImportError as _exc:
     _OpenAI = None  # type: ignore[assignment,misc]
     _OPENAI_IMPORT_ERROR: ImportError | None = _exc
