@@ -371,6 +371,9 @@ def test_stage2_continuation_prefix_chain_reuses_stage1(assembler: PromptAssembl
     assert "[CONTENT OF 文件16-K线信号识别.txt]" in messages[1]["content"]
     assert "[CONTENT OF 文件16-K线信号识别.txt]" not in s2_user
     assert "[CONTENT OF 文件17-止损和止盈与仓位管理.txt]" in s2_user
+    # Stage 2 prefix-chain must not duplicate Stage 1 JSON or program features
+    assert "程序结构辅助特征以本消息为准" not in s2_user
+    assert "见上方 assistant 消息" in s2_user
 
 
 def test_stage2_prompt_includes_balanced_stance_guidance(assembler: PromptAssembler):
