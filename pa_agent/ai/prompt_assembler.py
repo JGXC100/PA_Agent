@@ -133,8 +133,8 @@ _STAGE1_OUTPUT_REMINDER = """
   "key_signals": ["精炼要点(≤45字, 2-3条)"],
   "htf_context": "≤80字",
   "entry_setup": "≤60字",
-  "support_levels": ["当前价下方近→远, 最多3个"],
-  "resistance_levels": ["当前价上方近→远, 最多3个"],
+  "support_levels": ["纯价格数字如80.57(下方近→远,≤3个,禁附说明)"],
+  "resistance_levels": ["纯价格数字如97.47(上方近→远,≤3个,禁附说明)"],
   "strategy_files_needed": ["下跌通道分析识别.txt", "下跌通道交易策略.txt"],
   "risk_warning": "≤80字",
   "bar_analysis": {
@@ -202,7 +202,7 @@ _STAGE2_OUTPUT_CONTRACT = """
 - **bar_type 与 direction 一致**：`bar_analysis.bar_type` 必须照抄阶段一；`diagnosis_summary.direction` 沿用阶段一（若阶段一为多/空而阶段二反转，须补 `node_id:"2.3"` + `branch`）。`reasoning` 与 `watch_points` 须呼应 `detected_patterns` 且不与 `risk_warning` 矛盾。
 - **§9 逐K信号链与新鲜度硬规则**：计划型限价（§9.0P=是）允许 `signal_bar.bar=null, quality="invalid", pattern="none"`、`entry_bar.strength="not_triggered", freshness="pending"`，只看 `entry` 在 `K1.close` 正确侧（影线触及不失效，`K1` 触 `stop` 失效）；`市价单` 必须 `entry_bar.bar="K1", freshness="fresh", follow_through=true`（禁 `pending`）。
 - **突破单 entry_price 硬规则**：`order_type="突破单"` 必填 `entry_basis_bar / entry_basis_extreme / entry_rule`（做多 `high + 1 tick`、`extreme="high"`；做空 `low − 1 tick`、`extreme="low"`；严禁收盘/中点价；突破不可行时先评结构位限价单）。
-- **§10.3 交易者方程**：顺序定 `entry → TP1（唯一算 §10.3）→ TP2（必填）→ 结构 stop`（多 `stop<entry<TP1<TP2`，空 `TP2<TP1<entry<stop`）。须 `RR ≥ 1.0` 且 `胜率%×回报 > (100−胜率)%×风险`；`RR>1.0` 保持 TP 不变由程序/模型外扩 stop；`RR<1.0` 收紧 stop 或调 entry（禁缩 TP 凑 RR），仍不过则 `terminal={node_id:"10.3", outcome:"reject"}` 且 `不下单`。下单必填 `estimated_win_rate`（0–100 整数）。
+- **§10.3 交易者方程**：顺序定 `entry → TP1（唯一算 §10.3）→ TP2（必填）→ 结构 stop`（多 `stop<entry<TP1<TP2`，空 `TP2<TP1<entry<stop`）。须 `RR ≥ 1.0` 且 `胜率%×回报 > (100−胜率)%×风险`；`RR>1.0` 保持 TP 不变由程序自动外扩 stop 至 `RR=1.0`（故外扩后须 `estimated_win_rate > 50` 方过方程）；`RR<1.0` 收紧 stop 或调 entry（禁缩 TP 凑 RR），仍不过则 `terminal={node_id:"10.3", outcome:"reject"}` 且 `不下单`。下单必填 `estimated_win_rate`（0–100 整数）。
 - **§14 语义与 terminal 同步**：`14` 填 `answer="是"` 表示**触犯禁令**（强制 `不下单`）；未触犯写 `answer="否"`；下单终局 `terminal.node_id` 禁填 `14/14.1`。`§9.0=否` 且 `§9.0P=否`（无三价）→ `terminal={node_id:"9.0P", outcome:"wait"}`（禁写 `reject`）。
 - **node_overrides（默认不输出）**：仅在程序未覆盖结构依据时提交，§9.1 不可覆。""".strip()
 
