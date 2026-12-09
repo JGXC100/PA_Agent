@@ -41,20 +41,32 @@ class MaskingFormatter(logging.Formatter):
         self._api_key = new_key
 
 
+class _TvDatafeedRootNoiseFilter(logging.Filter):
+    """Drop <WARNING records emitted onto the root logger by tvDatafeed."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == "root" and record.levelno < logging.WARNING:
+            pathname = (getattr(record, "pathname", "") or "").lower()
+            if "tvdatafeed" in pathname:
+                return False
+        return True
+
+
 # ── Public functions ──────────────────────────────────────────────────────────
 
 _LOG_FORMAT = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 
 _THIRD_PARTY_LOGGERS = ("urllib3", "openai", "httpx")
 
-# tvdatafeed opens a websocket every refresh tick and logs at DEBUG — keep quiet
+# tvdatafeed opens a websocket every refresh tick and logs at DEBUG — keep quiet.
+# Never include "root" here: logging.getLogger("root") IS Python's root logger and
+# setting it to WARNING silences all application DEBUG/INFO logs!
 _QUIET_LOGGER_NAMES = (
     "urllib3",
     "openai",
     "httpx",
     "tvDatafeed",
     "tvDatafeed.main",
-    "root",  # tvdatafeed uses logging.getLogger("root") for websocket
     "websocket",
 )
 
@@ -105,12 +117,15 @@ def configure_logging(api_key: str = "") -> None:
         backupCount=10,
         encoding="utf-8",
     )
+    noise_filter = _TvDatafeedRootNoiseFilter()
     file_handler.setFormatter(file_formatter)
+    file_handler.addFilter(noise_filter)
 
     # Console (stream) handler — INFO+ only; file keeps DEBUG for troubleshooting
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(console_formatter)
+    console_handler.addFilter(noise_filter)
 
     handlers: list[logging.Handler] = [file_handler, console_handler]
 

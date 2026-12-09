@@ -96,3 +96,54 @@ def test_log_file_never_contains_plaintext_key(api_key: str) -> None:
         finally:
             # Close all file handlers so Windows can delete the temp directory
             _close_root_handlers()
+
+
+def test_configure_logging_keeps_root_debug_and_filters_tvdatafeed_root_noise() -> None:
+    """configure_logging() must keep root at DEBUG while filtering tvDatafeed root noise."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+        log_file = Path(tmp_dir) / "test_root_level.log"
+        try:
+            with patch.object(logging_module, "LOG_FILE_PATH", log_file):
+                logging_module._configured = False  # noqa: SLF001
+                _close_root_handlers()
+                logging_module.configure_logging(api_key="sk-test-1234567890")
+
+            root = logging.getLogger()
+            assert root.level == logging.DEBUG
+
+            logging.getLogger("pa_agent.sample").info("app info visible")
+            logging.getLogger("pa_agent.sample").debug("app debug visible")
+
+            # Simulated tvDatafeed DEBUG record sent via root logger must be filtered out,
+            # while WARNING from tvDatafeed still passes through.
+            tv_debug = root.makeRecord(
+                "root",
+                logging.DEBUG,
+                "/site-packages/tvDatafeed/main.py",
+                10,
+                "tv websocket spam",
+                (),
+                None,
+            )
+            tv_warn = root.makeRecord(
+                "root",
+                logging.WARNING,
+                "/site-packages/tvDatafeed/main.py",
+                20,
+                "tv warning visible",
+                (),
+                None,
+            )
+            root.handle(tv_debug)
+            root.handle(tv_warn)
+
+            for handler in root.handlers:
+                handler.flush()
+
+            content = log_file.read_text(encoding="utf-8")
+            assert "app info visible" in content
+            assert "app debug visible" in content
+            assert "tv websocket spam" not in content
+            assert "tv warning visible" in content
+        finally:
+            _close_root_handlers()
