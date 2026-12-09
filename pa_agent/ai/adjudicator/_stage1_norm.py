@@ -754,8 +754,10 @@ def _fill_incremental_delta(
 
 def _apply_empiric_risk_caps(out: dict[str, Any]) -> None:
     """Cap confidence and annotate risk_warning from program empiric features."""
-    pf = out.get("program_features") if isinstance(out.get("program_features"), dict) else {}
-    tc = out.get("trend_context") if isinstance(out.get("trend_context"), dict) else {}
+    raw_pf = out.get("program_features")
+    pf: dict[str, Any] = raw_pf if isinstance(raw_pf, dict) else {}
+    raw_tc = out.get("trend_context")
+    tc: dict[str, Any] = raw_tc if isinstance(raw_tc, dict) else {}
     scale_conflict = bool(pf.get("scale_conflict")) or bool(tc.get("conflict"))
     spike_hint = str(pf.get("spike_aftermath_hint") or "none")
     bo_q = str(pf.get("breakout_quality") or "none")

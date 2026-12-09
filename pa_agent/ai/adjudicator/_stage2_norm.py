@@ -1315,15 +1315,13 @@ def _ensure_stage2_predictions_inplace(
     include_next_bar_prediction: bool = True,
 ) -> bool:
     changed = False
-    diag = (
-        out.get("diagnosis_summary")
-        if isinstance(out.get("diagnosis_summary"), dict)
-        else {}
-    )
+    raw_diag = out.get("diagnosis_summary")
+    diag: dict[str, Any] = raw_diag if isinstance(raw_diag, dict) else {}
     s1 = stage1 or {}
     direction = str(diag.get("direction") or s1.get("direction") or "neutral")
     cycle = str(diag.get("cycle_position") or s1.get("cycle_position") or "unknown")
-    decision = out.get("decision") if isinstance(out.get("decision"), dict) else {}
+    raw_decision = out.get("decision")
+    decision: dict[str, Any] = raw_decision if isinstance(raw_decision, dict) else {}
     reasoning = str(decision.get("reasoning") or "").strip()
     synth_note = "（程序根据阶段二诊断摘要补全，原模型未输出预测字段）"
 

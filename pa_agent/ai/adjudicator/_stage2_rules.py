@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 # ── Precompiled Stage 2 dual-schema validators ───────────────────────────────
 
 try:
-    import jsonschema  # type: ignore[import-untyped]
+    import jsonschema
 
     _STAGE2_SCHEMA_NO_NEXT_BAR: dict[str, Any] = {
         **STAGE2_SCHEMA,

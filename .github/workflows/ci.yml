@@ -42,6 +42,9 @@ jobs:
           fi
           echo "$CHANGED" | xargs python -m ruff check --select F,E9,B
 
+      - name: Type-check deepened modules (scoped mypy)
+        run: python -m mypy
+
       - name: Run pytest (default non-e2e, non-live suite)
         shell: bash
         run: bash scripts/ci_test.sh
