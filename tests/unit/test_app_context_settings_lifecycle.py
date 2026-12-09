@@ -454,6 +454,160 @@ def test_apply_settings_is_atomic_on_invalid_ledger_context_window() -> None:
     assert ledger.breakdown()["context_window"] == 1000
 
 
+def test_apply_settings_is_atomic_on_invalid_warn_pct(tmp_path: Path) -> None:
+    """Invalid warn_pct raises ValueError without mutating settings, client, pending_writer, ledger, or kline_adjust."""
+    prev_adjust = get_kline_adjust()
+    set_kline_adjust("qfq")
+    try:
+        old_key = "sk-old-atomic-secret-111111"
+        new_key = "sk-new-atomic-secret-999999"
+        initial_settings = Settings(
+            provider=AIProviderSettings(
+                model="deepseek-reasoner",
+                base_url="https://api.deepseek.com/v1",
+                api_key=old_key,
+                context_window=1000,
+            ),
+            general=GeneralSettings(
+                context_warning_threshold_pct=80.0,
+                kline_adjust="qfq",
+            ),
+            validation=ValidationSettings(retry_enabled=False, retry_max=0),
+        )
+        initial_client = LLMClient(initial_settings.provider)
+        pending_writer = PendingWriter(pending_dir=tmp_path / "pending", api_key=old_key)
+        ledger = SessionTokenLedger(context_window=1000, warn_pct=80.0)
+        initial_adjudicator = StageAdjudicator(initial_settings.validation)
+        ctx = AppContext(
+            settings=initial_settings,
+            client=initial_client,
+            pending_writer=pending_writer,
+            ledger=ledger,
+            adjudicator=initial_adjudicator,
+        )
+
+        bad_general = GeneralSettings.model_construct(
+            context_warning_threshold_pct="not-a-number",
+            kline_adjust="hfq",
+        )
+        bad_settings = Settings.model_construct(
+            provider=AIProviderSettings(
+                model="mimo-v2.5-pro",
+                base_url="https://api.xiaomimimo.com/v1",
+                api_key=new_key,
+                context_window=2000,
+            ),
+            general=bad_general,
+            prompt=PromptSettings(),
+            validation=ValidationSettings(retry_enabled=True, retry_max=2),
+        )
+
+        with pytest.raises(ValueError):
+            ctx.apply_settings(bad_settings)
+
+        assert ctx.settings is initial_settings
+        assert ctx.client is initial_client
+        assert ctx.adjudicator is initial_adjudicator
+        assert get_kline_adjust() == "qfq"
+        assert ledger.breakdown()["context_window"] == 1000
+
+        # PendingWriter still redacts the old key (not switched to new_key).
+        saved_old = pending_writer.save_full(
+            _make_record_with_secret(old_key, timestamp_iso="2026-05-18T14:01:00+08:00")
+        ).read_text(encoding="utf-8")
+        assert old_key not in saved_old
+        assert mask_secret(old_key) in saved_old
+
+        saved_new = pending_writer.save_full(
+            _make_record_with_secret(new_key, timestamp_iso="2026-05-18T14:01:01+08:00")
+        ).read_text(encoding="utf-8")
+        assert new_key in saved_new
+    finally:
+        set_kline_adjust(prev_adjust)
+
+
+def test_apply_settings_is_atomic_when_adjudicator_construction_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If StageAdjudicator construction fails, no AppContext component or global state is mutated."""
+    import pa_agent.ai.adjudicator as adjudicator_mod
+
+    prev_adjust = get_kline_adjust()
+    set_kline_adjust("qfq")
+    try:
+        old_key = "sk-adj-old-secret-111111"
+        new_key = "sk-adj-new-secret-999999"
+        initial_settings = Settings(
+            provider=AIProviderSettings(
+                model="deepseek-reasoner",
+                base_url="https://api.deepseek.com/v1",
+                api_key=old_key,
+                context_window=1000,
+            ),
+            general=GeneralSettings(
+                context_warning_threshold_pct=80.0,
+                kline_adjust="qfq",
+            ),
+            prompt=PromptSettings(stage1_inject_pattern_briefs=True),
+            validation=ValidationSettings(retry_enabled=False, retry_max=0),
+        )
+        initial_client = LLMClient(initial_settings.provider)
+        pending_writer = PendingWriter(pending_dir=tmp_path / "pending", api_key=old_key)
+        ledger = SessionTokenLedger(context_window=1000, warn_pct=80.0)
+        assembler = PromptAssembler(
+            prompt_dir=_make_prompt_dir(tmp_path),
+            prompt_settings=initial_settings.prompt,
+        )
+        initial_adjudicator = StageAdjudicator(initial_settings.validation)
+        ctx = AppContext(
+            settings=initial_settings,
+            client=initial_client,
+            pending_writer=pending_writer,
+            ledger=ledger,
+            assembler=assembler,
+            adjudicator=initial_adjudicator,
+        )
+
+        def _failing_adjudicator(*_args, **_kwargs):
+            raise RuntimeError("adjudicator init failed")
+
+        monkeypatch.setattr(adjudicator_mod, "StageAdjudicator", _failing_adjudicator)
+
+        new_settings = Settings(
+            provider=AIProviderSettings(
+                model="mimo-v2.5-pro",
+                base_url="https://api.xiaomimimo.com/v1",
+                api_key=new_key,
+                context_window=2000,
+            ),
+            general=GeneralSettings(
+                context_warning_threshold_pct=75.0,
+                kline_adjust="hfq",
+            ),
+            prompt=PromptSettings(stage1_inject_pattern_briefs=False),
+            validation=ValidationSettings(retry_enabled=True, retry_max=2),
+        )
+
+        with pytest.raises(RuntimeError, match="adjudicator init failed"):
+            ctx.apply_settings(new_settings)
+
+        assert ctx.settings is initial_settings
+        assert ctx.client is initial_client
+        assert ctx.adjudicator is initial_adjudicator
+        assert get_kline_adjust() == "qfq"
+        assert ledger.breakdown()["context_window"] == 1000
+        assert STAGE1_DETECTED_PATTERNS_GUIDE in assembler.build_stage1(_make_kline_frame())[1]["content"]
+
+        saved_old = pending_writer.save_full(
+            _make_record_with_secret(old_key, timestamp_iso="2026-05-18T14:02:00+08:00")
+        ).read_text(encoding="utf-8")
+        assert old_key not in saved_old
+        assert mask_secret(old_key) in saved_old
+    finally:
+        set_kline_adjust(prev_adjust)
+
+
 @pytest.fixture(scope="module")
 def qapp():
     from PyQt6.QtWidgets import QApplication
@@ -522,20 +676,181 @@ def test_debug_widget_set_api_key_redacts_existing_and_subsequent_turns(qapp) ->
         widget.close()
 
 
-def test_main_window_general_settings_save_applies_settings_to_ledger_and_kline_adjust(
+def test_debug_widget_export_turn_json_redacts_active_api_key(
     qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Saving General settings via MainWindow delegates to ctx.apply_settings (updating warn_pct and kline_adjust)."""
+    """Exporting a turn's JSON via DebugWidget redacts the active API key updated via set_api_key."""
     from unittest.mock import patch
 
-    from PyQt6.QtWidgets import QDialog
+    from PyQt6.QtWidgets import QMessageBox, QPushButton
 
+    import pa_agent.gui.debug_widget as debug_mod
+
+    monkeypatch.setattr(debug_mod, "RECORDS_PENDING_DIR", tmp_path)
+
+    active_key = "sk-export-live-secret-556677"
+    widget = debug_mod.DebugWidget(api_key="")
+    try:
+        widget.add_turn(
+            {
+                "label": "Stage1",
+                "system_prompt": f"sys header key={active_key}",
+                "user_prompt": f"user prompt key={active_key}",
+                "raw_response": {"headers": {"Authorization": f"Bearer {active_key}"}},
+                "validation_info": f"error with {active_key}",
+            }
+        )
+        widget.set_api_key(active_key)
+
+        export_btn = next(
+            (b for b in widget.findChildren(QPushButton) if b.text() == "导出本轮 JSON"),
+            None,
+        )
+        assert export_btn is not None
+
+        with patch.object(QMessageBox, "information") as mock_info:
+            export_btn.click()
+
+        mock_info.assert_called_once()
+        exported_path = tmp_path / "Stage1.debug-0.json"
+        assert exported_path.exists()
+        raw_text = exported_path.read_text(encoding="utf-8")
+        assert active_key not in raw_text
+        assert mask_secret(active_key) in raw_text
+
+        parsed = json.loads(raw_text)
+        assert parsed["label"] == "Stage1"
+        assert mask_secret(active_key) in parsed["system_prompt"]
+        assert mask_secret(active_key) in parsed["raw_response"]["headers"]["Authorization"]
+    finally:
+        widget.close()
+
+
+def test_main_window_ai_settings_save_syncs_pending_writer_ledger_and_debug_widget(
+    qapp,
+    tmp_path: Path,
+) -> None:
+    """Saving AI Model settings via MainWindow syncs LLMClient, PendingWriter, ledger, and DebugWidget."""
+    from unittest.mock import patch
+
+    from PyQt6.QtWidgets import QDialog, QTextEdit
+
+    from pa_agent.gui.debug_widget import DebugWidget
+    from pa_agent.gui.main_window import MainWindow
+
+    prev_adjust = get_kline_adjust()
+    initial_settings = Settings(
+        provider=AIProviderSettings(
+            model="deepseek-reasoner",
+            base_url="https://api.deepseek.com/v1",
+            api_key="",
+            context_window=64_000,
+        )
+    )
+    initial_client = LLMClient(initial_settings.provider)
+    pending_writer = PendingWriter(
+        pending_dir=tmp_path / "pending",
+        api_key=initial_settings.provider.api_key,
+    )
+    ledger = SessionTokenLedger(
+        context_window=initial_settings.provider.context_window,
+        warn_pct=initial_settings.general.context_warning_threshold_pct,
+    )
+    ctx = AppContext(
+        settings=initial_settings,
+        client=initial_client,
+        pending_writer=pending_writer,
+        ledger=ledger,
+    )
+
+    new_key = "sk-ai-save-live-secret-987654"
+
+    class _AcceptedAIDialog:
+        def __init__(self, settings: Settings, parent=None) -> None:
+            self._target_settings = settings
+
+        def focus_api_key_field(self) -> None:
+            pass
+
+        def exec(self) -> int:
+            self._target_settings.provider.model = "mimo-v2.5-pro"
+            self._target_settings.provider.base_url = "https://api.xiaomimimo.com/v1"
+            self._target_settings.provider.api_key = new_key
+            self._target_settings.provider.context_window = 200_000
+            return int(QDialog.DialogCode.Accepted)
+
+    window = MainWindow(ctx)
+    try:
+        debug_widget = window.findChild(DebugWidget)
+        assert debug_widget is not None
+        debug_widget.add_turn(
+            {
+                "label": "Stage1",
+                "system_prompt": f"sys key={new_key}",
+                "user_prompt": f"user key={new_key}",
+                "raw_response": {"body": f"Bearer {new_key}"},
+                "validation_info": f"err {new_key}",
+            }
+        )
+
+        ai_model_action = next(
+            (a for a in window.menuBar().actions() if a.text() == "AI 模型设置"),
+            None,
+        )
+        assert ai_model_action is not None
+
+        with patch(
+            "pa_agent.gui.ai_model_settings_dialog.AIModelSettingsDialog",
+            _AcceptedAIDialog,
+        ):
+            ai_model_action.trigger()
+
+        # 1. ctx.client rebuilt for the saved provider.
+        assert type(ctx.client) is LLMClient
+        assert ctx.client is not initial_client
+        assert ctx.client.profile.provider_id == "mimo"
+
+        # 2. PendingWriter redacts the newly saved API key on disk.
+        saved_path = pending_writer.save_full(
+            _make_record_with_secret(new_key, timestamp_iso="2026-05-18T14:03:00+08:00")
+        )
+        saved_text = saved_path.read_text(encoding="utf-8")
+        assert new_key not in saved_text
+        assert mask_secret(new_key) in saved_text
+
+        # 3. SessionTokenLedger context_window updated live.
+        assert ledger.breakdown()["context_window"] == 200_000
+
+        # 4. DebugWidget immediately redacts the newly saved API key.
+        displayed_texts = [
+            edit.toPlainText() for edit in debug_widget.findChildren(QTextEdit)
+        ]
+        assert len(displayed_texts) == 4
+        for text in displayed_texts:
+            assert new_key not in text
+            assert mask_secret(new_key) in text
+    finally:
+        window.close()
+        set_kline_adjust(prev_adjust)
+
+
+def test_main_window_general_settings_save_applies_settings_to_ledger_kline_adjust_and_debug_widget(
+    qapp,
+) -> None:
+    """Saving General settings via MainWindow syncs ledger warn_pct, kline_adjust, and DebugWidget masking."""
+    from unittest.mock import patch
+
+    from PyQt6.QtWidgets import QDialog, QTextEdit
+
+    from pa_agent.gui.debug_widget import DebugWidget
     from pa_agent.gui.main_window import MainWindow
 
     prev_adjust = get_kline_adjust()
     set_kline_adjust("qfq")
     initial_settings = Settings(
-        provider=AIProviderSettings(context_window=1000),
+        provider=AIProviderSettings(context_window=1000, api_key=""),
         general=GeneralSettings(
             context_warning_threshold_pct=80.0,
             kline_adjust="qfq",
@@ -553,6 +868,7 @@ def test_main_window_general_settings_save_applies_settings_to_ledger_and_kline_
     assert crossed == ["yellow"]
 
     ctx = AppContext(settings=initial_settings, ledger=ledger)
+    synced_key = "sk-general-sync-secret-778899"
 
     class _AcceptedGeneralDialog:
         def __init__(self, settings: Settings, parent=None) -> None:
@@ -562,12 +878,25 @@ def test_main_window_general_settings_save_applies_settings_to_ledger_and_kline_
             pass
 
         def exec(self) -> int:
+            self._target_settings.provider.api_key = synced_key
             self._target_settings.general.context_warning_threshold_pct = 90.0
             self._target_settings.general.kline_adjust = "hfq"
             return int(QDialog.DialogCode.Accepted)
 
     window = MainWindow(ctx)
     try:
+        debug_widget = window.findChild(DebugWidget)
+        assert debug_widget is not None
+        debug_widget.add_turn(
+            {
+                "label": "Stage1",
+                "system_prompt": f"sys key={synced_key}",
+                "user_prompt": f"user key={synced_key}",
+                "raw_response": {"body": f"Bearer {synced_key}"},
+                "validation_info": f"err {synced_key}",
+            }
+        )
+
         general_action = next(
             (a for a in window.menuBar().actions() if a.text() == "其他通用设置"),
             None,
@@ -586,6 +915,15 @@ def test_main_window_general_settings_save_applies_settings_to_ledger_and_kline_
         # crossing 90% (910 / 1000 = 91%) fires yellow again.
         ledger.add(AIUsage(prompt_tokens=60, completion_tokens=0, total_tokens=60))
         assert crossed == ["yellow", "yellow"]
+
+        # DebugWidget masking is also synced on General settings save.
+        displayed_texts = [
+            edit.toPlainText() for edit in debug_widget.findChildren(QTextEdit)
+        ]
+        assert len(displayed_texts) == 4
+        for text in displayed_texts:
+            assert synced_key not in text
+            assert mask_secret(synced_key) in text
     finally:
         window.close()
         set_kline_adjust(prev_adjust)
@@ -623,3 +961,74 @@ def test_main_window_has_no_direct_debug_api_key_writes_or_manual_llm_client_bui
     assert manual_llm_client_calls == [], (
         f"Manual LLMClient() calls found in main_window.py at lines {manual_llm_client_calls}"
     )
+
+
+def test_deleted_dead_gui_modules_and_symbols_are_absent_repo_wide() -> None:
+    """Dead GUI modules/symbols stay deleted from disk, package exports, dark.qss, and all Python imports."""
+    import ast
+
+    import pa_agent.gui as gui_pkg
+    import pa_agent.gui.widgets as widgets_pkg
+
+    repo_root = Path(__file__).resolve().parents[2]
+    deleted_files = (
+        repo_root / "pa_agent" / "gui" / "settings_dialog.py",
+        repo_root / "pa_agent" / "gui" / "conversation_widget.py",
+        repo_root / "pa_agent" / "gui" / "widgets" / "ai_turn_card.py",
+        repo_root / "pa_agent" / "gui" / "widgets" / "model_selector.py",
+    )
+    for path in deleted_files:
+        assert not path.exists(), f"Deleted GUI module reappeared: {path}"
+
+    dead_modules = {
+        "pa_agent.gui.settings_dialog",
+        "pa_agent.gui.conversation_widget",
+        "pa_agent.gui.widgets.ai_turn_card",
+        "pa_agent.gui.widgets.model_selector",
+    }
+    dead_module_basenames = {
+        "settings_dialog",
+        "conversation_widget",
+        "ai_turn_card",
+        "model_selector",
+    }
+    dead_symbols = {
+        "SettingsDialog",
+        "ConversationWidget",
+        "AITurnCard",
+        "ChatBubble",
+        "ModelSelector",
+    }
+
+    for pkg in (gui_pkg, widgets_pkg):
+        exported = set(getattr(pkg, "__all__", ()))
+        for sym in dead_symbols:
+            assert sym not in exported, f"{sym} still in {pkg.__name__}.__all__"
+            assert not hasattr(pkg, sym), f"{sym} still accessible on {pkg.__name__}"
+
+    dark_qss = (repo_root / "pa_agent" / "gui" / "theme" / "dark.qss").read_text(encoding="utf-8")
+    for token in ("aiTurnCard", *dead_symbols, *dead_module_basenames):
+        assert token not in dark_qss, f"Orphaned QSS token {token!r} found in dark.qss"
+
+    import_violations: list[tuple[str, int, str]] = []
+    for root_dir in (repo_root / "pa_agent", repo_root / "tests"):
+        for py in sorted(root_dir.rglob("*.py")):
+            rel = py.relative_to(repo_root).as_posix()
+            tree = ast.parse(py.read_text(encoding="utf-8-sig"), filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in dead_modules:
+                            import_violations.append((rel, node.lineno, alias.name))
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod in dead_modules:
+                        import_violations.append((rel, node.lineno, mod))
+                    for alias in node.names:
+                        if alias.name in dead_symbols or (
+                            mod in {"pa_agent.gui", "pa_agent.gui.widgets"}
+                            and alias.name in dead_module_basenames
+                        ):
+                            import_violations.append((rel, node.lineno, f"{mod}.{alias.name}"))
+
+    assert import_violations == [], f"Dead GUI imports found: {import_violations}"

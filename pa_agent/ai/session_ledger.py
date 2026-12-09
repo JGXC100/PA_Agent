@@ -68,14 +68,24 @@ class SessionTokenLedger(QObject):
             logger.warning("Context usage >= %.0f%% (%.1f%%)", self._warn_pct, pct)
             self.threshold_crossed.emit("yellow", totals)
 
-    def update_limits(self, *, context_window: int, warn_pct: float) -> None:
-        """Update context window and warning threshold while preserving session totals."""
+    @staticmethod
+    def validate_limits(*, context_window: int, warn_pct: float) -> tuple[int, float]:
+        """Validate and coerce context_window and warn_pct limits."""
         window = int(context_window)
         if window <= 0:
             raise ValueError("context_window must be positive")
+        pct_limit = float(warn_pct)
+        return window, pct_limit
+
+    def update_limits(self, *, context_window: int, warn_pct: float) -> None:
+        """Update context window and warning threshold while preserving session totals."""
+        window, pct_limit = self.validate_limits(
+            context_window=context_window,
+            warn_pct=warn_pct,
+        )
 
         self._context_window = window
-        self._warn_pct = float(warn_pct)
+        self._warn_pct = pct_limit
 
         pct = self.context_used / self._context_window * 100.0
         if self._warn_pct >= 100 or pct < self._warn_pct:

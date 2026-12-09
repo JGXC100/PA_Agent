@@ -13,17 +13,12 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
-    QTextEdit,
 )
 
 from pa_agent.ai.provider import LLMClient
-from pa_agent.ai.session_ledger import SessionTokenLedger
 from pa_agent.app_context import AppContext
 from pa_agent.config.settings import Settings, load_settings
 from pa_agent.data.kline_adjust import get_kline_adjust, set_kline_adjust
-from pa_agent.records.pending_writer import PendingWriter
-from pa_agent.records.schema import AnalysisRecord, RecordMeta
-from pa_agent.util.mask_secret import mask_secret
 
 _FORBIDDEN_WORDS = ("qclaw", "workbuddy", "trae", "qoder", "openclaw")
 
@@ -144,12 +139,8 @@ def test_ai_model_settings_dialog_validation_warnings_never_mention_local_tools(
         dlg.close()
 
 
-def test_main_window_rebuilds_llm_client_after_ai_settings_save(
-    qapp,
-    tmp_path: Path,
-) -> None:
-    """Saving AI settings via MainWindow syncs LLMClient, PendingWriter, ledger, and DebugWidget."""
-    from pa_agent.gui.debug_widget import DebugWidget
+def test_main_window_rebuilds_llm_client_after_ai_settings_save(qapp) -> None:
+    """Saving AI settings via MainWindow rebuilds ctx.client as an openai_compat LLMClient without local connectors."""
     from pa_agent.gui.main_window import MainWindow
 
     prev_adjust = get_kline_adjust()
@@ -157,25 +148,9 @@ def test_main_window_rebuilds_llm_client_after_ai_settings_save(
     initial_settings.provider.model = "deepseek-reasoner"
     initial_settings.provider.base_url = "https://api.deepseek.com/v1"
     initial_settings.provider.api_key = ""
-    initial_settings.provider.context_window = 64_000
 
     initial_client = LLMClient(initial_settings.provider)
-    pending_writer = PendingWriter(
-        pending_dir=tmp_path / "pending",
-        api_key=initial_settings.provider.api_key,
-    )
-    ledger = SessionTokenLedger(
-        context_window=initial_settings.provider.context_window,
-        warn_pct=initial_settings.general.context_warning_threshold_pct,
-    )
-    ctx = AppContext(
-        settings=initial_settings,
-        client=initial_client,
-        pending_writer=pending_writer,
-        ledger=ledger,
-    )
-
-    new_key = "sk-new-live-secret-987654"
+    ctx = AppContext(settings=initial_settings, client=initial_client)
 
     class _AcceptedAIDialog:
         def __init__(self, settings: Settings, parent=None) -> None:
@@ -187,24 +162,11 @@ def test_main_window_rebuilds_llm_client_after_ai_settings_save(
         def exec(self) -> int:
             self._target_settings.provider.model = "openclaw_twc"
             self._target_settings.provider.base_url = "https://api.example.com/v1"
-            self._target_settings.provider.api_key = new_key
-            self._target_settings.provider.context_window = 200_000
+            self._target_settings.provider.api_key = "sk-new-live-secret-987654"
             return int(QDialog.DialogCode.Accepted)
 
     window = MainWindow(ctx)
     try:
-        debug_widget = window.findChild(DebugWidget)
-        assert debug_widget is not None
-        debug_widget.add_turn(
-            {
-                "label": "Stage1",
-                "system_prompt": f"sys key={new_key}",
-                "user_prompt": f"user key={new_key}",
-                "raw_response": {"body": f"Bearer {new_key}"},
-                "validation_info": f"err {new_key}",
-            }
-        )
-
         ai_model_action = next(
             (a for a in window.menuBar().actions() if a.text() == "AI 模型设置"),
             None,
@@ -217,50 +179,9 @@ def test_main_window_rebuilds_llm_client_after_ai_settings_save(
         ):
             ai_model_action.trigger()
 
-        # 1. ctx.client rebuilt as OpenAI-compatible LLMClient (no local connector).
         assert type(ctx.client) is LLMClient
         assert ctx.client is not initial_client
         assert ctx.client.profile.provider_id == "openai_compat"
-
-        # 2. PendingWriter redacts the newly saved API key on disk.
-        record = AnalysisRecord(
-            meta=RecordMeta(
-                timestamp_local_iso="2026-05-18T14:00:00+08:00",
-                timestamp_local_ms=1_700_000_000_000,
-                symbol="XAUUSD",
-                timeframe="1h",
-                bar_count=50,
-                ai_provider={"note": f"key={new_key}"},
-            ),
-            kline_data=[],
-            htf_text=f"htf {new_key}",
-            stage1_messages=[{"role": "user", "content": f"Bearer {new_key}"}],
-            stage1_response=None,
-            stage1_diagnosis=None,
-            stage2_messages=[],
-            stage2_response=None,
-            stage2_decision=None,
-            strategy_files_used=[],
-            experience_loaded=[],
-            exception=None,
-            usage_total={"prompt_tokens": 0, "completion_tokens": 0},
-        )
-        saved_path = pending_writer.save_full(record)
-        saved_text = saved_path.read_text(encoding="utf-8")
-        assert new_key not in saved_text
-        assert mask_secret(new_key) in saved_text
-
-        # 3. SessionTokenLedger context_window updated live.
-        assert ledger.breakdown()["context_window"] == 200_000
-
-        # 4. DebugWidget immediately redacts the newly saved API key.
-        displayed_texts = [
-            edit.toPlainText() for edit in debug_widget.findChildren(QTextEdit)
-        ]
-        assert len(displayed_texts) == 4
-        for text in displayed_texts:
-            assert new_key not in text
-            assert mask_secret(new_key) in text
     finally:
         window.close()
         set_kline_adjust(prev_adjust)

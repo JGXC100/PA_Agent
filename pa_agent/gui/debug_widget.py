@@ -351,7 +351,7 @@ class DebugWidget(QWidget):
             RECORDS_PENDING_DIR.mkdir(parents=True, exist_ok=True)
             out_path = RECORDS_PENDING_DIR / filename
             out_path.write_text(
-                json.dumps(turn, ensure_ascii=False, indent=2),
+                self._mask(json.dumps(turn, ensure_ascii=False, indent=2)),
                 encoding="utf-8",
             )
             logger.info("Debug turn exported to %s", out_path)
