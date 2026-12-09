@@ -29,6 +29,8 @@ import time
 from datetime import datetime
 from typing import Any
 
+from pa_agent.data.eastmoney_quote import OrderBookLevel, StockOrderBook
+
 logger = logging.getLogger(__name__)
 
 _UA = {
@@ -178,9 +180,7 @@ def tencent_spot_quote(symbol: str) -> dict[str, Any] | None:
     return {"code": parts[2], "name": parts[1] or parts[2], "price": price}
 
 
-def tencent_order_book(symbol: str):
-    from pa_agent.data.eastmoney_quote import OrderBookLevel, StockOrderBook
-
+def tencent_order_book(symbol: str) -> StockOrderBook | None:
     parts = _tencent_spot_raw(symbol)
     if not parts:
         return None
@@ -399,9 +399,7 @@ def zzshare_spot_quote(symbol: str) -> dict[str, Any] | None:
     }
 
 
-def zzshare_order_book(symbol: str):
-    from pa_agent.data.eastmoney_quote import OrderBookLevel, StockOrderBook
-
+def zzshare_order_book(symbol: str) -> StockOrderBook | None:
     api = _zzshare_api()
     code = _zzshare_code(symbol)
     if api is None or not code:
@@ -577,7 +575,7 @@ def fallback_spot_quote(symbol: str) -> dict[str, Any] | None:
     return None
 
 
-def fallback_order_book(symbol: str):
+def fallback_order_book(symbol: str) -> StockOrderBook | None:
     for fn in (tencent_order_book, zzshare_order_book):
         try:
             res = fn(symbol)

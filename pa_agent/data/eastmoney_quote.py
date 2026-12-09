@@ -1,17 +1,72 @@
-"""Parse East Money push2 quote payloads (五档/十档 + 逐笔)."""
+"""East Money push2 order-book models, ten-depth field spec, and payload parser.
+
+Pure leaf module with zero internal ``pa_agent`` imports so both
+``eastmoney_client`` and ``ashare_fallback`` can depend on it acyclically.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
 
-from pa_agent.data.eastmoney_quote_api import (
-    ASK_FIELD_PAIRS,
-    BID_FIELD_PAIRS,
-    FREE_DEPTH_LEVELS,
-    L2_ASK_EXTENDED,
-    L2_BID_EXTENDED,
-    L2_DEPTH_LEVELS,
+FREE_DEPTH_LEVELS = 5
+L2_DEPTH_LEVELS = 10
+
+# Sell price/volume field pairs: (卖1)..(卖5)
+_ASK_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
+    ("f39", "f40"),
+    ("f37", "f38"),
+    ("f35", "f36"),
+    ("f33", "f34"),
+    ("f31", "f32"),
 )
+
+# Buy price/volume field pairs: (买1)..(买5)
+_BID_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
+    ("f19", "f20"),
+    ("f17", "f18"),
+    ("f15", "f16"),
+    ("f13", "f14"),
+    ("f11", "f12"),
+)
+
+# L2 extended depth pairs (fltt=1, 卖6..卖10 / 买6..买10)
+_L2_ASK_EXTENDED: tuple[tuple[str, str], ...] = (
+    ("f29", "f30"),
+    ("f27", "f28"),
+    ("f25", "f26"),
+    ("f23", "f24"),
+    ("f21", "f22"),
+)
+_L2_BID_EXTENDED: tuple[tuple[str, str], ...] = (
+    ("f9", "f10"),
+    ("f7", "f8"),
+    ("f5", "f6"),
+    ("f3", "f4"),
+    ("f1", "f2"),
+)
+
+# Complete ten-depth ``fields`` query string expected by ``/api/qt/stock/get``
+# with ``fltt=1`` (reverse-engineered from East Money vendor.js; passing a
+# narrow subset causes f11-f40 to come back null).
+_TEN_DEPTH_FIELD_IDS: tuple[str, ...] = (
+    # L1 depth + precision/prev-close/L2 indirection headers
+    "f19", "f59", "f60", "f532", "f39", "f20", "f17", "f531",
+    "f18", "f15", "f16", "f13", "f14", "f11", "f12", "f40",
+    "f37", "f38", "f35", "f36", "f33", "f34", "f31", "f32",
+    "f530",
+    # Core OHLCV + symbol metadata
+    "f43", "f57", "f58", "f170", "f44", "f45", "f46", "f47", "f48",
+    # L2 extended ask/bid price & volume slots (卖10..卖6, 买10..买6)
+    "f21", "f23", "f25", "f27", "f29",
+    "f22", "f24", "f26", "f28", "f30",
+    "f1", "f3", "f5", "f7", "f9",
+    "f2", "f4", "f6", "f8", "f10",
+    # Depth auxiliary indicators
+    "f206", "f207", "f208", "f209", "f210",
+    "f211", "f212", "f213", "f214", "f215",
+    "f221", "f222",
+)
+TEN_DEPTH_FIELDS: str = ",".join(_TEN_DEPTH_FIELD_IDS)
 
 
 @dataclass(frozen=True)
@@ -35,15 +90,7 @@ class StockOrderBook:
     bids: list[OrderBookLevel] = field(default_factory=list)
     asks: list[OrderBookLevel] = field(default_factory=list)
     depth_levels: int = FREE_DEPTH_LEVELS
-    depth_source: str = "push2_free"  # push2_free | push2_l2
-
-
-@dataclass(frozen=True)
-class TickTrade:
-    time: str
-    price: float
-    volume: int
-    side_hint: str
+    depth_source: str = "push2_free"  # push2_free | push2_l2 | tencent_free | zzshare_free
 
 
 def _to_float(raw: Any) -> float | None:
@@ -60,18 +107,6 @@ def _to_int(raw: Any) -> int:
     if val is None:
         return 0
     return int(val)
-
-
-def _parse_side(levels: list[str]) -> str:
-    if len(levels) < 5:
-        return "—"
-    flag = (levels[4] or "").strip()
-    return {
-        "1": "买",
-        "2": "卖",
-        "0": "中性",
-        "4": "竞价",
-    }.get(flag, flag or "—")
 
 
 def _infer_fltt(payload: dict[str, Any]) -> int:
@@ -133,11 +168,11 @@ def parse_order_book_payload(
     if price is None:
         return None
 
-    asks = _levels_from_pairs(payload, ASK_FIELD_PAIRS, fltt=flt)
-    bids = _levels_from_pairs(payload, BID_FIELD_PAIRS, fltt=flt)
+    asks = _levels_from_pairs(payload, _ASK_FIELD_PAIRS, fltt=flt)
+    bids = _levels_from_pairs(payload, _BID_FIELD_PAIRS, fltt=flt)
 
-    l2_asks = _levels_from_pairs(payload, L2_ASK_EXTENDED, fltt=flt)
-    l2_bids = _levels_from_pairs(payload, L2_BID_EXTENDED, fltt=flt)
+    l2_asks = _levels_from_pairs(payload, _L2_ASK_EXTENDED, fltt=flt)
+    l2_bids = _levels_from_pairs(payload, _L2_BID_EXTENDED, fltt=flt)
     if l2_asks or l2_bids:
         asks = asks + l2_asks
         bids = bids + l2_bids
@@ -163,29 +198,3 @@ def parse_order_book_payload(
         depth_levels=depth,
         depth_source=source,
     )
-
-
-def parse_tick_lines(lines: list[str], *, tail: int = 30) -> list[TickTrade]:
-    """Parse ``details`` strings: ``HH:MM:SS,price,volume,?,side``."""
-    out: list[TickTrade] = []
-    for raw in lines:
-        text = (raw or "").strip()
-        if not text:
-            continue
-        parts = text.split(",")
-        if len(parts) < 3:
-            continue
-        price = _to_float(parts[1])
-        if price is None:
-            continue
-        out.append(
-            TickTrade(
-                time=parts[0],
-                price=price,
-                volume=_to_int(parts[2]),
-                side_hint=_parse_side(parts),
-            )
-        )
-    if tail > 0 and len(out) > tail:
-        return out[-tail:]
-    return out

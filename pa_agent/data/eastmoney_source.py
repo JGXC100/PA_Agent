@@ -8,36 +8,44 @@ from datetime import timedelta
 from typing import Any
 
 from pa_agent.data.ashare_common import (
-    PRESET_SYMBOLS as _PRESET_SYMBOLS,
+    apply_session_quote_to_forming_row,
     ashare_after_close_today as _ashare_after_close_today,
     ashare_head_bar_live as _ashare_head_bar_live,
     ashare_session_open as _ashare_session_open,
     ashare_trading_day as _ashare_trading_day,
+    bar_trade_date,
     cn_now as _cn_now,
     ensure_today_closed_daily_bar,
     ensure_today_forming_daily_bar,
     index_symbol_for_api as _index_symbol_for_api,
     is_index_symbol,
-    merge_ohlcv as _merge_ohlcv,
     normalize_ashare_symbol,
     resample_rows_to_4h as _resample_rows_to_4h,
     row_time_to_ts_ms as _row_time_to_ts_ms,
     rows_to_kline_bars as _rows_to_kline_bars,
 )
+from pa_agent.data.ashare_fallback import (
+    TENCENT_MINUTE_MAX_BARS,
+    fallback_order_book,
+    tencent_minute,
+    tencent_period,
+)
 from pa_agent.data.base import DataSource, DataSourceTransientError, KlineBar
 from pa_agent.data.refresh_policy import snapshot_cache_ttl_s
 from pa_agent.data.eastmoney_baostock import (
-    _BaostockSession,
     eastmoney_rolling_cap,
     fetch_daily_history_baostock,
     fetch_minute_history_baostock,
+    logout_baostock,
 )
 from pa_agent.data.eastmoney_client import (
     EastMoneyTransientError,
     fetch_hot_stock_codes,
     fetch_index_daily,
+    fetch_spot_price,
     fetch_stock_daily,
     fetch_stock_minute,
+    fetch_stock_order_book,
     fetch_stock_period_recent,
     is_transient_http_error,
 )
@@ -130,9 +138,11 @@ def _call_within_budget(fn: Any, budget_s: float) -> tuple[bool, Any]:
 
 def _free_order_book(symbol: str) -> Any:
     """免费备用源盘口（腾讯 → zzshare），约 0.2s。"""
-    from pa_agent.data.eastmoney_client import _fallback_order_book
-
-    return _fallback_order_book(symbol)
+    try:
+        return fallback_order_book(symbol)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("order book fallback failed for %s: %s", symbol, exc)
+        return None
 
 
 def _em_rows_to_bars_asc(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -157,20 +167,29 @@ def _em_rows_to_bars_asc(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class EastMoneySource(DataSource):
     """Poll East Money push2his APIs for A-share OHLCV (no AkShare)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        quote_budget_s: float = _QUOTE_BUDGET_S,
+        kline_budget_s: float = _KLINE_BUDGET_S,
+        baostock_budget_s: float = _BAOSTOCK_BUDGET_S,
+    ) -> None:
         self._symbol: str = ""
         self._timeframe: str = ""
         self._connected: bool = False
         self._snap_cache_n: int = 0
         self._snap_cache_ts: float = 0.0
         self._snap_cache_bars: list[KlineBar] = []
+        self._quote_budget_s: float = quote_budget_s
+        self._kline_budget_s: float = kline_budget_s
+        self._baostock_budget_s: float = baostock_budget_s
 
     def connect(self) -> None:
         self._connected = True
         logger.info("EastMoneySource connected")
 
     def disconnect(self) -> None:
-        _BaostockSession.logout()
+        logout_baostock()
         self._connected = False
         logger.info("EastMoneySource disconnected")
 
@@ -217,10 +236,8 @@ class EastMoneySource(DataSource):
         """盘口（五档）：东方财富优先；超预算/熔断时改用免费备用源。"""
         if _quote_cooling_down():
             return _free_order_book(self._symbol)
-        from pa_agent.data.eastmoney_client import fetch_stock_order_book
-
         ok, book = _call_within_budget(
-            lambda: fetch_stock_order_book(self._symbol), _QUOTE_BUDGET_S
+            lambda: fetch_stock_order_book(self._symbol), self._quote_budget_s
         )
         if not ok:
             _mark_quote_down("盘口超时")
@@ -230,10 +247,8 @@ class EastMoneySource(DataSource):
     def _spot_price(self) -> float | None:
         """最新价：东方财富优先；超预算/熔断时用免费备用源盘口价。"""
         if not _quote_cooling_down():
-            from pa_agent.data.eastmoney_client import fetch_spot_price
-
             ok, price = _call_within_budget(
-                lambda: fetch_spot_price(self._symbol), _QUOTE_BUDGET_S
+                lambda: fetch_spot_price(self._symbol), self._quote_budget_s
             )
             if ok:
                 return price
@@ -346,8 +361,6 @@ class EastMoneySource(DataSource):
         原先东财滚动窗口不够就直接转 Baostock，而 Baostock 现在单次要 90s 上下
         （实测 4h n=60 走了 88s），所以把 Baostock 挪到最后并限时。
         """
-        from pa_agent.data.ashare_fallback import TENCENT_MINUTE_MAX_BARS
-
         if want <= TENCENT_MINUTE_MAX_BARS:
             rows = self._try_tencent_minute(symbol, period, want)
             if rows:
@@ -359,21 +372,19 @@ class EastMoneySource(DataSource):
             return []
         ok, rows_bs = _call_within_budget(
             lambda: fetch_minute_history_baostock(symbol, timeframe, max(want, 1)),
-            _BAOSTOCK_BUDGET_S,
+            self._baostock_budget_s,
         )
         if not ok:
-            logger.info("Baostock %s 分钟线超预算（%.0fs），放弃", timeframe, _BAOSTOCK_BUDGET_S)
+            logger.info("Baostock %s 分钟线超预算（%.0fs），放弃", timeframe, self._baostock_budget_s)
             return []
         return list(rows_bs or [])
 
     def _try_tencent_minute(
         self, symbol: str, period: str, want: int
     ) -> list[dict[str, Any]]:
-        from pa_agent.data.ashare_fallback import tencent_minute
-
         ok, raw = _call_within_budget(
             lambda: tencent_minute(symbol, period=period, start_date="", end_date=""),
-            _KLINE_BUDGET_S,
+            self._kline_budget_s,
         )
         if not ok or not raw:
             return []
@@ -399,10 +410,10 @@ class EastMoneySource(DataSource):
                 adjust=adjust,
                 is_index=idx,
             ),
-            _KLINE_BUDGET_S,
+            self._kline_budget_s,
         )
         if not ok:
-            logger.info("东方财富 %s 分钟线超预算（%.0fs）", period, _KLINE_BUDGET_S)
+            logger.info("东方财富 %s 分钟线超预算（%.0fs）", period, self._kline_budget_s)
             return []
         if not raw:
             return []
@@ -444,18 +455,16 @@ class EastMoneySource(DataSource):
         self, symbol: str, timeframe: str, want: int, adjust: str
     ) -> list[dict[str, Any]]:
         """腾讯日/周/月线（三入口轮换，不封 IP）。超过 640 根时交给东财。"""
-        from pa_agent.data.ashare_fallback import tencent_period
-
         if want > 640:
             return []
         ok, raw = _call_within_budget(
             lambda: tencent_period(
                 symbol, timeframe=timeframe, count=want, adjust=adjust
             ),
-            _KLINE_BUDGET_S,
+            self._kline_budget_s,
         )
         if not ok:
-            logger.info("腾讯 K 线超预算（%.0fs），改用东方财富", _KLINE_BUDGET_S)
+            logger.info("腾讯 K 线超预算（%.0fs），改用东方财富", self._kline_budget_s)
             return []
         if not raw:
             return []
@@ -476,7 +485,7 @@ class EastMoneySource(DataSource):
             idx = _index_symbol_for_api(symbol)
             ok, raw = _call_within_budget(
                 lambda: fetch_index_daily(idx, start_date=start, end_date=end),
-                _KLINE_BUDGET_S,
+                self._kline_budget_s,
             )
             if not ok or not raw:
                 return []
@@ -488,7 +497,7 @@ class EastMoneySource(DataSource):
                 lambda: fetch_stock_period_recent(
                     code, timeframe=timeframe, n=want, adjust=adjust
                 ),
-                _KLINE_BUDGET_S,
+                self._kline_budget_s,
             )
             if not ok or not raw:
                 return []
@@ -496,10 +505,10 @@ class EastMoneySource(DataSource):
 
         ok, raw = _call_within_budget(
             lambda: fetch_stock_daily(code, start_date=start, end_date=end, adjust=adjust),
-            _KLINE_BUDGET_S,
+            self._kline_budget_s,
         )
         if not ok:
-            logger.info("东方财富 K 线超预算（%.0fs）", _KLINE_BUDGET_S)
+            logger.info("东方财富 K 线超预算（%.0fs）", self._kline_budget_s)
             return []
         if not raw:
             return []
@@ -509,10 +518,10 @@ class EastMoneySource(DataSource):
         """Baostock 兜底（TCP，历史长但很慢：实测 94s+）。"""
         ok, rows = _call_within_budget(
             lambda: fetch_daily_history_baostock(symbol, want),
-            _BAOSTOCK_BUDGET_S,
+            self._baostock_budget_s,
         )
         if not ok:
-            logger.info("Baostock 日线超预算（%.0fs），放弃", _BAOSTOCK_BUDGET_S)
+            logger.info("Baostock 日线超预算（%.0fs），放弃", self._baostock_budget_s)
             return []
         return list(rows or [])
 
@@ -528,8 +537,6 @@ class EastMoneySource(DataSource):
         last = rows_asc[-1]
 
         if daily:
-            from pa_agent.data.ashare_common import apply_session_quote_to_forming_row
-
             book = self._order_book()
             if book is not None and book.price > 0:
                 apply_session_quote_to_forming_row(
@@ -555,8 +562,6 @@ class EastMoneySource(DataSource):
         price = self._spot_price()
         if price is None:
             return
-        from pa_agent.data.ashare_common import apply_session_quote_to_forming_row
-
         apply_session_quote_to_forming_row(last, price=price, daily=False)
 
     def _ensure_today_closed_bar(self, rows_asc: list[dict[str, Any]]) -> None:
@@ -566,8 +571,6 @@ class EastMoneySource(DataSource):
         分析时最后一根 K 线停在昨天。此方法通过东方财富五档/现价接口获取
         当日完整 OHLCV 并补充为已收盘 K 线。
         """
-        from pa_agent.data.ashare_common import bar_trade_date
-
         if not rows_asc:
             return
         today = _cn_now().date()
