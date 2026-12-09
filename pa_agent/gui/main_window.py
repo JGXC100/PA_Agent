@@ -4289,6 +4289,11 @@ class MainWindow(QMainWindow):
         """内部使用：启动时检测到 API Key 未配置时直接打开 AI 模型设置."""
         self._open_ai_model_settings_dialog(focus_api_key=focus_api_key)
 
+    def _apply_runtime_settings(self, settings: Any) -> None:
+        """Synchronize AppContext and DebugWidget with updated Settings."""
+        self._ctx.apply_settings(settings)
+        self._debug_widget.set_api_key(getattr(settings.provider, "api_key", "") or "")
+
     def _open_ai_model_settings_dialog(self, *, focus_api_key: bool = False) -> None:
         """打开 AI 模型设置对话框."""
         from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
@@ -4302,9 +4307,7 @@ class MainWindow(QMainWindow):
         if focus_api_key:
             dlg.focus_api_key_field()
         if dlg.exec():
-            self._ctx.apply_settings(settings)
-            key = getattr(settings.provider, "api_key", "") or ""
-            self._debug_widget.set_api_key(key)
+            self._apply_runtime_settings(settings)
             self._ai_sidebar.bind_settings(settings)
             self._update_ai_mode_label()
             self._refresh_api_key_ui_state()
@@ -4333,7 +4336,7 @@ class MainWindow(QMainWindow):
         dlg = GeneralSettingsDialog(settings, parent=self)
         dlg.set_decision_flow_play_handler(self._trigger_decision_flow_playback)
         if dlg.exec():
-            self._ctx.apply_settings(settings)
+            self._apply_runtime_settings(settings)
             self._ai_sidebar.bind_settings(settings)
             self._apply_chart_display_settings()
 

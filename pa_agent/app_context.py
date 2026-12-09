@@ -52,13 +52,22 @@ class AppContext:
     def apply_settings(self, settings: Any) -> None:
         """Synchronize long-lived runtime components with updated Settings."""
         from pa_agent.ai.provider import LLMClient
+        from pa_agent.ai.session_ledger import SessionTokenLedger
         from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
         from pa_agent.util.logging import update_api_key
 
-        if self.ledger is not None and int(settings.provider.context_window) <= 0:
-            raise ValueError("context_window must be positive")
+        if self.ledger is not None:
+            SessionTokenLedger.validate_limits(
+                context_window=settings.provider.context_window,
+                warn_pct=settings.general.context_warning_threshold_pct,
+            )
 
         new_client = LLMClient(settings.provider, logger_=self.logger)
+        new_adjudicator = (
+            self._build_adjudicator(settings.validation)
+            if self.adjudicator is not None
+            else None
+        )
 
         self.settings = settings
         apply_kline_adjust_from_settings(settings)
@@ -74,8 +83,8 @@ class AppContext:
             )
         if self.assembler is not None:
             self.assembler.set_prompt_settings(settings.prompt)
-        if self.adjudicator is not None:
-            self.adjudicator = self._build_adjudicator(settings.validation)
+        if new_adjudicator is not None:
+            self.adjudicator = new_adjudicator
 
     @classmethod
     def bootstrap(cls) -> "AppContext":

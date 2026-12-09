@@ -159,3 +159,34 @@ def test_update_limits_rejects_non_positive_context_window(bad_window: int):
     assert updated_events == []
     assert ledger.breakdown()["context_window"] == 1000
     assert ledger.context_used == 300
+
+
+def test_validate_limits_coerces_valid_values_and_rejects_invalid():
+    assert SessionTokenLedger.validate_limits(context_window=2000, warn_pct=75) == (2000, 75.0)
+
+    with pytest.raises(ValueError, match="context_window must be positive"):
+        SessionTokenLedger.validate_limits(context_window=0, warn_pct=80.0)
+
+    with pytest.raises(ValueError):
+        SessionTokenLedger.validate_limits(context_window=2000, warn_pct="not-a-number")  # type: ignore[arg-type]
+
+
+def test_update_limits_rejects_invalid_warn_pct_atomically():
+    ledger = SessionTokenLedger(context_window=1000, warn_pct=80.0)
+    ledger.add(_usage(500, 0))
+    updated_events: list[dict] = []
+    threshold_events: list[str] = []
+    ledger.updated.connect(updated_events.append)
+    ledger.threshold_crossed.connect(lambda level, _bd: threshold_events.append(level))
+
+    with pytest.raises(ValueError):
+        ledger.update_limits(context_window=2000, warn_pct="not-a-number")  # type: ignore[arg-type]
+
+    # Context window, breakdown, and signals must remain untouched.
+    assert updated_events == []
+    assert ledger.breakdown()["context_window"] == 1000
+    assert ledger.breakdown()["context_pct"] == 50.0
+
+    # Original 80% threshold on the 1000-token window still fires at 800 tokens.
+    ledger.add(_usage(300, 0))
+    assert threshold_events == ["yellow"]
