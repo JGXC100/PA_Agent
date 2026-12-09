@@ -275,6 +275,14 @@ class MainWindow(QMainWindow):
         self._demo_replayer: Any = None
         self._demo_auto_next_armed = False
         self._demo_waiting_flow_playback = False
+        self._demo_next_timer = QTimer(self)
+        self._demo_next_timer.setSingleShot(True)
+        self._demo_next_timer.timeout.connect(self._on_demo_next_timer_fired)
+        self._demo_flow_fallback_timer = QTimer(self)
+        self._demo_flow_fallback_timer.setSingleShot(True)
+        self._demo_flow_fallback_timer.timeout.connect(
+            self._on_demo_flow_fallback_timer_fired
+        )
         self._startup_api_key_check_done = False
         self._startup_tv_connectivity_check_done = False
         self._symbol_switch_timer: QTimer | None = None
@@ -1874,7 +1882,12 @@ class MainWindow(QMainWindow):
             if pending_arm is not None:
                 self._pending_arm_after_first_frame = None
                 QTimer.singleShot(
-                    0, lambda args=pending_arm: self._arm_wait_for_bar_close(*args)
+                    0,
+                    lambda args=pending_arm: (
+                        self._arm_wait_for_bar_close(*args)
+                        if self._ui_is_alive()
+                        else None
+                    ),
                 )
             from pa_agent.data.bar_close_wait import current_forming_ts
 
@@ -2669,26 +2682,27 @@ class MainWindow(QMainWindow):
 
     def _schedule_next_auto_demo(self, *, delay_ms: int = 650) -> None:
         """In auto demo mode, schedule the next random record replay."""
-        from PyQt6.QtCore import QTimer
-
+        if not self._ui_is_alive():
+            return
         if not self._demo_mode or self._demo_mode_kind != "auto":
             return
         if self._demo_auto_next_armed:
             return
         self._demo_auto_next_armed = True
+        self._demo_next_timer.start(max(60, int(delay_ms)))
 
-        def _go() -> None:
-            self._demo_auto_next_armed = False
-            if not self._demo_mode or self._demo_mode_kind != "auto":
-                return
-            path, record = self._try_load_random_demo_record()
-            if path is None or record is None:
-                self._status_bar.showMessage("自动演示：未找到可用记录，已停止")
-                self._exit_demo_mode()
-                return
-            self._enter_demo_mode(path, record)
-
-        QTimer.singleShot(max(60, int(delay_ms)), _go)
+    def _on_demo_next_timer_fired(self) -> None:
+        if not self._ui_is_alive():
+            return
+        self._demo_auto_next_armed = False
+        if not self._demo_mode or self._demo_mode_kind != "auto":
+            return
+        path, record = self._try_load_random_demo_record()
+        if path is None or record is None:
+            self._status_bar.showMessage("自动演示：未找到可用记录，已停止")
+            self._exit_demo_mode()
+            return
+        self._enter_demo_mode(path, record)
 
     def _enter_demo_mode(
         self,
@@ -2806,8 +2820,9 @@ class MainWindow(QMainWindow):
     def _on_demo_replay_done(self) -> None:
         """End demo analysis-in-progress state after replay completes."""
         from pathlib import Path
-        from PyQt6.QtCore import QTimer
 
+        if not self._ui_is_alive():
+            return
         self._analysis_in_progress = False
         self._record_rendered_for_run = False
         self._update_submit_button_state()
@@ -2820,22 +2835,23 @@ class MainWindow(QMainWindow):
         if self._demo_mode and self._demo_mode_kind == "auto":
             # Wait for decision-flow playback to complete before switching records.
             self._demo_waiting_flow_playback = True
-
-            def _fallback_if_no_flow_started() -> None:
-                if not self._demo_mode or self._demo_mode_kind != "auto":
-                    return
-                if not self._demo_waiting_flow_playback:
-                    return
-                flow = getattr(self, "_decision_flow_viz_panel", None)
-                if flow is not None and getattr(flow, "is_playing", None) and flow.is_playing():
-                    return
-                # No playback started (no path), proceed to next record.
-                self._demo_waiting_flow_playback = False
-                self._status_bar.showMessage("自动演示：准备下一条…")
-                self._schedule_next_auto_demo()
-
             # Give _present_decision_flow_playback() a moment to start play_path().
-            QTimer.singleShot(450, _fallback_if_no_flow_started)
+            self._demo_flow_fallback_timer.start(450)
+
+    def _on_demo_flow_fallback_timer_fired(self) -> None:
+        if not self._ui_is_alive():
+            return
+        if not self._demo_mode or self._demo_mode_kind != "auto":
+            return
+        if not self._demo_waiting_flow_playback:
+            return
+        flow = getattr(self, "_decision_flow_viz_panel", None)
+        if flow is not None and getattr(flow, "is_playing", None) and flow.is_playing():
+            return
+        # No playback started (no path), proceed to next record.
+        self._demo_waiting_flow_playback = False
+        self._status_bar.showMessage("自动演示：准备下一条…")
+        self._schedule_next_auto_demo()
 
     def _on_demo_flow_playback_finished(self) -> None:
         """After flow-viz playback completes, return to stream in auto demo mode."""
@@ -2855,6 +2871,12 @@ class MainWindow(QMainWindow):
         """Leave demo mode and restore live controls."""
         self._demo_auto_next_armed = False
         self._demo_waiting_flow_playback = False
+        for timer in (
+            getattr(self, "_demo_next_timer", None),
+            getattr(self, "_demo_flow_fallback_timer", None),
+        ):
+            if _qobject_alive(timer):
+                timer.stop()
         if self._demo_replayer is not None:
             self._demo_replayer.stop()
             self._demo_replayer.deleteLater()
@@ -4004,8 +4026,8 @@ class MainWindow(QMainWindow):
 
     def _present_decision_flow_playback(self, *, force_play: bool = False) -> None:
         """Show decision-flow tab, then start path animation."""
-        from PyQt6.QtCore import QTimer
-
+        if not self._ui_is_alive():
+            return
         flow_viz = getattr(self, "_decision_flow_viz_panel", None)
         sidebar = getattr(self, "_ai_sidebar", None)
         if flow_viz is None or sidebar is None:
@@ -4014,7 +4036,7 @@ class MainWindow(QMainWindow):
             return
         sidebar.focus_decision_flow_viz()
         flow_viz.schedule_refit_view(delay_ms=0)
-        QTimer.singleShot(120, flow_viz.play_path)
+        flow_viz.schedule_play_path(120)
 
     def _on_worker_done(self) -> None:
         """Reset in-progress flag and re-enable the submit button."""
@@ -4060,6 +4082,16 @@ class MainWindow(QMainWindow):
         """Stop background work before Qt destroys widgets."""
         self._window_closing = True
         try:
+            for timer in (
+                getattr(self, "_demo_next_timer", None),
+                getattr(self, "_demo_flow_fallback_timer", None),
+                getattr(self, "_symbol_switch_timer", None),
+            ):
+                if _qobject_alive(timer):
+                    timer.stop()
+            flow_viz = getattr(self, "_decision_flow_viz_panel", None)
+            if flow_viz is not None and _qobject_alive(flow_viz):
+                flow_viz.stop_timers()
             self._cancel_analysis_worker()
             self._cancel_snapshot_fetch_worker()
             self._stop_refresh_loop()
@@ -4093,11 +4125,15 @@ class MainWindow(QMainWindow):
             self._startup_tv_connectivity_check_done = True
             QTimer.singleShot(0, self._on_startup_tv_connectivity_check)
     def _on_startup_tv_connectivity_check(self) -> None:
+        if not self._ui_is_alive():
+            return
         if self._current_data_source_kind() != "tradingview":
             return
         self._ensure_tradingview_reachable()
 
     def _on_startup_api_key_check(self) -> None:
+        if not self._ui_is_alive():
+            return
         self._refresh_api_key_ui_state()
         if not self._has_api_key_configured():
             QMessageBox.information(

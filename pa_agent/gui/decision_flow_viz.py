@@ -5,9 +5,10 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
+    QCloseEvent,
     QColor,
     QFont,
     QLinearGradient,
@@ -27,7 +28,18 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt6.QtCore import pyqtSignal
+
+
+def _qobject_alive(obj: QObject | None) -> bool:
+    """True when the underlying C++ QObject has not been deleted."""
+    if obj is None:
+        return False
+    try:
+        from PyQt6 import sip
+
+        return not sip.isdeleted(obj)
+    except Exception:  # noqa: BLE001
+        return True
 
 from pa_agent.ai.decision_tree import (
     _BRANCH_DISPLAY_ZH,
@@ -800,6 +812,9 @@ class DecisionFlowVizPanel(QWidget):
         self._last_trace_kw: dict[str, Any] | None = None
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
+        self._auto_play_timer = QTimer(self)
+        self._auto_play_timer.setSingleShot(True)
+        self._auto_play_timer.timeout.connect(self._on_auto_play_timeout)
         self._fx_timer = QTimer(self)
         self._fx_timer.timeout.connect(self._on_fx_tick)
         self._fx_timer.start(_FX_TICK_MS)
@@ -891,14 +906,53 @@ class DecisionFlowVizPanel(QWidget):
         self._settings = settings
         self.schedule_refit_view()
 
+    def _is_view_alive(self) -> bool:
+        return (
+            _qobject_alive(self)
+            and _qobject_alive(self._view)
+            and _qobject_alive(self._scene)
+            and _qobject_alive(self._play_status)
+        )
+
+    def stop_timers(self) -> None:
+        """Stop all widget-owned timers so no callback fires after teardown."""
+        self._play_active = False
+        for timer in (
+            self._auto_play_timer,
+            self._play_timer,
+            self._fx_timer,
+            self._refit_timer,
+        ):
+            if _qobject_alive(timer):
+                timer.stop()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self.stop_timers()
+        super().closeEvent(event)
+
+    def schedule_play_path(self, delay_ms: int = 120) -> None:
+        """Schedule deferred path playback owned by this widget's lifecycle."""
+        if not self._is_view_alive() or not _qobject_alive(self._auto_play_timer):
+            return
+        self._auto_play_timer.start(max(0, int(delay_ms)))
+
+    def _on_auto_play_timeout(self) -> None:
+        if not self._is_view_alive():
+            return
+        self.play_path()
+
     def schedule_refit_view(self, *, delay_ms: int = 0) -> None:
         """Defer refit until the graphics view has a real viewport size."""
+        if not self._is_view_alive() or not _qobject_alive(self._refit_timer):
+            return
         if self._last_trace_kw is None and not self._last_placed:
             return
         self._refit_attempts = 0
         self._refit_timer.start(max(0, delay_ms))
 
     def _try_refit_view(self) -> None:
+        if not self._is_view_alive():
+            return
         if self._play_active:
             return
         if self._last_trace_kw is None and not self._last_placed:
@@ -906,9 +960,9 @@ class DecisionFlowVizPanel(QWidget):
         if not self.isVisible():
             return
         vp = self._view.viewport()
-        if vp.width() < 8 or vp.height() < 8:
+        if vp is None or vp.width() < 8 or vp.height() < 8:
             self._refit_attempts += 1
-            if self._refit_attempts < 30:
+            if self._refit_attempts < 30 and _qobject_alive(self._refit_timer):
                 self._refit_timer.start(100)
             return
         self.refit_view()
@@ -927,12 +981,16 @@ class DecisionFlowVizPanel(QWidget):
         return bool(getattr(self._settings.general, "decision_flow_auto_play", False))
 
     def _on_fx_tick(self) -> None:
+        if not self._is_view_alive():
+            return
         global _ANIM_PHASE
         _ANIM_PHASE = (_ANIM_PHASE + 0.06) % 1000.0
         self._scene.update(self._scene.sceneRect())
 
     def play_path(self) -> bool:
         """Play camera animation along the current AI path."""
+        if not self._is_view_alive():
+            return False
         if not self._last_placed:
             self._play_status.setText("暂无可播放路径，请先完成一次分析")
             return False
@@ -969,10 +1027,13 @@ class DecisionFlowVizPanel(QWidget):
         return super().eventFilter(obj, event)
 
     def _stop_playback(self, *, user_cancelled: bool = False) -> None:
-        self._play_timer.stop()
+        if _qobject_alive(self._play_timer):
+            self._play_timer.stop()
         self._play_active = False
         self._play_points = []
         self._play_index = 0
+        if not self._is_view_alive():
+            return
         self._view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         if user_cancelled:
             self._play_status.setText("已手动停止播放")
@@ -980,6 +1041,8 @@ class DecisionFlowVizPanel(QWidget):
             self._play_status.setText("")
 
     def _start_playback(self, placed: list[_Placed]) -> None:
+        if not self._is_view_alive():
+            return
         self._stop_playback()
         secs = max(3, self._play_duration_seconds())
         total_steps = max(40, (secs * 1000) // _PLAY_TICK_MS)
@@ -992,9 +1055,13 @@ class DecisionFlowVizPanel(QWidget):
         self._view.setDragMode(QGraphicsView.DragMode.NoDrag)
         self._play_status.setText("路径播放中…（点击画面可停止）")
         self._on_play_tick()
-        self._play_timer.start(_PLAY_TICK_MS)
+        if _qobject_alive(self._play_timer):
+            self._play_timer.start(_PLAY_TICK_MS)
 
     def _on_play_tick(self) -> None:
+        if not self._is_view_alive():
+            self._play_active = False
+            return
         if not self._play_active or not self._play_points:
             return
         self._view.centerOn(self._play_points[self._play_index])
@@ -1095,17 +1162,24 @@ class DecisionFlowVizPanel(QWidget):
         panel.set_trace(**self._last_trace_kw)
         layout.addWidget(panel)
         dlg.showMaximized()
-        QTimer.singleShot(180, panel.play_path)
-        dlg.exec()
+        panel.schedule_play_path(180)
+        try:
+            dlg.exec()
+        finally:
+            panel.stop_timers()
 
     def refit_view(self) -> None:
         """Re-apply default zoom (e.g. after user changes decision_flow_default_zoom_pct)."""
+        if not self._is_view_alive():
+            return
         if self._last_trace_kw is None and not self._last_placed:
             return
         self._fit_scene(self._last_rect)
         self._needs_initial_refit = False
 
     def clear(self) -> None:
+        if _qobject_alive(self._auto_play_timer):
+            self._auto_play_timer.stop()
         self._stop_playback()
         self._last_trace_kw = None
         self._last_placed = []
