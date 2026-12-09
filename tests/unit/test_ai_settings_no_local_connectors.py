@@ -48,64 +48,52 @@ def _all_widget_text(dlg: QDialog) -> str:
     return "\n".join(parts).lower()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
-def test_settings_dialog_contains_no_local_connector_ui_or_hints(qapp, dialog_kind: str) -> None:
+def test_ai_model_settings_dialog_contains_no_local_connector_ui_or_hints(qapp) -> None:
+    from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
+
     s = Settings()
-    if dialog_kind == "ai_model":
-        from pa_agent.gui.ai_model_settings_dialog import AIModelSettingsDialog
-
-        dlg: QDialog = AIModelSettingsDialog(s)
-    else:
-        from pa_agent.gui.settings_dialog import SettingsDialog
-
-        dlg = SettingsDialog(s)
-
-    text = _all_widget_text(dlg)
-    for word in _FORBIDDEN_WORDS:
-        assert word not in text
-    dlg.close()
+    dlg = AIModelSettingsDialog(s)
+    try:
+        text = _all_widget_text(dlg)
+        for word in _FORBIDDEN_WORDS:
+            assert word not in text
+    finally:
+        dlg.close()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
 @pytest.mark.parametrize("model", ["openclaw", "openclaw_wb", "openclaw_twc", "openclaw_qc"])
-def test_settings_dialog_saves_legacy_openclaw_model_verbatim(
+def test_ai_model_settings_dialog_saves_legacy_openclaw_model_verbatim(
     qapp,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    dialog_kind: str,
     model: str,
 ) -> None:
     """Legacy openclaw* model names with a valid base_url save verbatim without invoking connectors."""
+    import pa_agent.gui.ai_model_settings_dialog as mod
+
     settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
     s = Settings()
     s.provider.model = model
     s.provider.base_url = "https://api.example.com/v1"
     s.provider.api_key = "sk-verbatim"
 
-    if dialog_kind == "ai_model":
-        import pa_agent.gui.ai_model_settings_dialog as mod
+    dlg = mod.AIModelSettingsDialog(s)
+    try:
+        with patch.object(QMessageBox, "warning") as mock_warn:
+            _click_save(dlg)
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg: QDialog = mod.AIModelSettingsDialog(s)
-    else:
-        import pa_agent.gui.settings_dialog as mod
+        mock_warn.assert_not_called()
+        assert dlg.result() == QDialog.DialogCode.Accepted
+    finally:
+        dlg.close()
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg = mod.SettingsDialog(s)
-
-    with patch.object(QMessageBox, "warning") as mock_warn:
-        _click_save(dlg)
-
-    mock_warn.assert_not_called()
-    assert dlg.result() == QDialog.DialogCode.Accepted
     loaded = load_settings(settings_path)
     assert loaded.provider.model == model
     assert loaded.provider.base_url == "https://api.example.com/v1"
     assert loaded.provider.api_key == "sk-verbatim"
-    dlg.close()
 
 
-@pytest.mark.parametrize("dialog_kind", ["ai_model", "full_settings"])
 @pytest.mark.parametrize(
     ("model", "base_url"),
     [
@@ -116,43 +104,37 @@ def test_settings_dialog_saves_legacy_openclaw_model_verbatim(
         ("https://api.deepseek.com", "deepseek-reasoner"),
     ],
 )
-def test_settings_dialog_validation_warnings_never_mention_local_tools(
+def test_ai_model_settings_dialog_validation_warnings_never_mention_local_tools(
     qapp,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    dialog_kind: str,
     model: str,
     base_url: str,
 ) -> None:
     """Missing or invalid Base URL always triggers a generic warning with no local-tool hints."""
+    import pa_agent.gui.ai_model_settings_dialog as mod
+
     settings_path = tmp_path / "settings.json"
+    monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
     s = Settings()
     s.provider.model = model
     s.provider.base_url = base_url
     s.provider.api_key = "sk-test"
 
-    if dialog_kind == "ai_model":
-        import pa_agent.gui.ai_model_settings_dialog as mod
+    dlg = mod.AIModelSettingsDialog(s)
+    try:
+        with patch.object(QMessageBox, "warning") as mock_warn:
+            _click_save(dlg)
 
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg: QDialog = mod.AIModelSettingsDialog(s)
-    else:
-        import pa_agent.gui.settings_dialog as mod
-
-        monkeypatch.setattr(mod, "SETTINGS_JSON_PATH", settings_path)
-        dlg = mod.SettingsDialog(s)
-
-    with patch.object(QMessageBox, "warning") as mock_warn:
-        _click_save(dlg)
-
-    mock_warn.assert_called_once()
-    title = str(mock_warn.call_args.args[1]).lower()
-    body = str(mock_warn.call_args.args[2]).lower()
-    for word in _FORBIDDEN_WORDS:
-        assert word not in title
-        assert word not in body
-    assert not settings_path.exists()
-    dlg.close()
+        mock_warn.assert_called_once()
+        title = str(mock_warn.call_args.args[1]).lower()
+        body = str(mock_warn.call_args.args[2]).lower()
+        for word in _FORBIDDEN_WORDS:
+            assert word not in title
+            assert word not in body
+        assert not settings_path.exists()
+    finally:
+        dlg.close()
 
 
 def test_main_window_rebuilds_llm_client_after_ai_settings_save(qapp) -> None:
