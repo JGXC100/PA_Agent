@@ -446,3 +446,182 @@ def test_main_window_delegates_program_error_without_private_orchestrator_access
     assert delegates_to_persist_program_error, (
         "Expected main_window.py to delegate program_error persistence to persist_program_error"
     )
+
+
+DELETED_EASTMONEY_MODULES: tuple[str, ...] = (
+    "pa_agent.data.eastmoney_extended",
+    "pa_agent.data.eastmoney_urls",
+    "pa_agent.data.eastmoney_field_enums",
+    "pa_agent.data.eastmoney_quote_api",
+)
+
+EASTMONEY_ASHARE_SUBGRAPH: tuple[str, ...] = (
+    "pa_agent.data.eastmoney_quote",
+    "pa_agent.data.ashare_limits",
+    "pa_agent.data.ashare_common",
+    "pa_agent.data.ashare_fallback",
+    "pa_agent.data.eastmoney_baostock",
+    "pa_agent.data.eastmoney_client",
+    "pa_agent.data.eastmoney_source",
+)
+
+
+def _pa_agent_imports_in_source(
+    source: str,
+    rel_path: str,
+    caller_mod: str,
+    *,
+    caller_is_package: bool = False,
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """Return ``(lineno, resolved_module, imported_names)`` for all ``pa_agent`` imports."""
+    tree = ast.parse(source, filename=rel_path)
+    found: list[tuple[int, str, tuple[str, ...]]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("pa_agent.") or alias.name == "pa_agent":
+                    found.append((node.lineno, alias.name, ()))
+        elif isinstance(node, ast.ImportFrom):
+            mod = _resolve_import_from_module(
+                node, caller_mod, caller_is_package=caller_is_package
+            )
+            if mod and (mod.startswith("pa_agent.") or mod == "pa_agent"):
+                found.append((node.lineno, mod, tuple(a.name for a in node.names)))
+    return found
+
+
+def _pa_agent_imports_in_file(py_file: Path) -> list[tuple[int, str, tuple[str, ...]]]:
+    return _pa_agent_imports_in_source(
+        py_file.read_text(encoding="utf-8-sig"),
+        py_file.relative_to(REPO_ROOT).as_posix(),
+        _module_name_for_path(py_file),
+        caller_is_package=(py_file.name == "__init__.py"),
+    )
+
+
+def _candidate_imported_modules(mod: str, names: tuple[str, ...]) -> tuple[str, ...]:
+    """Expand ``from pkg import submod`` into both ``pkg`` and ``pkg.submod`` targets."""
+    targets = [mod]
+    for name in names:
+        if name and name != "*":
+            targets.append(f"{mod}.{name}")
+    return tuple(targets)
+
+
+def _find_deleted_eastmoney_import_violations(
+    source: str,
+    rel_path: str,
+    caller_mod: str,
+    *,
+    caller_is_package: bool = False,
+) -> list[str]:
+    violations: list[str] = []
+    for lineno, mod, names in _pa_agent_imports_in_source(
+        source, rel_path, caller_mod, caller_is_package=caller_is_package
+    ):
+        for target in _candidate_imported_modules(mod, names):
+            if any(_is_inside_package(target, dead) for dead in DELETED_EASTMONEY_MODULES):
+                violations.append(f"{rel_path}:{lineno} imports deleted module {target}")
+    return violations
+
+
+def test_deleted_eastmoney_modules_remain_absent_and_unreferenced() -> None:
+    """Removed zero-caller/folded Eastmoney modules must stay deleted and unreferenced."""
+    for mod in DELETED_EASTMONEY_MODULES:
+        rel_file = Path(*mod.split(".")).with_suffix(".py")
+        assert not (REPO_ROOT / rel_file).exists(), f"Deleted module reappeared: {rel_file}"
+
+    violations: list[str] = []
+    for py_file in _iter_python_files(PA_AGENT_DIR) + _iter_python_files(TESTS_DIR):
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        violations.extend(
+            _find_deleted_eastmoney_import_violations(
+                py_file.read_text(encoding="utf-8-sig"),
+                rel,
+                _module_name_for_path(py_file),
+                caller_is_package=(py_file.name == "__init__.py"),
+            )
+        )
+
+    assert not violations, "References to deleted Eastmoney modules:\n" + "\n".join(violations)
+
+    # Guardrail self-check: catches ``from pa_agent.data import <dead>`` & relative forms.
+    for forbidden in (
+        "import pa_agent.data.eastmoney_extended\n",
+        "from pa_agent.data import eastmoney_extended\n",
+        "from . import eastmoney_quote_api\n",
+        "from .eastmoney_urls import quote_page_url\n",
+    ):
+        found = _find_deleted_eastmoney_import_violations(
+            forbidden,
+            "pa_agent/data/eastmoney_source.py",
+            "pa_agent.data.eastmoney_source",
+        )
+        assert found, f"Guardrail missed deleted Eastmoney import form: {forbidden!r}"
+
+
+def test_eastmoney_ashare_data_layer_is_acyclic_and_uses_public_seams() -> None:
+    """Eastmoney/A-share data subgraph must be a DAG with pure leaf quote module and public seams."""
+    # 1. eastmoney_quote.py is a pure leaf with zero internal pa_agent imports.
+    quote_file = PA_AGENT_DIR / "data" / "eastmoney_quote.py"
+    quote_imports = _pa_agent_imports_in_file(quote_file)
+    assert quote_imports == [], f"eastmoney_quote.py must have zero pa_agent imports: {quote_imports}"
+
+    # 2. ashare_fallback.py must never import eastmoney_client or eastmoney_source.
+    fallback_file = PA_AGENT_DIR / "data" / "ashare_fallback.py"
+    forbidden_fallback_targets = {
+        "pa_agent.data.eastmoney_client",
+        "pa_agent.data.eastmoney_source",
+    }
+    bad_fallback = [
+        f"L{ln}: {target}"
+        for ln, mod, names in _pa_agent_imports_in_file(fallback_file)
+        for target in _candidate_imported_modules(mod, names)
+        if target in forbidden_fallback_targets
+    ]
+    assert not bad_fallback, f"Reverse import in ashare_fallback.py: {bad_fallback}"
+
+    # 3. Every module in the Eastmoney/A-share subgraph imports only public symbols across modules.
+    private_cross: list[str] = []
+    for mod in EASTMONEY_ASHARE_SUBGRAPH:
+        path = REPO_ROOT.joinpath(*mod.split(".")).with_suffix(".py")
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for ln, target_mod, names in _pa_agent_imports_in_file(path):
+            for name in names:
+                if name.startswith("_"):
+                    private_cross.append(f"{rel}:{ln} imports private symbol {target_mod}.{name}")
+    assert not private_cross, "Private cross-module imports in Eastmoney/A-share layer:\n" + "\n".join(
+        private_cross
+    )
+
+    # 4. Whole Eastmoney/A-share subgraph has zero directed import cycles
+    #    (covering both ``from pkg.sub import x`` and ``from pkg import sub`` / ``from . import sub``).
+    subgraph_set = set(EASTMONEY_ASHARE_SUBGRAPH)
+    adj: dict[str, set[str]] = {mod: set() for mod in EASTMONEY_ASHARE_SUBGRAPH}
+    for mod in EASTMONEY_ASHARE_SUBGRAPH:
+        path = REPO_ROOT.joinpath(*mod.split(".")).with_suffix(".py")
+        for _ln, target_mod, names in _pa_agent_imports_in_file(path):
+            for target in _candidate_imported_modules(target_mod, names):
+                if target in subgraph_set and target != mod:
+                    adj[mod].add(target)
+
+    # Standard 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done).
+    state: dict[str, int] = {mod: 0 for mod in EASTMONEY_ASHARE_SUBGRAPH}
+    cycles: list[str] = []
+
+    def _dfs(node: str, trail: list[str]) -> None:
+        state[node] = 1
+        for nxt in sorted(adj[node]):
+            if state[nxt] == 1:
+                idx = trail.index(nxt)
+                cycles.append(" -> ".join([*trail[idx:], nxt]))
+            elif state[nxt] == 0:
+                _dfs(nxt, [*trail, nxt])
+        state[node] = 2
+
+    for mod in EASTMONEY_ASHARE_SUBGRAPH:
+        if state[mod] == 0:
+            _dfs(mod, [mod])
+
+    assert not cycles, "Import cycle(s) in Eastmoney/A-share data subgraph:\n" + "\n".join(cycles)

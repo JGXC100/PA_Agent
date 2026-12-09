@@ -54,11 +54,9 @@ def eastmoney_rolling_cap(period: str) -> int:
     return _EM_ROLLING_CAP.get(period, 128)
 
 
-def needs_baostock_history(timeframe: str, period: str, n: int) -> bool:
-    """True when requested bar count exceeds East Money minute rolling window."""
-    if timeframe == "4h":
-        return (n * 4 + 8) > eastmoney_rolling_cap("60")
-    return (n + 8) > eastmoney_rolling_cap(period)
+def logout_baostock() -> None:
+    """Release the process-wide Baostock session if currently logged in."""
+    _BaostockSession.logout()
 
 
 def _baostock_code(symbol: str) -> str:
@@ -87,8 +85,6 @@ def _collect_baostock_rows(rs: Any) -> list[list[str]]:
         data.append(rs.get_row_data())
     if rs.error_code != "0":
         msg = str(rs.error_msg or "未知错误")
-        if _is_retryable_baostock_error(msg):
-            raise DataSourceTransientError(f"Baostock: {msg}")
         raise DataSourceTransientError(f"Baostock: {msg}")
     return data
 
@@ -182,7 +178,7 @@ class _BaostockSession:
                     sock.close()
                 except Exception:  # noqa: BLE001
                     pass
-                setattr(ctx, "default_socket", None)
+                ctx.default_socket = None
             with contextlib.redirect_stdout(io.StringIO()):
                 bs.logout()
         except Exception as exc:  # noqa: BLE001

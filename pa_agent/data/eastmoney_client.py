@@ -7,9 +7,22 @@ Uses ``curl_cffi`` when available to pass TLS fingerprint checks.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Any, Callable
+
+from pa_agent.data.ashare_fallback import (
+    fallback_daily,
+    fallback_minute,
+    fallback_order_book,
+    fallback_spot_quote,
+)
+from pa_agent.data.eastmoney_quote import (
+    StockOrderBook,
+    TEN_DEPTH_FIELDS,
+    parse_order_book_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +68,14 @@ _DEFAULT_HEADERS = {
 }
 
 _THROTTLE_NORMAL_S = 0.45
-_THROTTLE_BULK_S = 0.95
-_throttle_interval_s = _THROTTLE_NORMAL_S
 _last_fetch_mono: float = 0.0
-_threading = __import__("threading")
-_request_lock = _threading.Lock()
-_host_rr_lock = _threading.Lock()
-_request_slots = _threading.Semaphore(1)
+_host_rr_lock = threading.Lock()
+_request_slots = threading.Semaphore(1)
 _host_rr: dict[str, int] = {"kline": 0, "quote": 0}
 
 try:
     from curl_cffi import requests as _http
+
     _IMPERSONATE_OPTIONS: tuple[str | None, ...] = (
         "chrome120",
         "chrome116",
@@ -76,6 +86,7 @@ try:
     )
 except ImportError:
     import requests as _http  # type: ignore[no-redef]
+
     _IMPERSONATE_OPTIONS = (None,)
 
 
@@ -162,17 +173,10 @@ def index_secid(symbol: str) -> str:
     return f"1.{sym}"
 
 
-def set_screener_bulk_mode(enabled: bool) -> None:
-    """Slower throttle + limited HTTP concurrency for bulk screening."""
-    global _throttle_interval_s, _request_slots
-    _throttle_interval_s = _THROTTLE_BULK_S if enabled else _THROTTLE_NORMAL_S
-    _request_slots = _threading.Semaphore(2 if enabled else 1)
-
-
 def _throttle(*, backoff_s: float = 0.0) -> None:
     global _last_fetch_mono
     now = time.monotonic()
-    wait = max(_throttle_interval_s, backoff_s) - (now - _last_fetch_mono)
+    wait = max(_THROTTLE_NORMAL_S, backoff_s) - (now - _last_fetch_mono)
     if wait > 0:
         time.sleep(wait)
     _last_fetch_mono = time.monotonic()
@@ -307,8 +311,7 @@ def _get_json_on_hosts(
     msg = str(last_exc or "all hosts failed")
     if _is_transient_http_error(last_exc or Exception(msg)):
         raise EastMoneyTransientError(
-            "东方财富接口连接中断（筛选请求过多时易触发）。"
-            "请等待 1–2 分钟后重试，或减少「行情页数」。"
+            "东方财富接口连接中断，请等待 1–2 分钟后重试。"
         ) from last_exc
     raise EastMoneyTransientError(msg) from last_exc
 
@@ -353,19 +356,28 @@ def _parse_klines(raw: list[str]) -> list[dict[str, Any]]:
     return rows
 
 
-def _fetch_kline(params: dict[str, Any], *, resilient: bool = False) -> list[dict[str, Any]]:
+def _fetch_kline(
+    params: dict[str, Any],
+    *,
+    resilient: bool = False,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     kw: dict[str, Any] = {}
     if resilient:
         kw = {"max_rounds": 4, "timeout": 30.0}
-    data = _get_json_on_hosts(
-        _KLINE_HOSTS, "/api/qt/stock/kline/get", params, **kw
-    )
+    getter = fetch_json or _get_json_on_hosts
+    data = getter(_KLINE_HOSTS, "/api/qt/stock/kline/get", params, **kw)
     klines = (data.get("data") or {}).get("klines") or []
     return _parse_klines(klines)
 
 
-def _fetch_trends(params: dict[str, Any]) -> list[dict[str, Any]]:
-    data = _get_json_on_hosts(_KLINE_HOSTS, "/api/qt/stock/trends2/get", params)
+def _fetch_trends(
+    params: dict[str, Any],
+    *,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    getter = fetch_json or _get_json_on_hosts
+    data = getter(_KLINE_HOSTS, "/api/qt/stock/trends2/get", params)
     trends = (data.get("data") or {}).get("trends") or []
     return _parse_klines(trends)
 
@@ -409,8 +421,6 @@ def _fallback_daily_rows(
 ) -> list[dict[str, Any]]:
     """Free-source daily fallback (Tencent -> zzshare). Returns [] on failure."""
     try:
-        from pa_agent.data.ashare_fallback import fallback_daily
-
         return fallback_daily(
             symbol, start_date=start_date, end_date=end_date, adjust=adjust
         )
@@ -425,6 +435,7 @@ def fetch_stock_daily(
     start_date: str,
     end_date: str,
     adjust: str = "qfq",
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     params = _daily_kline_params(
         symbol,
@@ -433,7 +444,7 @@ def fetch_stock_daily(
         end=end_date,
     )
     try:
-        rows = _fetch_kline(params)
+        rows = _fetch_kline(params, fetch_json=fetch_json)
     except EastMoneyTransientError as exc:
         rows = _fallback_daily_rows(symbol, start_date, end_date, adjust)
         if rows:
@@ -443,21 +454,6 @@ def fetch_stock_daily(
     if not rows:
         rows = _fallback_daily_rows(symbol, start_date, end_date, adjust)
     return rows
-
-
-def _fetch_kline_resilient(params: dict[str, Any]) -> list[dict[str, Any]]:
-    return _fetch_kline(params, resilient=True)
-
-
-def fetch_stock_daily_recent(
-    symbol: str,
-    *,
-    n: int = 120,
-    adjust: str = "qfq",
-) -> list[dict[str, Any]]:
-    """Recent daily bars via official ``lmt`` param (same as quote.eastmoney.com kline)."""
-    params = _daily_kline_params(symbol, adjust=adjust, klt="101", lmt=n)
-    return _fetch_kline_resilient(params)
 
 
 def fetch_stock_period_recent(
@@ -470,26 +466,7 @@ def fetch_stock_period_recent(
     """Recent daily / weekly / monthly bars (klt 101/102/103)."""
     klt = _KLT_MAP.get(timeframe, "101")
     params = _daily_kline_params(symbol, adjust=adjust, klt=klt, lmt=n)
-    return _fetch_kline_resilient(params)
-
-
-def fetch_stock_daily_resilient(
-    symbol: str,
-    *,
-    n: int = 120,
-    adjust: str = "qfq",
-    max_attempts: int = 4,
-) -> list[dict[str, Any]]:
-    """Retry daily kline fetch — for screener / backtest loops."""
-    last_exc: Exception | None = None
-    for attempt in range(max_attempts):
-        try:
-            return fetch_stock_daily_recent(symbol, n=n, adjust=adjust)
-        except EastMoneyTransientError as exc:
-            last_exc = exc
-            if attempt + 1 < max_attempts:
-                time.sleep(min(5.0, 0.8 * (2**attempt)))
-    raise last_exc or EastMoneyTransientError("日线拉取失败")
+    return _fetch_kline(params, resilient=True)
 
 
 def _fallback_minute_rows(
@@ -497,8 +474,6 @@ def _fallback_minute_rows(
 ) -> list[dict[str, Any]]:
     """Free-source minute fallback (Tencent -> zzshare). Returns [] on failure."""
     try:
-        from pa_agent.data.ashare_fallback import fallback_minute
-
         return fallback_minute(
             symbol, period=str(period), start_date=start_date, end_date=end_date
         )
@@ -519,6 +494,7 @@ def fetch_stock_minute(
     end_date: str,
     adjust: str = "qfq",
     is_index: bool = False,
+    fetch_json: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     adjust_map = {"qfq": "1", "hfq": "2", "": "0", "none": "0"}
     secid = _secid(symbol, is_index=is_index)
@@ -534,7 +510,7 @@ def fetch_stock_minute(
                 "iscr": "0",
                 "secid": secid,
             }
-            rows = _fetch_trends(params)
+            rows = _fetch_trends(params, fetch_json=fetch_json)
         else:
             params = {
                 "fields1": "f1,f2,f3,f4,f5,f6",
@@ -546,7 +522,7 @@ def fetch_stock_minute(
                 "beg": "0",
                 "end": "20500000",
             }
-            rows = _fetch_kline(params)
+            rows = _fetch_kline(params, fetch_json=fetch_json)
     except EastMoneyTransientError as exc:
         logger.info("fetch_stock_minute fallback for %s: %s", symbol, exc)
         return _fallback_minute_rows(symbol, period, start_date, end_date)
@@ -586,206 +562,6 @@ def fetch_spot_price(symbol: str) -> float | None:
 _CLIST_FS_A_SHARE = (
     "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 )
-_CLIST_FIELDS_UNIVERSE = (
-    "f12,f14,f2,f3,f4,f5,f6,f7,f15,f16,f17,f18,f8,f9,f10,f20,f21,f23"
-)
-# clist 单页上限；全市场用分页拉取（比 pz=5000 单请求更稳、进度可更新）
-_CLIST_PAGE_SIZE_DEFAULT = 100
-
-
-def _parse_clist_rows(diff: list[Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for item in diff:
-        if not isinstance(item, dict):
-            continue
-        code = str(item.get("f12", "")).strip()
-        if not (code.isdigit() and len(code) == 6):
-            continue
-        rows.append(
-            {
-                "code": code,
-                "name": str(item.get("f14", "") or code),
-                "price": _safe_float(item.get("f2")),
-                "pct_chg": _safe_float(item.get("f3")),
-                "volume": _safe_float(item.get("f5")),
-                "amount": _safe_float(item.get("f6")),
-                "turnover_pct": _safe_float(item.get("f8")),
-                "volume_ratio": _safe_float(item.get("f10")),
-                "total_cap": _safe_float(item.get("f20")),
-                "float_cap": _safe_float(item.get("f21")),
-            }
-        )
-    return rows
-
-
-def fetch_stock_universe_page(
-    *,
-    page: int = 1,
-    page_size: int = 100,
-    sort_field: str = "f3",
-) -> tuple[list[dict[str, Any]], int | None]:
-    """Fetch one page of A-share spot rows from East Money ``/api/qt/clist/get``.
-
-    Returns (rows, total_count). Each row has:
-    code, name, price, pct_chg, volume, amount, turnover_pct, volume_ratio,
-    total_cap, float_cap (amounts in yuan when fltt=2).
-    """
-    page = max(1, int(page))
-    page_size = max(1, min(100, int(page_size)))
-    params = {
-        "pn": str(page),
-        "pz": str(page_size),
-        "po": "1",
-        "np": "1",
-        "dect": "1",
-        "ut": _UT,
-        "wbp2u": _WBP2U,
-        "fltt": "2",
-        "invt": "2",
-        "fid": sort_field,
-        "fs": _CLIST_FS_A_SHARE,
-        "fields": _CLIST_FIELDS_UNIVERSE,
-    }
-    data = _get_json_on_hosts(
-        _QUOTE_HOSTS,
-        "/api/qt/clist/get",
-        params,
-        timeout=12.0,
-        host_kind="quote",
-        referer=_REFERER_CLIST,
-        max_rounds=2,
-        max_hosts=1,
-    )
-    payload = data.get("data") or {}
-    diff = payload.get("diff") or []
-    total = payload.get("total")
-    rows = _parse_clist_rows(diff if isinstance(diff, list) else [])
-    try:
-        total_n = int(total) if total is not None else None
-    except (TypeError, ValueError):
-        total_n = None
-    return rows, total_n
-
-
-def _fetch_universe_page_resilient(
-    *,
-    page: int,
-    page_size: int,
-    max_attempts: int = 3,
-    on_retry: Callable[[int, int, int], None] | None = None,
-) -> tuple[list[dict[str, Any]], int | None]:
-    last_exc: Exception | None = None
-    for attempt in range(max_attempts):
-        try:
-            return fetch_stock_universe_page(page=page, page_size=page_size)
-        except EastMoneyTransientError as exc:
-            last_exc = exc
-            if attempt + 1 < max_attempts:
-                if on_retry is not None:
-                    on_retry(page, attempt + 1, max_attempts)
-                time.sleep(min(4.0, 0.6 * (2**attempt)))
-    raise last_exc or EastMoneyTransientError("行情列表拉取失败")
-
-
-def iter_stock_universe(
-    *,
-    page_size: int = _CLIST_PAGE_SIZE_DEFAULT,
-    max_pages: int | None = None,
-    on_page: Callable[[int, int, int], None] | None = None,
-    on_retry: Callable[[int, int, int], None] | None = None,
-    cancel_check: Callable[[], bool] | None = None,
-) -> list[dict[str, Any]]:
-    """Fetch A-share universe from East Money clist (paginated, progress-friendly)."""
-    step = max(1, min(100, int(page_size)))
-    all_rows: list[dict[str, Any]] = []
-    total_pages = max_pages if max_pages is not None else 60
-    page = 1
-
-    while True:
-        if cancel_check and cancel_check():
-            break
-        if max_pages is not None and page > max(1, int(max_pages)):
-            break
-
-        rows, total = _fetch_universe_page_resilient(
-            page=page,
-            page_size=step,
-            on_retry=on_retry,
-        )
-        if not rows:
-            break
-
-        all_rows.extend(rows)
-        if total is not None:
-            total_pages = max(1, (int(total) + step - 1) // step)
-            if max_pages is not None:
-                total_pages = min(total_pages, int(max_pages))
-
-        if on_page is not None:
-            on_page(page, total_pages, len(all_rows))
-
-        if total is not None and len(all_rows) >= int(total):
-            break
-        if max_pages is not None and page >= int(max_pages):
-            break
-        if len(rows) < step:
-            if total is None:
-                break
-            last_page = max(1, (int(total) + step - 1) // step)
-            if page >= last_page:
-                break
-        page += 1
-
-    return all_rows
-
-
-def _safe_float(value: Any) -> float | None:
-    if value is None or value == "-":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def fetch_stock_spot_row(symbol: str) -> dict[str, Any] | None:
-    """Single-stock spot row from clist (price, 换手, 量比, 市值)."""
-    code = symbol[-6:] if len(symbol) > 6 else symbol.strip()
-    if not (code.isdigit() and len(code) == 6):
-        return None
-    market = 1 if code.startswith(("5", "6", "9")) else 0
-    fs = f"m:{market}+t:2+s:{code}" if market == 1 else f"m:0+t:6+s:{code}"
-    params = {
-        "pn": "1",
-        "pz": "1",
-        "po": "1",
-        "np": "1",
-        "dect": "1",
-        "ut": _UT,
-        "wbp2u": _WBP2U,
-        "fltt": "2",
-        "invt": "2",
-        "fid": "f12",
-        "fs": fs,
-        "fields": _CLIST_FIELDS_UNIVERSE,
-    }
-    try:
-        data = _get_json_on_hosts(
-            _QUOTE_HOSTS,
-            "/api/qt/clist/get",
-            params,
-            timeout=8.0,
-            host_kind="quote",
-            referer=_REFERER_CLIST,
-            max_rounds=1,
-            max_hosts=2,
-        )
-        diff = (data.get("data") or {}).get("diff") or []
-        rows = _parse_clist_rows(diff if isinstance(diff, list) else [])
-        return rows[0] if rows else None
-    except EastMoneyTransientError as exc:
-        logger.debug("East Money spot row failed for %s: %s", code, exc)
-        return None
 
 
 def fetch_hot_stock_codes(*, limit: int = 30) -> list[str]:
@@ -855,9 +631,7 @@ def fetch_stock_quote_payload(symbol: str) -> dict[str, Any] | None:
 
 
 def fetch_stock_ten_depth_payload(symbol: str) -> dict[str, Any] | None:
-    """十档协议 ``stock/get``（``fltt=1`` + vendor.js fields，L2 未开通时仅五档有值）。"""
-    from pa_agent.data.eastmoney_quote_api import TEN_DEPTH_FIELDS
-
+    """十档协议 ``stock/get``（``fltt=1`` + ``TEN_DEPTH_FIELDS``，L2 未开通时仅五档有值）。"""
     code = symbol[-6:] if len(symbol) > 6 else symbol
     params = {
         "fltt": "1",
@@ -886,10 +660,8 @@ def fetch_stock_ten_depth_payload(symbol: str) -> dict[str, Any] | None:
         return None
 
 
-def fetch_stock_order_book(symbol: str):
-    """盘口（五档免费 + 六~十档需超级 L2，见 ``eastmoney_quote_api``）。"""
-    from pa_agent.data.eastmoney_quote import parse_order_book_payload
-
+def fetch_stock_order_book(symbol: str) -> StockOrderBook | None:
+    """盘口（五档免费 + 六~十档需超级 L2，字段定义见 ``eastmoney_quote``）。"""
     payload = fetch_stock_ten_depth_payload(symbol)
     fltt = 1
     if not payload:
@@ -903,77 +675,18 @@ def fetch_stock_order_book(symbol: str):
     return parse_order_book_payload(payload, fltt=fltt)
 
 
-def fetch_stock_tick_details(
-    symbol: str,
-    *,
-    tail: int = 40,
-) -> list:
-    """当日逐笔成交（``/api/qt/stock/details/get``）。"""
-    from pa_agent.data.eastmoney_quote import TickTrade, parse_tick_lines
-
-    code = symbol[-6:] if len(symbol) > 6 else symbol
-    params = {
-        "secid": stock_secid(code),
-        "ut": _UT,
-        "fields1": "f1",
-        "fields2": "f51,f52,f53,f54,f55",
-        "pos": "0",
-        "lmt": str(max(20, min(int(tail), 2000))),
-    }
-    try:
-        data = _get_json_on_hosts(
-            _QUOTE_HOSTS,
-            "/api/qt/stock/details/get",
-            params,
-            timeout=10.0,
-            host_kind="quote",
-            referer=_REFERER_KLINE,
-            max_rounds=1,
-            max_hosts=3,
-        )
-        lines = (data.get("data") or {}).get("details") or []
-        if not isinstance(lines, list):
-            return []
-        return parse_tick_lines([str(x) for x in lines], tail=tail)
-    except EastMoneyTransientError as exc:
-        logger.debug("East Money tick details failed: %s", exc)
-        return []
-
-
-def fetch_stock_intraday_trends(symbol: str, *, ndays: int = 1) -> list[dict[str, Any]]:
-    """当日/多日分时（``/api/qt/stock/trends2/get``）。"""
-    code = symbol[-6:] if len(symbol) > 6 else symbol
-    params = {
-        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
-        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-        "ut": _UT,
-        "ndays": str(max(1, min(int(ndays), 5))),
-        "iscr": "0",
-        "secid": stock_secid(code),
-    }
-    try:
-        return _fetch_trends(params)
-    except EastMoneyTransientError as exc:
-        logger.debug("East Money trends failed: %s", exc)
-        return []
-
-
 def _fallback_spot_quote(symbol: str) -> dict[str, Any] | None:
     """Free-source spot fallback (Tencent -> zzshare -> Sina)."""
     try:
-        from pa_agent.data.ashare_fallback import fallback_spot_quote
-
         return fallback_spot_quote(symbol)
     except Exception as exc:  # noqa: BLE001
         logger.debug("spot fallback failed for %s: %s", symbol, exc)
         return None
 
 
-def _fallback_order_book(symbol: str):
+def _fallback_order_book(symbol: str) -> StockOrderBook | None:
     """Free-source order book fallback (Tencent -> zzshare)."""
     try:
-        from pa_agent.data.ashare_fallback import fallback_order_book
-
         return fallback_order_book(symbol)
     except Exception as exc:  # noqa: BLE001
         logger.debug("order book fallback failed for %s: %s", symbol, exc)
