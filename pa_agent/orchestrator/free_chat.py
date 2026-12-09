@@ -26,26 +26,6 @@ from pa_agent.util.timefmt import now_local_ms
 logger = logging.getLogger(__name__)
 
 
-def _derive_record_id(record: AnalysisRecord) -> str:
-    """Derive the record basename (without extension) from an AnalysisRecord.
-
-    Uses the same logic as ``_build_basename`` in pending_writer.py.
-    """
-    from datetime import datetime, timezone
-
-    ms = record.meta.timestamp_local_ms
-    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone()
-    ts_str = dt.strftime("%Y-%m-%d_%H-%m-%S")
-    symbol = record.meta.symbol
-    timeframe = record.meta.timeframe
-    return f"{ts_str}_{symbol}_{timeframe}"
-
-
-def _strip_reasoning(message: dict) -> dict:
-    """Return a copy of *message* without the ``reasoning_content`` key."""
-    return {k: v for k, v in message.items() if k != "reasoning_content"}
-
-
 class FreeChatSession:
     """Manages a free-chat conversation anchored to a completed analysis.
 
@@ -102,8 +82,8 @@ class FreeChatSession:
         # ``reasoning_content``.
         self._history_full: list[dict] = []
 
-        # Derived record ID used as the JSONL sidecar basename.
-        self._record_id: str = _derive_record_id(base_record)
+        # Canonical Record ID used for the JSONL sidecar file.
+        self._record_id: str = base_record.record_id
 
         # ── Pre-build stable prefix (cached for all turns in this session) ────
         # These three messages are byte-for-byte identical across every turn of
@@ -120,7 +100,7 @@ class FreeChatSession:
 
     @property
     def record_id(self) -> str:
-        """The record basename used for the JSONL sidecar file."""
+        """The canonical Record ID used to correlate the JSONL sidecar file."""
         return self._record_id
 
     @staticmethod

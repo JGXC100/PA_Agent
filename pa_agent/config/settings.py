@@ -9,6 +9,7 @@ DataSourceKind = Literal[
     "mt5", "tradingview", "ashare", "akshare", "eastmoney_futures", "tushare"
 ]
 NormalizationMode = Literal["strict", "lenient"]
+ReasoningEffort = Literal["low", "medium", "high", "max"]
 
 
 class AIProviderSettings(BaseModel):
@@ -19,7 +20,7 @@ class AIProviderSettings(BaseModel):
     base_url: str = "https://api.deepseek.com"
     api_key: str = ""
     thinking: bool = True
-    reasoning_effort: Literal["low", "medium", "high", "max"] = "low"
+    reasoning_effort: ReasoningEffort = "low"
     context_window: int = 2_000_000
 
 

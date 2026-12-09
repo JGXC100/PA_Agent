@@ -24,6 +24,7 @@ BASELINE_DESELECTS = TESTS_DIR / "baseline_deselects.txt"
 DEEPENED_PACKAGES: tuple[str, ...] = (
     "pa_agent.ai.adjudicator",
     "pa_agent.ai.provider",
+    "pa_agent.orchestrator",
 )
 
 FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES: tuple[str, ...] = (
@@ -60,6 +61,82 @@ def _is_inside_package(module_name: str, package: str) -> bool:
     return module_name == package or module_name.startswith(f"{package}.")
 
 
+def _has_private_submodule_segment(module_name: str, package: str) -> bool:
+    if not module_name.startswith(f"{package}."):
+        return False
+    suffix = module_name[len(package) + 1 :]
+    return any(part.startswith("_") for part in suffix.split("."))
+
+
+def _resolve_import_from_module(
+    node: ast.ImportFrom,
+    caller_mod: str,
+    *,
+    caller_is_package: bool = False,
+) -> str | None:
+    """Resolve an absolute or relative ``ast.ImportFrom`` to its dotted module name."""
+    if node.level == 0:
+        return node.module
+    pkg_parts = caller_mod.split(".") if caller_mod else []
+    if not caller_is_package:
+        if not pkg_parts:
+            return None
+        pkg_parts = pkg_parts[:-1]
+    ascend = node.level - 1
+    if ascend > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - ascend]
+    if node.module:
+        base_parts = [*base_parts, *node.module.split(".")]
+    return ".".join(base_parts) if base_parts else None
+
+
+def _find_private_seam_import_violations(
+    source: str,
+    rel_path: str,
+    caller_mod: str,
+    *,
+    caller_is_package: bool = False,
+) -> list[str]:
+    """Inspect a Python module for external imports bypassing deepened package seams."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                for pkg in DEEPENED_PACKAGES:
+                    if _is_inside_package(caller_mod, pkg):
+                        continue
+                    if _has_private_submodule_segment(alias.name, pkg):
+                        violations.append(
+                            f"{rel_path}:{node.lineno} imports private submodule {alias.name}"
+                        )
+        elif isinstance(node, ast.ImportFrom):
+            mod = _resolve_import_from_module(
+                node, caller_mod, caller_is_package=caller_is_package
+            )
+            if not mod:
+                continue
+            for pkg in DEEPENED_PACKAGES:
+                if _is_inside_package(caller_mod, pkg):
+                    continue
+                if not _is_inside_package(mod, pkg):
+                    continue
+                if _has_private_submodule_segment(mod, pkg):
+                    violations.append(
+                        f"{rel_path}:{node.lineno} imports from private submodule {mod}"
+                    )
+                else:
+                    for alias in node.names:
+                        if alias.name.startswith("_"):
+                            violations.append(
+                                f"{rel_path}:{node.lineno} imports private symbol "
+                                f"{mod}.{alias.name}"
+                            )
+    return violations
+
+
 def test_no_private_imports_across_deepened_package_seams() -> None:
     """Tests and external pa_agent modules must use deepened packages' public seams."""
     violations: list[str] = []
@@ -67,37 +144,107 @@ def test_no_private_imports_across_deepened_package_seams() -> None:
 
     for py_file in scan_files:
         caller_mod = _module_name_for_path(py_file)
-        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
-        rel_path = py_file.relative_to(REPO_ROOT)
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    for pkg in DEEPENED_PACKAGES:
-                        if _is_inside_package(caller_mod, pkg):
-                            continue
-                        if alias.name.startswith(f"{pkg}._"):
-                            violations.append(
-                                f"{rel_path}:{node.lineno} imports private submodule {alias.name}"
-                            )
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                mod = node.module
-                for pkg in DEEPENED_PACKAGES:
-                    if _is_inside_package(caller_mod, pkg):
-                        continue
-                    if mod.startswith(f"{pkg}._"):
-                        violations.append(
-                            f"{rel_path}:{node.lineno} imports from private submodule {mod}"
-                        )
-                    elif mod == pkg:
-                        for alias in node.names:
-                            if alias.name.startswith("_"):
-                                violations.append(
-                                    f"{rel_path}:{node.lineno} imports private symbol "
-                                    f"{pkg}.{alias.name}"
-                                )
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+        source = py_file.read_text(encoding="utf-8-sig")
+        violations.extend(
+            _find_private_seam_import_violations(
+                source,
+                rel_path,
+                caller_mod,
+                caller_is_package=(py_file.name == "__init__.py"),
+            )
+        )
 
     assert not violations, "Private seam imports detected:\n" + "\n".join(violations)
+
+
+def test_private_seam_guardrail_catches_orchestrator_private_imports_and_allows_public() -> None:
+    """Tightened guardrail catches private submodule & private symbol imports across submodules."""
+    assert "pa_agent.orchestrator" in DEEPENED_PACKAGES
+
+    for allowed in (
+        "from pa_agent.orchestrator.two_stage import TwoStageOrchestrator\n",
+        "from pa_agent.orchestrator import FreeChatSession, TwoStageOrchestrator\n",
+    ):
+        assert (
+            _find_private_seam_import_violations(
+                allowed,
+                "pa_agent/gui/main_window.py",
+                "pa_agent.gui.main_window",
+            )
+            == []
+        )
+
+    # Intra-package imports inside pa_agent.orchestrator remain allowed.
+    assert (
+        _find_private_seam_import_violations(
+            "from pa_agent.orchestrator._stage_runner import run_stage\n",
+            "pa_agent/orchestrator/two_stage.py",
+            "pa_agent.orchestrator.two_stage",
+        )
+        == []
+    )
+
+    for forbidden in (
+        "from pa_agent.orchestrator.two_stage import _build_empty_record\n",
+        "from pa_agent.orchestrator._stage_runner import run_stage\n",
+        "import pa_agent.orchestrator._stage_runner\n",
+        "from pa_agent.orchestrator import _stage_runner\n",
+        "from ..orchestrator._stage_runner import run_stage\n",
+        "from ..orchestrator.two_stage import _build_empty_record\n",
+        "from ..orchestrator import _stage_runner\n",
+        "from ..ai.adjudicator._retry import run_retry\n",
+        "from ..ai.provider._client import LLMClient\n",
+    ):
+        found = _find_private_seam_import_violations(
+            forbidden,
+            "pa_agent/gui/main_window.py",
+            "pa_agent.gui.main_window",
+        )
+        assert found, f"Guardrail missed forbidden orchestrator import: {forbidden!r}"
+
+    # Relative public import across sibling packages remains allowed.
+    assert (
+        _find_private_seam_import_violations(
+            "from ..orchestrator.two_stage import TwoStageOrchestrator\n",
+            "pa_agent/gui/main_window.py",
+            "pa_agent.gui.main_window",
+        )
+        == []
+    )
+
+    # Intra-package relative import inside pa_agent.orchestrator remains allowed.
+    assert (
+        _find_private_seam_import_violations(
+            "from ._stage_runner import run_stage\n",
+            "pa_agent/orchestrator/two_stage.py",
+            "pa_agent.orchestrator.two_stage",
+        )
+        == []
+    )
+
+    # Package __init__.py relative imports resolve against the package itself (not its parent).
+    assert _find_private_seam_import_violations(
+        "from ..orchestrator._stage_runner import run_stage\n",
+        "pa_agent/gui/__init__.py",
+        "pa_agent.gui",
+        caller_is_package=True,
+    )
+    assert _find_private_seam_import_violations(
+        "from .orchestrator._stage_runner import run_stage\n",
+        "pa_agent/__init__.py",
+        "pa_agent",
+        caller_is_package=True,
+    )
+    assert (
+        _find_private_seam_import_violations(
+            "from ._stage_runner import run_stage\n",
+            "pa_agent/orchestrator/__init__.py",
+            "pa_agent.orchestrator",
+            caller_is_package=True,
+        )
+        == []
+    )
 
 
 def test_deepened_packages_do_not_import_external_private_symbols() -> None:
@@ -107,13 +254,18 @@ def test_deepened_packages_do_not_import_external_private_symbols() -> None:
     for pkg in DEEPENED_PACKAGES:
         pkg_dir = REPO_ROOT.joinpath(*pkg.split("."))
         for py_file in _iter_python_files(pkg_dir):
+            caller_mod = _module_name_for_path(py_file)
             tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
             rel_path = py_file.relative_to(REPO_ROOT)
             for node in ast.walk(tree):
-                if not isinstance(node, ast.ImportFrom) or node.level != 0 or not node.module:
+                if not isinstance(node, ast.ImportFrom):
                     continue
-                mod = node.module
-                if not mod.startswith("pa_agent.") or _is_inside_package(mod, pkg):
+                mod = _resolve_import_from_module(
+                    node,
+                    caller_mod,
+                    caller_is_package=(py_file.name == "__init__.py"),
+                )
+                if not mod or not mod.startswith("pa_agent.") or _is_inside_package(mod, pkg):
                     continue
                 for alias in node.names:
                     if alias.name.startswith("_"):
@@ -241,3 +393,56 @@ def test_baseline_deselects_entries_reference_existing_test_files() -> None:
             missing.append(f"line {lineno}: {line} (missing file {file_part})")
 
     assert not missing, "Stale entries in tests/baseline_deselects.txt:\n" + "\n".join(missing)
+
+
+def _is_self_orchestrator(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "_orchestrator"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    )
+
+
+def test_main_window_delegates_program_error_without_private_orchestrator_access() -> None:
+    """AST guard: main_window delegates to persist_program_error with zero private orchestrator access."""
+    main_window_path = PA_AGENT_DIR / "gui" / "main_window.py"
+    source = main_window_path.read_text(encoding="utf-8-sig")
+    tree = ast.parse(source, filename=str(main_window_path))
+
+    private_imports = _find_private_seam_import_violations(
+        source,
+        main_window_path.relative_to(REPO_ROOT).as_posix(),
+        _module_name_for_path(main_window_path),
+    )
+    private_attr_reads: list[str] = []
+    delegates_to_persist_program_error = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _is_self_orchestrator(node.value):
+            if node.attr.startswith("_"):
+                private_attr_reads.append(f"self._orchestrator.{node.attr}")
+            elif node.attr == "persist_program_error":
+                delegates_to_persist_program_error = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and _is_self_orchestrator(node.args[0])
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+        ):
+            attr_name = node.args[1].value
+            if attr_name.startswith("_"):
+                private_attr_reads.append(f"getattr(self._orchestrator, {attr_name!r})")
+            elif attr_name == "persist_program_error":
+                delegates_to_persist_program_error = True
+
+    assert not private_imports, f"Private orchestrator imports in main_window.py: {private_imports}"
+    assert not private_attr_reads, (
+        f"Private orchestrator attribute access in main_window.py: {private_attr_reads}"
+    )
+    assert delegates_to_persist_program_error, (
+        "Expected main_window.py to delegate program_error persistence to persist_program_error"
+    )
