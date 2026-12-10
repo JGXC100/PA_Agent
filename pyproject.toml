@@ -105,4 +105,5 @@ files = [
     "pa_agent/data/eastmoney_quote.py",
     "pa_agent/records/schema.py",
     "pa_agent/records/trade_logger.py",
+    "pa_agent/scanner",
 ]
