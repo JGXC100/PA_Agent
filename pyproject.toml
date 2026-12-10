@@ -106,4 +106,5 @@ files = [
     "pa_agent/records/schema.py",
     "pa_agent/records/trade_logger.py",
     "pa_agent/scanner",
+    "pa_agent/backtest",
 ]
