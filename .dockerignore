@@ -1,0 +1,76 @@
+# VCS & CI
+.git
+.gitignore
+.gitattributes
+.github
+.githooks
+
+# Python environments & caches
+.venv
+venv
+.uv
+__pycache__
+**/__pycache__
+*.py[cod]
+*.egg-info
+build/
+dist/
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.hypothesis
+
+# Frontend dependencies & local build output (rebuilt cleanly in Stage 1)
+web/node_modules
+web/dist
+web/*.tsbuildinfo
+
+# Secrets & local user configuration (mounted at runtime via volumes)
+.env
+.env.*
+config/settings.json
+config/settings.json.*
+config/settings.local.json
+config/settings.local.json.*
+config/secret.key
+config/secret.key.*
+config/.web_secret
+config/feishu.json
+config/feishu.json.*
+config/exception_state.json
+config/tv_symbol_aliases.json
+*.bak
+*.bak_*
+*.backup
+*.orig
+*.tmp
+*.pem
+*.key
+
+# Persistent runtime data directories (mounted at runtime via volumes)
+logs/*
+records/*
+experience/*
+trade_records/*
+*.log
+
+# Dev, tests, docs & editor artifacts not needed in runtime image
+tests/
+docs/
+research/
+tools/
+qunyou/
+assets/
+scripts/
+.idea
+.vscode
+.cursor
+.kiro
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.jpg
+*.jpeg
+*.png
+PA_Agent使用文档.md
+MAC版本智能体部署方法.txt

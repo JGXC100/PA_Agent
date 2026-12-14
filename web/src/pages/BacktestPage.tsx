@@ -59,23 +59,24 @@ function statusBadgeMeta(status: string): { label: string; className: string } {
     case 'completed':
       return {
         label: '已完成',
-        className: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30',
+        className:
+          'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30',
       };
     case 'running':
     case 'queued':
       return {
         label: status === 'queued' ? '排队中' : '回测中',
-        className: 'bg-sky-500/15 text-sky-400 border border-sky-500/30',
+        className: 'bg-sky-500/15 text-sky-700 dark:text-sky-400 border border-sky-500/30',
       };
     case 'cancelled':
       return {
         label: '已取消',
-        className: 'bg-amber-500/15 text-amber-400 border border-amber-500/30',
+        className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/30',
       };
     default:
       return {
         label: '失败',
-        className: 'bg-red-500/15 text-red-400 border border-red-500/30',
+        className: 'bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30',
       };
   }
 }
@@ -520,7 +521,7 @@ export function BacktestPage() {
           id: 'bt-stop',
           price: selectedTrade.stop_loss_price,
           title: '止损 SL',
-          color: '#ef4444',
+          color: palette.downColor,
           lineStyle: 'dashed',
           lineWidth: 1,
         },
@@ -528,7 +529,7 @@ export function BacktestPage() {
           id: 'bt-tp1',
           price: selectedTrade.take_profit_price,
           title: 'TP1',
-          color: '#10b981',
+          color: palette.upColor,
           lineStyle: 'dashed',
           lineWidth: 1,
         },
@@ -546,7 +547,7 @@ export function BacktestPage() {
           id: 'bt-tp2',
           price: selectedTrade.take_profit_price_2,
           title: 'TP2',
-          color: '#22c55e',
+          color: palette.upColor,
           lineStyle: 'dotted',
           lineWidth: 1,
         });
@@ -570,7 +571,7 @@ export function BacktestPage() {
           id: 'sig-stop',
           price: selectedSignal.stop_loss_price,
           title: '止损 SL',
-          color: '#ef4444',
+          color: palette.downColor,
           lineStyle: 'dashed',
           lineWidth: 1,
         });
@@ -580,14 +581,14 @@ export function BacktestPage() {
           id: 'sig-tp1',
           price: selectedSignal.take_profit_price,
           title: 'TP1',
-          color: '#10b981',
+          color: palette.upColor,
           lineStyle: 'dashed',
           lineWidth: 1,
         });
       }
     }
     return lines;
-  }, [selectedTrade, selectedSignal]);
+  }, [selectedTrade, selectedSignal, palette]);
 
   const zoomToBarIndices = useCallback(
     (startIdx: number, endIdx: number) => {
@@ -652,14 +653,14 @@ export function BacktestPage() {
       : 0;
 
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-4">
+    <div className="mx-auto flex w-full min-w-0 max-w-[1600px] flex-col gap-4">
       {/* Header & Recent Backtest Jobs History Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
             <FlaskConical className="h-5 w-5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-base font-bold text-[var(--text-primary)]">
               历史回测可视化实验室
             </h1>
@@ -670,16 +671,16 @@ export function BacktestPage() {
         </div>
 
         {/* History Switcher */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs">
-            <History className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-2.5 py-1.5 text-xs sm:flex-initial">
+            <History className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <select
               value={activeJobId ?? ''}
               onChange={(e) => {
                 if (e.target.value) handleSelectHistoryJob(e.target.value);
               }}
               aria-label="历史回测任务切换"
-              className="max-w-[280px] bg-transparent text-xs text-[var(--text-primary)] focus:outline-none sm:max-w-sm"
+              className="w-full min-w-0 bg-transparent text-xs text-[var(--text-primary)] focus:outline-none sm:max-w-sm"
             >
               {jobs.length === 0 ? (
                 <option value="">暂无历史回测记录</option>
@@ -734,9 +735,9 @@ export function BacktestPage() {
 
       {/* Error Banner */}
       {pageError && (
-        <div className="flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-400">
+        <div className="flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400">
           <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{pageError}</span>
+          <span className="min-w-0 break-words">{pageError}</span>
         </div>
       )}
 
@@ -744,7 +745,7 @@ export function BacktestPage() {
       {isRunning && liveProgress && (
         <section className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 font-medium text-sky-400">
+            <div className="flex items-center gap-2 font-medium text-sky-700 dark:text-sky-400">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>
                 {liveProgress.stage === 'fetch'
@@ -912,7 +913,7 @@ export function BacktestPage() {
 
           {/* Analytics Row: Equity/Drawdown Curve + Cycle Attribution */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className="lg:col-span-7">
+            <div className="min-w-0 lg:col-span-7">
               <EquityDrawdownChart
                 points={detail.equity_curve}
                 initialEquity={report.initial_equity}
@@ -920,7 +921,7 @@ export function BacktestPage() {
                 height={260}
               />
             </div>
-            <div className="lg:col-span-5">
+            <div className="min-w-0 lg:col-span-5">
               <BacktestCycleAttributionTable byCycle={detail.by_cycle} />
             </div>
           </div>

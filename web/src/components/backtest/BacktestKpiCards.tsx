@@ -32,12 +32,12 @@ export function BacktestKpiCards({ report }: BacktestKpiCardsProps) {
       className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6"
     >
       {/* Win Rate */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>胜率 (Win Rate)</span>
-          <Award className="h-3.5 w-3.5 text-sky-500" />
+          <Award className="h-3.5 w-3.5 shrink-0 text-sky-500" />
         </div>
-        <div className="mt-1.5 text-xl font-bold text-[var(--text-primary)] tabular-nums">
+        <div className="mt-1.5 text-lg font-bold text-[var(--text-primary)] tabular-nums sm:text-xl">
           {(report.win_rate * 100).toFixed(1)}%
         </div>
         <div className="mt-1 text-[11px] text-[var(--text-muted)] tabular-nums">
@@ -46,13 +46,13 @@ export function BacktestKpiCards({ report }: BacktestKpiCardsProps) {
       </div>
 
       {/* Profit Factor */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>盈亏比 (PF)</span>
-          <Scale className="h-3.5 w-3.5 text-amber-500" />
+          <Scale className="h-3.5 w-3.5 shrink-0 text-amber-500" />
         </div>
         <div
-          className={`mt-1.5 text-xl font-bold tabular-nums ${
+          className={`mt-1.5 text-lg font-bold tabular-nums sm:text-xl ${
             report.profit_factor === null
               ? 'text-[var(--text-primary)]'
               : pfPositive
@@ -68,13 +68,13 @@ export function BacktestKpiCards({ report }: BacktestKpiCardsProps) {
       </div>
 
       {/* Average R */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>平均 R 倍数</span>
-          <Activity className="h-3.5 w-3.5 text-indigo-400" />
+          <Activity className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
         </div>
         <div
-          className={`mt-1.5 text-xl font-bold tabular-nums ${
+          className={`mt-1.5 text-lg font-bold tabular-nums sm:text-xl ${
             avgRPositive ? palette.upTextClass : palette.downTextClass
           }`}
         >
@@ -86,13 +86,13 @@ export function BacktestKpiCards({ report }: BacktestKpiCardsProps) {
       </div>
 
       {/* Net Return */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>净收益率</span>
-          <TrendingUp className="h-3.5 w-3.5 text-sky-500" />
+          <TrendingUp className="h-3.5 w-3.5 shrink-0 text-sky-500" />
         </div>
         <div
-          className={`mt-1.5 text-xl font-bold tabular-nums ${
+          className={`mt-1.5 text-lg font-bold tabular-nums sm:text-xl ${
             returnPositive ? palette.upTextClass : palette.downTextClass
           }`}
         >
@@ -104,29 +104,29 @@ export function BacktestKpiCards({ report }: BacktestKpiCardsProps) {
       </div>
 
       {/* Max Drawdown */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>最大回撤</span>
           <TrendingDown className="h-3.5 w-3.5 text-amber-500" />
         </div>
-        <div className="mt-1.5 text-xl font-bold text-amber-500 tabular-nums">
+        <div className="mt-1.5 text-lg font-bold text-amber-600 tabular-nums sm:text-xl dark:text-amber-400">
           -{report.max_drawdown_pct.toFixed(2)}%
         </div>
-        <div className="mt-1 text-[11px] text-[var(--text-muted)] tabular-nums">
+        <div className="mt-1 truncate text-[11px] text-[var(--text-muted)] tabular-nums">
           初始 {formatMoney(report.initial_equity)}
         </div>
       </div>
 
       {/* Evaluations & AI Cost */}
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5">
+      <div className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3 sm:p-3.5">
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span>信号与 AI 成本</span>
           <Coins className="h-3.5 w-3.5 text-emerald-500" />
         </div>
-        <div className="mt-1.5 flex items-baseline gap-1.5 text-xl font-bold text-[var(--text-primary)] tabular-nums">
+        <div className="mt-1.5 flex flex-wrap items-baseline gap-1.5 text-lg font-bold text-[var(--text-primary)] tabular-nums sm:text-xl">
           <span>¥{report.total_ai_cost_cny.toFixed(4)}</span>
           {report.budget_stopped && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
               已熔断
             </span>
           )}

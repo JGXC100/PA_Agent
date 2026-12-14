@@ -852,9 +852,9 @@ export function ScannerPage() {
       : 0;
 
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-4">
+    <div className="mx-auto flex w-full min-w-0 max-w-[1600px] flex-col gap-4">
       {/* Page title & recent SQLite jobs switcher */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4">
+      <section className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-500">
@@ -951,10 +951,10 @@ export function ScannerPage() {
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-[var(--text-primary)]">任务参数配置</h2>
             {resumableJobs.length > 0 && (
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-2 text-xs sm:w-auto">
                 <label
                   htmlFor="scanner-resume-select"
-                  className="text-[var(--text-muted)]"
+                  className="shrink-0 text-[var(--text-muted)]"
                 >
                   断点续扫：
                 </label>
@@ -962,7 +962,7 @@ export function ScannerPage() {
                   id="scanner-resume-select"
                   value={resumeJobId}
                   onChange={(e) => handleSelectResumePreset(e.target.value)}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
+                  className="max-w-full min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none sm:flex-initial"
                 >
                   <option value="">新建全新任务</option>
                   {resumableJobs.map((j) => (
@@ -1107,7 +1107,7 @@ export function ScannerPage() {
             </div>
 
             {/* Core scan parameters */}
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:col-span-7">
+            <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:col-span-7">
               <div>
                 <label
                   htmlFor="scanner-source"
@@ -1366,7 +1366,7 @@ export function ScannerPage() {
                 </span>
               )}
               {streamConnected && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-emerald-500">
+                <span className="inline-flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-400">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
                   <span>SSE 实时流</span>
                 </span>
@@ -1528,7 +1528,7 @@ export function ScannerPage() {
             </div>
 
             {/* Live CNY spend & Token meter */}
-            <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3 lg:col-span-6">
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-3 sm:grid-cols-2 lg:col-span-6">
               <div>
                 <div className="flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
                   <Coins className="h-3.5 w-3.5 text-amber-500" />
@@ -1606,7 +1606,7 @@ export function ScannerPage() {
       )}
 
       {/* Results table section */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4">
+      <section className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
           <div className="flex items-center gap-2">
             <Filter className="h-4 w-4 text-sky-500" />
@@ -1644,7 +1644,7 @@ export function ScannerPage() {
 
         {/* Filter & sort controls */}
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[160px] flex-1 max-w-xs">
+          <div className="relative w-full min-w-0 sm:min-w-[160px] sm:max-w-xs sm:flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
@@ -1721,7 +1721,7 @@ export function ScannerPage() {
             className="w-24 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] tabular-nums focus:border-sky-500 focus:outline-none"
           />
 
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             <select
               value={sortBy}
               onChange={(e) => {
@@ -1946,13 +1946,23 @@ export function ScannerPage() {
 
                         <td className="px-2 py-2.5 text-right align-top font-mono tabular-nums">
                           <div className="text-[var(--text-primary)]">{formatPrice(entryVal)}</div>
-                          <div className="text-[11px] text-[var(--text-muted)]">
+                          <div
+                            className={`text-[11px] ${
+                              stopVal !== null ? palette.downTextClass : 'text-[var(--text-muted)]'
+                            }`}
+                          >
                             {formatPrice(stopVal)}
                           </div>
                         </td>
 
                         <td className="px-2 py-2.5 text-right align-top font-mono tabular-nums">
-                          <div className="text-[var(--text-primary)]">{formatPrice(tp1Val)}</div>
+                          <div
+                            className={
+                              tp1Val !== null ? palette.upTextClass : 'text-[var(--text-primary)]'
+                            }
+                          >
+                            {formatPrice(tp1Val)}
+                          </div>
                           <div className="text-[11px] text-[var(--text-muted)]">
                             {formatPrice(tp2Val)}
                           </div>
@@ -2006,7 +2016,7 @@ export function ScannerPage() {
 
             {/* Pagination bar */}
             {activeDetail.filtered_items > PAGE_SIZE && (
-              <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--text-muted)]">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--text-muted)]">
                 <span className="tabular-nums">
                   显示 {pageOffset + 1}–
                   {Math.min(pageOffset + PAGE_SIZE, activeDetail.filtered_items)} / 共{' '}

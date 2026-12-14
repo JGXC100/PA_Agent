@@ -712,9 +712,9 @@ export function WorkbenchPage() {
   );
 
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-4">
+    <div className="mx-auto flex w-full min-w-0 max-w-[1600px] flex-col gap-4">
       {/* Top control bar */}
-      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
+      <section className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Data source selector */}
           <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
@@ -736,7 +736,10 @@ export function WorkbenchPage() {
           </div>
 
           {/* Symbol search combobox */}
-          <form onSubmit={handleSymbolSubmit} className="relative min-w-[190px] max-w-xs flex-1">
+          <form
+            onSubmit={handleSymbolSubmit}
+            className="relative w-full min-w-0 sm:min-w-[190px] sm:max-w-xs sm:flex-1"
+          >
             <div ref={searchBoxRef} className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
@@ -803,7 +806,7 @@ export function WorkbenchPage() {
           )}
 
           {/* Quick timeframe pills */}
-          <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             {QUICK_TIMEFRAMES.filter((tf) => activeSourceInfo.timeframes.includes(tf)).map((tf) => (
               <button
                 key={tf}
@@ -915,7 +918,7 @@ export function WorkbenchPage() {
               className={[
                 'rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60',
                 longOnly
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500 dark:text-emerald-400'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
                   : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
               ].join(' ')}
             >
@@ -931,7 +934,7 @@ export function WorkbenchPage() {
                 className={[
                   'rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60',
                   useIncremental
-                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-500 dark:text-sky-300'
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                 ].join(' ')}
               >
@@ -941,7 +944,7 @@ export function WorkbenchPage() {
           </div>
 
           {/* Start / Stop primary button */}
-          <div className="flex items-center gap-2">
+          <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
             {!isAnalyzing ? (
               <button
                 type="button"
@@ -1025,9 +1028,9 @@ export function WorkbenchPage() {
 
       {/* Main grid: K-line chart + AI Workbench panel */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <div className="flex flex-col gap-3 xl:col-span-7 2xl:col-span-8">
+        <div className="flex min-w-0 flex-col gap-3 xl:col-span-7 2xl:col-span-8">
           {klineError && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-400">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400">
               <div className="flex items-center gap-2">
                 <AlertCircle className="h-4 w-4 shrink-0" />
                 <span>{klineError}</span>
@@ -1120,7 +1123,7 @@ export function WorkbenchPage() {
               <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)] tabular-nums">
                 {formatFeatureText(features.barbwire_score)}
                 {features.barbwire_candidate ? (
-                  <span className="ml-1.5 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-400">
+                  <span className="ml-1.5 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
                     震荡
                   </span>
                 ) : null}
@@ -1130,7 +1133,7 @@ export function WorkbenchPage() {
         </div>
 
         {/* Right AI Analysis Workbench panel */}
-        <aside className="flex flex-col gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 xl:col-span-5 2xl:col-span-4">
+        <aside className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4 xl:col-span-5 2xl:col-span-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-sky-500" />
@@ -1140,7 +1143,7 @@ export function WorkbenchPage() {
             </div>
 
             {/* Sub-tabs: Decision / Stream / Trace */}
-            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
+            <div className="flex w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px] sm:w-auto">
               <button
                 type="button"
                 onClick={() => setActivePanelTab('decision')}
@@ -1194,9 +1197,9 @@ export function WorkbenchPage() {
           </div>
 
           {analysisError && (
-            <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+            <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="leading-relaxed">{analysisError}</span>
+              <span className="min-w-0 break-words leading-relaxed">{analysisError}</span>
             </div>
           )}
 

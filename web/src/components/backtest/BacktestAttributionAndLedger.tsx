@@ -26,7 +26,7 @@ export function BacktestCycleAttributionTable({ byCycle }: BacktestAttributionPr
   const { palette } = usePreferences();
 
   return (
-    <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4">
+    <div className="flex min-w-0 flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4">
       <div className="mb-3 flex items-center justify-between">
         <div>
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -123,11 +123,11 @@ export function BacktestTradeLedger({
   const [activeTab, setActiveTab] = useState<'trades' | 'signals'>('trades');
 
   return (
-    <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4">
+    <section className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4">
       {/* Header: Tab Switch + Export Buttons */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setActiveTab('trades')}
@@ -159,7 +159,7 @@ export function BacktestTradeLedger({
         </div>
 
         {/* Export Controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
               { fmt: 'csv', label: '导出 CSV' },
@@ -267,7 +267,7 @@ export function BacktestTradeLedger({
                           {tr.t1_blocked_exit && (
                             <span
                               title="受 A 股 T+1 限制延迟至次日离场"
-                              className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-400"
+                              className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-700 dark:text-amber-400"
                             >
                               T+1
                             </span>
@@ -275,7 +275,7 @@ export function BacktestTradeLedger({
                           {tr.limit_delayed_bars > 0 && (
                             <span
                               title={`受一字跌停/涨停封板延迟 ${tr.limit_delayed_bars} 根`}
-                              className="rounded bg-purple-500/15 px-1 py-0.5 text-[10px] text-purple-400"
+                              className="rounded bg-purple-500/15 px-1 py-0.5 text-[10px] text-purple-700 dark:text-purple-400"
                             >
                               封板+{tr.limit_delayed_bars}
                             </span>
@@ -363,7 +363,7 @@ export function BacktestTradeLedger({
                         <span
                           className={`rounded px-1.5 py-0.5 text-[10px] ${
                             sig.filled
-                              ? 'bg-sky-500/15 text-sky-400'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-400'
                               : 'border border-dashed border-[var(--border-subtle)] text-[var(--text-muted)]'
                           }`}
                         >
@@ -381,7 +381,7 @@ export function BacktestTradeLedger({
                     <td className="px-2 py-2 text-[var(--text-secondary)]">
                       <span>{cycleLabelZh(sig.cycle_position)}</span>
                       {sig.trade_confidence !== null && (
-                        <span className="ml-1.5 inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1 py-0.5 text-[10px] text-sky-400">
+                        <span className="ml-1.5 inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
                           <Sparkles className="h-2.5 w-2.5" />
                           {sig.trade_confidence}
                         </span>

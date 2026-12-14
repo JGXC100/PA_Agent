@@ -237,7 +237,7 @@ export function BacktestConfigPanel({
         </div>
 
         {/* Symbol Search */}
-        <div className="relative min-w-[180px] flex-1 max-w-xs" ref={searchRef}>
+        <div className="relative w-full min-w-0 sm:min-w-[180px] sm:max-w-xs sm:flex-1" ref={searchRef}>
           <label
             htmlFor="bt-symbol-input"
             className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]"
@@ -335,11 +335,11 @@ export function BacktestConfigPanel({
         </div>
 
         {/* Engine */}
-        <div>
+        <div className="max-w-full">
           <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
             决策引擎
           </label>
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             {(
               [
                 { id: 'prefilter', label: 'Prefilter (0 Token)' },
@@ -365,11 +365,11 @@ export function BacktestConfigPanel({
         </div>
 
         {/* Step Bars Preset */}
-        <div>
+        <div className="max-w-full">
           <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
             评估步长
           </label>
-          <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             {[
               { value: 1, label: '每日 (1)' },
               { value: 5, label: '每周 (5)' },
@@ -401,11 +401,11 @@ export function BacktestConfigPanel({
         </div>
 
         {/* Market Rule */}
-        <div>
+        <div className="max-w-full">
           <label className="mb-1 block text-[11px] font-medium text-[var(--text-muted)]">
             执行规则
           </label>
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          <div className="flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
             <button
               type="button"
               onClick={() => setMarketRule('ashare')}
@@ -536,8 +536,8 @@ export function BacktestConfigPanel({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="hidden items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-500 sm:inline-flex">
+        <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
+          <span className="hidden items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 sm:inline-flex dark:text-emerald-400">
             <ShieldCheck className="h-3.5 w-3.5" />
             严格防未来函数
           </span>

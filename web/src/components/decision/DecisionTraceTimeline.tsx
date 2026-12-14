@@ -17,38 +17,38 @@ export interface DecisionTraceTimelineProps {
 
 function answerBadgeClass(answer: string, skipped: boolean): string {
   if (skipped) {
-    return 'border-slate-500/30 bg-slate-500/10 text-slate-400';
+    return 'border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-400';
   }
   const base = answer.split('（', 1)[0] ?? answer;
   if (base === '是') {
-    return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-500 dark:text-emerald-400';
+    return 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
   }
   if (base === '否') {
-    return 'border-red-500/35 bg-red-500/15 text-red-500 dark:text-red-400';
+    return 'border-red-500/35 bg-red-500/15 text-red-600 dark:text-red-400';
   }
   if (base === '等待' || base === '中性') {
-    return 'border-amber-500/35 bg-amber-500/15 text-amber-500 dark:text-amber-400';
+    return 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-400';
   }
-  return 'border-sky-500/35 bg-sky-500/15 text-sky-500 dark:text-sky-400';
+  return 'border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-400';
 }
 
 function terminalToneClass(outcome: string): string {
   if (outcome === 'trade') {
-    return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-400';
+    return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
   }
   if (outcome === 'reject') {
-    return 'border-red-500/45 bg-red-500/15 text-red-400';
+    return 'border-red-500/45 bg-red-500/15 text-red-600 dark:text-red-400';
   }
   if (outcome === 'wait') {
-    return 'border-amber-500/45 bg-amber-500/15 text-amber-400';
+    return 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-400';
   }
-  return 'border-sky-500/45 bg-sky-500/15 text-sky-400';
+  return 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-400';
 }
 
 function NodeSourceBadge({ node }: { node: ProjectedTraceNode }) {
   if (node.source === 'program_override') {
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-violet-500/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-400">
+      <span className="inline-flex items-center gap-1 rounded border border-violet-500/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-400">
         <ShieldAlert className="h-3 w-3" />
         <span>Stage Adjudicator 覆写</span>
       </span>
@@ -56,7 +56,7 @@ function NodeSourceBadge({ node }: { node: ProjectedTraceNode }) {
   }
   if (node.source === 'ai_override') {
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-400">
+      <span className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
         <Sparkles className="h-3 w-3" />
         <span>AI 覆写程序</span>
       </span>
@@ -64,7 +64,7 @@ function NodeSourceBadge({ node }: { node: ProjectedTraceNode }) {
   }
   if (node.source === 'program') {
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-400">
+      <span className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-400">
         <ShieldCheck className="h-3 w-3" />
         <span>程序判定</span>
       </span>
@@ -153,26 +153,26 @@ export function DecisionTraceTimeline({ trace }: DecisionTraceTimelineProps) {
             </span>
           )}
           {trace.gate_shortcircuited && (
-            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
               闸门短路（跳过 Stage 2）
             </span>
           )}
           {trace.override_count > 0 && (
-            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
               覆写 {trace.override_count}
             </span>
           )}
         </div>
 
         {trace.total_nodes > 0 && (
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setOnlyHighlights((v) => !v)}
               className={[
                 'rounded border px-2 py-0.5 text-[10px] font-medium transition',
                 onlyHighlights
-                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-400'
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-400'
                   : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
               ].join(' ')}
             >
@@ -230,12 +230,12 @@ export function DecisionTraceTimeline({ trace }: DecisionTraceTimelineProps) {
 
                   <div className="flex shrink-0 items-center gap-1.5 text-[10px]">
                     {sec.override_count > 0 && (
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-400">
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
                         覆写 {sec.override_count}
                       </span>
                     )}
                     {sec.has_terminal && (
-                      <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-400">
+                      <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-semibold text-sky-700 dark:text-sky-400">
                         终局
                       </span>
                     )}
@@ -282,7 +282,7 @@ export function DecisionTraceTimeline({ trace }: DecisionTraceTimelineProps) {
                           <div className="flex flex-wrap items-center gap-1">
                             <NodeSourceBadge node={node} />
                             {node.is_terminal && (
-                              <span className="inline-flex items-center gap-1 rounded border border-sky-500/50 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+                              <span className="inline-flex items-center gap-1 rounded border border-sky-500/50 bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
                                 <Flag className="h-3 w-3" />
                                 <span>终局节点</span>
                               </span>
@@ -301,7 +301,7 @@ export function DecisionTraceTimeline({ trace }: DecisionTraceTimelineProps) {
                         )}
 
                         {node.overridden_by_ai && (
-                          <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300">
+                          <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
                             <div>
                               <strong>程序原判定：</strong>
                               {node.program_answer ?? '—'}

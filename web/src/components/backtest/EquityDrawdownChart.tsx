@@ -192,9 +192,9 @@ export function EquityDrawdownChart({
       : 0;
 
   return (
-    <div className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4">
+    <div className="flex min-w-0 flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-3.5 sm:p-4">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">
             净值与回撤曲线
           </h3>
@@ -204,7 +204,7 @@ export function EquityDrawdownChart({
         </div>
 
         {active && (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] tabular-nums">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] tabular-nums">
             <span className="text-[var(--text-muted)]">
               {formatTimestamp(active.time, timeframe)}
             </span>
@@ -214,7 +214,7 @@ export function EquityDrawdownChart({
             <span className={activeRetPct >= 0 ? palette.upTextClass : palette.downTextClass}>
               {formatSignedPercent(activeRetPct)}
             </span>
-            <span className="text-amber-500">
+            <span className="text-amber-600 dark:text-amber-400">
               回撤 -{active.drawdown_pct.toFixed(2)}%
             </span>
           </div>

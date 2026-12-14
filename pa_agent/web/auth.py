@@ -336,7 +336,7 @@ class AdaptiveAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if (
             self._auth_service.auth_required
-            and path.startswith("/api/")
+            and (path == "/api" or path.startswith("/api/"))
             and path not in PUBLIC_API_PATHS
             and not self._auth_service.is_request_authenticated(request)
         ):

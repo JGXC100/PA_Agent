@@ -37,67 +37,67 @@ const STAGE_META: Record<
 > = {
   queued: {
     label: '排队中',
-    toneClass: 'border-slate-500/35 bg-slate-500/15 text-slate-400',
+    toneClass: 'border-slate-500/35 bg-slate-500/15 text-slate-600 dark:text-slate-400',
     spinning: true,
   },
   preflight: {
     label: '拉取快照与预检',
-    toneClass: 'border-sky-500/35 bg-sky-500/15 text-sky-400',
+    toneClass: 'border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-400',
     spinning: true,
   },
   stage1_started: {
     label: 'Stage 1 · 市场诊断中',
-    toneClass: 'border-sky-500/40 bg-sky-500/15 text-sky-400',
+    toneClass: 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400',
     spinning: true,
   },
   stage1_retry: {
     label: 'Stage 1 · 自动纠偏重试',
-    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-400',
+    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400',
     spinning: true,
   },
   stage1_done: {
     label: 'Stage 1 · 诊断完成',
-    toneClass: 'border-cyan-500/35 bg-cyan-500/15 text-cyan-400',
+    toneClass: 'border-cyan-500/35 bg-cyan-500/15 text-cyan-700 dark:text-cyan-400',
     spinning: false,
   },
   stage2_started: {
     label: 'Stage 2 · 交易决策中',
-    toneClass: 'border-violet-500/40 bg-violet-500/15 text-violet-400',
+    toneClass: 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-400',
     spinning: true,
   },
   stage2_retry: {
     label: 'Stage 2 · 自动纠偏重试',
-    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-400',
+    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400',
     spinning: true,
   },
   stage2_done: {
     label: 'Stage 2 · 决策完成',
-    toneClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400',
+    toneClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
     spinning: false,
   },
   fast_started: {
     label: '单阶段极速筛查中',
-    toneClass: 'border-sky-500/40 bg-sky-500/15 text-sky-400',
+    toneClass: 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400',
     spinning: true,
   },
   fast_done: {
     label: '单阶段筛查完成',
-    toneClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-400',
+    toneClass: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
     spinning: false,
   },
   completed: {
     label: '分析完成',
-    toneClass: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400',
+    toneClass: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
     spinning: false,
   },
   cancelled: {
     label: '已取消',
-    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-400',
+    toneClass: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400',
     spinning: false,
   },
   failed: {
     label: '分析失败',
-    toneClass: 'border-red-500/40 bg-red-500/15 text-red-400',
+    toneClass: 'border-red-500/40 bg-red-500/15 text-red-600 dark:text-red-400',
     spinning: false,
   },
 };
@@ -270,7 +270,7 @@ export function StreamingPanel({
           {activeFiles.map((file) => (
             <span
               key={file}
-              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]"
+              className="break-all rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[var(--text-secondary)]"
             >
               {file}
             </span>
@@ -280,7 +280,7 @@ export function StreamingPanel({
 
       {/* Reasoning stream box */}
       <div className="flex flex-col overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px]">
           <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
             <Brain className="h-3.5 w-3.5 text-sky-500" />
             <span>
