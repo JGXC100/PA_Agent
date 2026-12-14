@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+from collections.abc import Iterable
 from pathlib import Path
 from typing import List
 
@@ -25,20 +26,34 @@ _configured: bool = False
 
 
 class MaskingFormatter(logging.Formatter):
-    """Logging formatter that replaces the plaintext API key with its masked form."""
+    """Logging formatter that replaces plaintext credentials with masked forms."""
 
     def __init__(self, fmt: str, api_key: str = "") -> None:
         super().__init__(fmt)
         self._api_key = api_key
+        self._extra_secrets: tuple[str, ...] = ()
 
     def format(self, record: logging.LogRecord) -> str:  # noqa: A003
         message = super().format(record)
         if self._api_key:
             message = message.replace(self._api_key, mask_secret(self._api_key))
+        for secret in self._extra_secrets:
+            if secret and secret in message:
+                replacement = mask_secret(secret) if len(secret) > 4 else "****"
+                message = message.replace(secret, replacement)
         return message
 
     def set_api_key(self, new_key: str) -> None:
         self._api_key = new_key
+
+    def set_extra_secrets(self, secrets: Iterable[str]) -> None:
+        self._extra_secrets = tuple(
+            sorted(
+                {s.strip() for s in secrets if isinstance(s, str) and s.strip()},
+                key=len,
+                reverse=True,
+            )
+        )
 
 
 class _TvDatafeedRootNoiseFilter(logging.Filter):
@@ -166,3 +181,10 @@ def update_api_key(new_key: str) -> None:
     """Update the masking key in all active MaskingFormatter instances."""
     for formatter in _active_formatters:
         formatter.set_api_key(new_key)
+
+
+def update_masked_secrets(secrets: Iterable[str]) -> None:
+    """Update additional secret strings redacted by all active MaskingFormatter instances."""
+    resolved = tuple(secrets)
+    for formatter in _active_formatters:
+        formatter.set_extra_secrets(resolved)
