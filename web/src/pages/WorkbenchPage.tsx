@@ -1,9 +1,14 @@
 import {
   AlertCircle,
+  Brain,
+  GitBranch,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   Sparkles,
+  Square,
+  Target,
 } from 'lucide-react';
 import {
   useCallback,
@@ -15,19 +20,60 @@ import {
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
+import {
+  cancelAnalysisRun,
+  getAnalysisRun,
+  notifyAnalysisRun,
+  startAnalysisRun,
+  streamAnalysisRun,
+  type AnalysisMode,
+  type AnalysisRunStatusResponse,
+  type AnalysisStageStatus,
+  type DecisionStance,
+  type ProjectedAnalysisResult,
+  type ProjectedUsage,
+} from '../api/analysis';
 import { ApiError, webApi } from '../api/client';
 import type {
   MarketKlinesResponse,
   MarketSourceInfo,
   MarketSymbolItem,
+  SSEEventFrame,
   WebSourceKind,
 } from '../api/types';
 import { KlineChart } from '../components/chart';
+import {
+  DecisionCard,
+  DecisionTraceTimeline,
+  StreamingPanel,
+  buildChartOverlays,
+} from '../components/decision';
 import { useAuth } from '../stores/auth';
 import { usePreferences } from '../stores/preferences';
 
 const QUICK_TIMEFRAMES = ['15m', '1h', '4h', '1d', '1w'] as const;
 const BAR_COUNT_OPTIONS = [60, 100, 120, 200, 300] as const;
+
+const STANCE_OPTIONS: readonly { value: DecisionStance; label: string }[] = [
+  { value: 'conservative', label: '保守' },
+  { value: 'balanced', label: '均衡' },
+  { value: 'aggressive', label: '激进' },
+  { value: 'extreme_aggressive', label: '极度激进' },
+];
+
+const ACTIVE_JOB_STORAGE_KEY = 'pa_web_active_analysis_job';
+
+type PanelTab = 'decision' | 'stream' | 'trace';
+
+interface StoredAnalysisJob {
+  jobId: string;
+  mode: AnalysisMode;
+  source: WebSourceKind;
+  symbol: string;
+  exchange: string;
+  timeframe: string;
+  bars: number;
+}
 
 const FALLBACK_SOURCES: MarketSourceInfo[] = [
   {
@@ -52,6 +98,38 @@ const FALLBACK_SOURCES: MarketSourceInfo[] = [
   },
 ];
 
+function readStoredJob(): StoredAnalysisJob | null {
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAnalysisJob>;
+    if (!parsed || typeof parsed.jobId !== 'string' || !parsed.jobId) return null;
+    return {
+      jobId: parsed.jobId,
+      mode: parsed.mode === 'fast' ? 'fast' : 'two_stage',
+      source: parsed.source === 'tradingview' ? 'tradingview' : 'ashare',
+      symbol: typeof parsed.symbol === 'string' ? parsed.symbol : '000001',
+      exchange: typeof parsed.exchange === 'string' ? parsed.exchange : '',
+      timeframe: typeof parsed.timeframe === 'string' ? parsed.timeframe : '1d',
+      bars: typeof parsed.bars === 'number' ? parsed.bars : 120,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredJob(job: StoredAnalysisJob | null): void {
+  try {
+    if (!job) {
+      window.sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, JSON.stringify(job));
+    }
+  } catch {
+    // Ignore storage quota/privacy mode failures
+  }
+}
+
 function formatFeaturePercent(value: unknown): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   return `${(value * 100).toFixed(1)}%`;
@@ -64,11 +142,39 @@ function formatFeatureText(value: unknown): string {
   return String(value);
 }
 
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
+
+function asUsage(value: unknown): ProjectedUsage | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.total_tokens !== 'number' && typeof obj.prompt_tokens !== 'number') {
+    return null;
+  }
+  return {
+    prompt_tokens: Number(obj.prompt_tokens ?? 0),
+    cached_prompt_tokens: Number(obj.cached_prompt_tokens ?? 0),
+    completion_tokens: Number(obj.completion_tokens ?? 0),
+    total_tokens: Number(obj.total_tokens ?? 0),
+    cache_hit_rate_pct: Number(obj.cache_hit_rate_pct ?? 0),
+    stage1_cache_hit_pct:
+      typeof obj.stage1_cache_hit_pct === 'number' ? obj.stage1_cache_hit_pct : null,
+    stage2_cache_hit_pct:
+      typeof obj.stage2_cache_hit_pct === 'number' ? obj.stage2_cache_hit_pct : null,
+    context_used: typeof obj.context_used === 'number' ? obj.context_used : null,
+    context_window: typeof obj.context_window === 'number' ? obj.context_window : null,
+    cost_cny: typeof obj.cost_cny === 'number' ? obj.cost_cny : null,
+  };
+}
+
 export function WorkbenchPage() {
   const { palette } = usePreferences();
   const { status: authStatus, loading: authLoading } = useAuth();
   const [searchParams] = useSearchParams();
 
+  const hasExplicitSymbolParam = Boolean(searchParams.get('symbol')?.trim());
   const initialSourceParam = searchParams.get('source');
   const initialSource: WebSourceKind =
     initialSourceParam === 'tradingview' ? 'tradingview' : 'ashare';
@@ -77,6 +183,8 @@ export function WorkbenchPage() {
     (initialSource === 'tradingview' ? 'XAUUSD' : '000001');
   const initialTf = searchParams.get('tf')?.trim() || '1d';
   const initialExchange = searchParams.get('exchange')?.trim() || '';
+  const initialModeParam = searchParams.get('mode');
+  const initialMode: AnalysisMode = initialModeParam === 'fast' ? 'fast' : 'two_stage';
 
   const [sources, setSources] = useState<MarketSourceInfo[]>(FALLBACK_SOURCES);
   const [source, setSource] = useState<WebSourceKind>(initialSource);
@@ -86,14 +194,21 @@ export function WorkbenchPage() {
   const [timeframe, setTimeframe] = useState<string>(initialTf);
   const [barsCount, setBarsCount] = useState<number>(120);
 
+  // Analysis controls state
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>(initialMode);
+  const [decisionStance, setDecisionStance] = useState<DecisionStance>('balanced');
+  const [longOnly, setLongOnly] = useState<boolean>(initialSource === 'ashare');
+  const [useIncremental, setUseIncremental] = useState<boolean>(true);
+
   const canFetchMarket =
     !authLoading && Boolean(authStatus && (!authStatus.auth_required || authStatus.authenticated));
 
-  // Chart toggles
+  // Chart layer toggles
   const [showEma20, setShowEma20] = useState<boolean>(true);
   const [showVolume, setShowVolume] = useState<boolean>(true);
   const [showLimitLabels, setShowLimitLabels] = useState<boolean>(true);
-  const [showBarSeqMarkers, setShowBarSeqMarkers] = useState<boolean>(false);
+  const [showBarSeqMarkers, setShowBarSeqMarkers] = useState<boolean>(true);
+  const [showAnalysisOverlays, setShowAnalysisOverlays] = useState<boolean>(true);
 
   // Symbol dropdown search state
   const [suggestions, setSuggestions] = useState<MarketSymbolItem[]>([]);
@@ -106,10 +221,39 @@ export function WorkbenchPage() {
   const [loadingKlines, setLoadingKlines] = useState<boolean>(false);
   const [klineError, setKlineError] = useState<string | null>(null);
 
+  // Live streaming analysis state
+  const [activePanelTab, setActivePanelTab] = useState<PanelTab>('decision');
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [analysisStage, setAnalysisStage] = useState<AnalysisStageStatus>('queued');
+  const [stageMessage, setStageMessage] = useState<string>('');
+  const [stage1Reasoning, setStage1Reasoning] = useState<string>('');
+  const [stage1Content, setStage1Content] = useState<string>('');
+  const [stage2Reasoning, setStage2Reasoning] = useState<string>('');
+  const [stage2Content, setStage2Content] = useState<string>('');
+  const [stage1Files, setStage1Files] = useState<string[]>([]);
+  const [stage2Files, setStage2Files] = useState<string[]>([]);
+  const [liveUsage, setLiveUsage] = useState<ProjectedUsage | null>(null);
+  const [analysisResult, setAnalysisResult] = useState<ProjectedAnalysisResult | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [runRecordId, setRunRecordId] = useState<string | null>(null);
+
+  const sseAbortRef = useRef<AbortController | null>(null);
+  const lastEventIdRef = useRef<number>(0);
+  const restoredOnceRef = useRef<boolean>(false);
+
   const activeSourceInfo = useMemo(
     () => sources.find((s) => s.id === source) ?? sources[0] ?? FALLBACK_SOURCES[0]!,
     [sources, source],
   );
+
+  // Clean up active SSE connection on unmount
+  useEffect(() => {
+    return () => {
+      sseAbortRef.current?.abort();
+    };
+  }, []);
 
   // Load enabled sources from backend once authenticated
   useEffect(() => {
@@ -207,8 +351,309 @@ export function WorkbenchPage() {
     return () => ctrl.abort();
   }, [canFetchMarket, source, symbol, timeframe, barsCount, exchange, fetchKlines]);
 
+  // Hydrate full snapshot from GET /api/analysis/runs/{job_id}
+  const hydrateSnapshot = useCallback((snap: AnalysisRunStatusResponse) => {
+    setActiveJobId(snap.job_id);
+    setAnalysisMode(snap.mode);
+    setDecisionStance(snap.decision_stance);
+    setLongOnly(snap.long_only);
+    setUseIncremental(snap.use_incremental);
+    setAnalysisStage(snap.current_stage);
+    setStage1Files(snap.stage1_files ?? []);
+    setStage2Files(snap.stage2_files ?? []);
+    setRunRecordId(snap.record_id ?? null);
+    if (snap.usage) {
+      setLiveUsage(snap.usage);
+    }
+    if (snap.result) {
+      setAnalysisResult(snap.result);
+      const s1Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage1');
+      const s2Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage2');
+      if (s1Stage) {
+        setStage1Reasoning((prev) => prev || s1Stage.reasoning || '');
+        setStage1Content((prev) => prev || s1Stage.content_json || '');
+      }
+      if (s2Stage) {
+        setStage2Reasoning((prev) => prev || s2Stage.reasoning || '');
+        setStage2Content((prev) => prev || s2Stage.content_json || '');
+      }
+      if (snap.result.usage) {
+        setLiveUsage(snap.result.usage);
+      }
+    }
+    if (snap.status === 'completed') {
+      setIsAnalyzing(false);
+      setIsCancelling(false);
+      setAnalysisError(null);
+      setActivePanelTab('decision');
+    } else if (snap.status === 'cancelled') {
+      setIsAnalyzing(false);
+      setIsCancelling(false);
+      setStageMessage('分析已取消');
+    } else if (snap.status === 'failed') {
+      setIsAnalyzing(false);
+      setIsCancelling(false);
+      const msg =
+        (snap.error && typeof snap.error.message === 'string' && snap.error.message) ||
+        snap.result?.exception?.detail ||
+        '分析执行失败';
+      setAnalysisError(msg);
+    }
+  }, []);
+
+  // Attach SSE listener with reload-safe replay & terminal snapshot fallback
+  const attachSSE = useCallback(
+    (jobId: string, afterId: number, retryAllowed = true) => {
+      sseAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      sseAbortRef.current = ctrl;
+
+      let sawTerminalEvent = false;
+
+      const handleFrame = (frame: SSEEventFrame) => {
+        if (frame.id > lastEventIdRef.current) {
+          lastEventIdRef.current = frame.id;
+        }
+        const data = frame.data ?? {};
+        switch (frame.event) {
+          case 'stage_status': {
+            const st = String(data.stage ?? '') as AnalysisStageStatus;
+            if (st) setAnalysisStage(st);
+            if (typeof data.message === 'string') setStageMessage(data.message);
+            if (st === 'stage1_retry') {
+              setStage1Reasoning((prev) => (prev ? `${prev}\n\n--- 阶段一自动纠偏重试 ---\n` : prev));
+              setStage1Content('');
+            } else if (st === 'stage2_retry') {
+              setStage2Reasoning((prev) => (prev ? `${prev}\n\n--- 阶段二自动纠偏重试 ---\n` : prev));
+              setStage2Content('');
+            }
+            if (st === 'completed' || st === 'cancelled' || st === 'failed') {
+              sawTerminalEvent = true;
+              setIsAnalyzing(false);
+              setIsCancelling(false);
+            }
+            break;
+          }
+          case 'stage1_reasoning': {
+            if (typeof data.delta === 'string') {
+              setStage1Reasoning((prev) => prev + data.delta);
+            }
+            break;
+          }
+          case 'stage1_content': {
+            if (typeof data.delta === 'string') {
+              setStage1Content((prev) => prev + data.delta);
+            }
+            break;
+          }
+          case 'stage2_reasoning': {
+            if (typeof data.delta === 'string') {
+              setStage2Reasoning((prev) => prev + data.delta);
+            }
+            break;
+          }
+          case 'stage2_content': {
+            if (typeof data.delta === 'string') {
+              setStage2Content((prev) => prev + data.delta);
+            }
+            break;
+          }
+          case 'stage_files': {
+            const files = asStringArray(data.files);
+            if (data.stage === 'stage1') {
+              setStage1Files(files);
+            } else if (data.stage === 'stage2') {
+              setStage2Files(files);
+            }
+            break;
+          }
+          case 'usage': {
+            const parsedUsage = asUsage(data);
+            if (parsedUsage) setLiveUsage(parsedUsage);
+            break;
+          }
+          case 'result': {
+            const proj = data.result as ProjectedAnalysisResult | undefined;
+            if (proj && typeof proj === 'object') {
+              setAnalysisResult(proj);
+              setRunRecordId(proj.record_id ?? null);
+              if (proj.usage) setLiveUsage(proj.usage);
+              setActivePanelTab('decision');
+            }
+            break;
+          }
+          case 'error': {
+            const msg = typeof data.message === 'string' ? data.message : '分析执行出错';
+            setAnalysisError(msg);
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      void streamAnalysisRun(jobId, {
+        afterId,
+        signal: ctrl.signal,
+        onEvent: handleFrame,
+        onDone: () => {
+          if (!sawTerminalEvent) {
+            void getAnalysisRun(jobId)
+              .then((snap) => hydrateSnapshot(snap))
+              .catch(() => {
+                setIsAnalyzing(false);
+              });
+          }
+        },
+        onError: () => {
+          if (ctrl.signal.aborted) return;
+          void getAnalysisRun(jobId)
+            .then((snap) => {
+              if (
+                snap.status === 'completed' ||
+                snap.status === 'cancelled' ||
+                snap.status === 'failed'
+              ) {
+                hydrateSnapshot(snap);
+              } else if (retryAllowed) {
+                attachSSE(jobId, lastEventIdRef.current, false);
+              } else {
+                setIsAnalyzing(false);
+                setAnalysisError('SSE 实时流中断，请刷新页面或重新分析');
+              }
+            })
+            .catch(() => {
+              setIsAnalyzing(false);
+            });
+        },
+      }).catch(() => {
+        // Handled via onError callback
+      });
+    },
+    [hydrateSnapshot],
+  );
+
+  // Restore active or recently finished job from sessionStorage on page reload
+  useEffect(() => {
+    if (!canFetchMarket || restoredOnceRef.current) return;
+    restoredOnceRef.current = true;
+
+    const stored = readStoredJob();
+    if (!stored) return;
+
+    // If user navigated via explicit URL params to a different symbol, don't override URL selection
+    if (
+      hasExplicitSymbolParam &&
+      (stored.symbol !== initialSymbol || stored.timeframe !== initialTf)
+    ) {
+      return;
+    }
+
+    const ctrl = new AbortController();
+    void getAnalysisRun(stored.jobId, ctrl.signal)
+      .then((snap) => {
+        if (!hasExplicitSymbolParam) {
+          setSource(snap.source);
+          setSymbol(snap.symbol);
+          setSymbolInput(snap.symbol);
+          setExchange(snap.exchange);
+          setTimeframe(snap.timeframe);
+          setBarsCount(snap.bars);
+        }
+        hydrateSnapshot(snap);
+        if (snap.status === 'queued' || snap.status === 'running') {
+          setIsAnalyzing(true);
+          setActivePanelTab('stream');
+          lastEventIdRef.current = 0;
+          attachSSE(snap.job_id, 0);
+        }
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 404) {
+          writeStoredJob(null);
+        }
+      });
+
+    return () => ctrl.abort();
+  }, [canFetchMarket, hasExplicitSymbolParam, initialSymbol, initialTf, hydrateSnapshot, attachSSE]);
+
+  const handleStartAnalysis = async () => {
+    const targetSymbol = (klineData?.symbol ?? symbol).trim();
+    if (!targetSymbol || isAnalyzing) return;
+
+    sseAbortRef.current?.abort();
+    lastEventIdRef.current = 0;
+    setAnalysisError(null);
+    setAnalysisResult(null);
+    setRunRecordId(null);
+    setStage1Reasoning('');
+    setStage1Content('');
+    setStage2Reasoning('');
+    setStage2Content('');
+    setStage1Files([]);
+    setStage2Files([]);
+    setLiveUsage(null);
+    setAnalysisStage('queued');
+    setStageMessage('正在提交分析任务…');
+    setIsAnalyzing(true);
+    setIsCancelling(false);
+    setActivePanelTab('stream');
+
+    try {
+      const created = await startAnalysisRun({
+        source,
+        symbol: targetSymbol,
+        timeframe,
+        bars: barsCount,
+        exchange: source === 'tradingview' ? exchange : '',
+        mode: analysisMode,
+        decision_stance: decisionStance,
+        long_only: longOnly,
+        use_incremental: analysisMode === 'two_stage' ? useIncremental : false,
+      });
+      setActiveJobId(created.job_id);
+      writeStoredJob({
+        jobId: created.job_id,
+        mode: created.mode,
+        source: created.source,
+        symbol: created.symbol,
+        exchange: created.exchange,
+        timeframe: created.timeframe,
+        bars: created.bars,
+      });
+      attachSSE(created.job_id, 0);
+    } catch (err) {
+      setIsAnalyzing(false);
+      setAnalysisStage('failed');
+      if (err instanceof ApiError) {
+        setAnalysisError(`${err.message} (${err.code})`);
+      } else {
+        setAnalysisError('提交分析任务失败，请检查后端服务状态');
+      }
+    }
+  };
+
+  const handleStopAnalysis = async () => {
+    if (!activeJobId || isCancelling) return;
+    setIsCancelling(true);
+    setStageMessage('正在停止分析…');
+    try {
+      await cancelAnalysisRun(activeJobId);
+    } catch {
+      setIsCancelling(false);
+    }
+  };
+
+  const handleNotify = useCallback(async () => {
+    if (!activeJobId) {
+      throw new Error('当前无关联的分析任务 ID');
+    }
+    return notifyAnalysisRun(activeJobId);
+  }, [activeJobId]);
+
   const handleSourceChange = (nextSource: WebSourceKind) => {
     setSource(nextSource);
+    setLongOnly(nextSource === 'ashare');
     const meta = sources.find((s) => s.id === nextSource);
     const nextDefault = meta?.default_symbol ?? (nextSource === 'ashare' ? '000001' : 'XAUUSD');
     setSymbol(nextDefault);
@@ -249,6 +694,23 @@ export function WorkbenchPage() {
 
   const features = klineData?.program_features ?? {};
 
+  // Only overlay price lines / zones when the analysis result matches the active chart symbol & timeframe
+  const activeSymbol = klineData?.symbol ?? symbol;
+  const activeTimeframe = klineData?.timeframe ?? timeframe;
+  const overlaysMatchChart =
+    Boolean(analysisResult) &&
+    analysisResult?.symbol === activeSymbol &&
+    analysisResult?.timeframe === activeTimeframe;
+
+  const { priceLines: chartPriceLines, zones: chartZones } = useMemo(
+    () =>
+      buildChartOverlays(
+        showAnalysisOverlays && overlaysMatchChart ? analysisResult?.chart_overlays : null,
+        palette,
+      ),
+    [showAnalysisOverlays, overlaysMatchChart, analysisResult, palette],
+  );
+
   return (
     <div className="mx-auto flex max-w-[1600px] flex-col gap-4">
       {/* Top control bar */}
@@ -274,7 +736,7 @@ export function WorkbenchPage() {
           </div>
 
           {/* Symbol search combobox */}
-          <form onSubmit={handleSymbolSubmit} className="relative flex-1 min-w-[200px] max-w-xs">
+          <form onSubmit={handleSymbolSubmit} className="relative min-w-[190px] max-w-xs flex-1">
             <div ref={searchBoxRef} className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
@@ -309,9 +771,7 @@ export function WorkbenchPage() {
                         <span className="font-mono font-semibold text-[var(--text-primary)]">
                           {item.symbol}
                         </span>
-                        <span className="truncate text-[var(--text-secondary)]">
-                          {item.name}
-                        </span>
+                        <span className="truncate text-[var(--text-secondary)]">{item.name}</span>
                         {item.exchange && (
                           <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                             {item.exchange}
@@ -344,23 +804,21 @@ export function WorkbenchPage() {
 
           {/* Quick timeframe pills */}
           <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-            {QUICK_TIMEFRAMES.filter((tf) => activeSourceInfo.timeframes.includes(tf)).map(
-              (tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  onClick={() => setTimeframe(tf)}
-                  className={[
-                    'rounded-md px-2 py-1 text-xs font-medium transition',
-                    timeframe === tf
-                      ? 'bg-sky-600 text-white'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  ].join(' ')}
-                >
-                  {tf}
-                </button>
-              ),
-            )}
+            {QUICK_TIMEFRAMES.filter((tf) => activeSourceInfo.timeframes.includes(tf)).map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                onClick={() => setTimeframe(tf)}
+                className={[
+                  'rounded-md px-2 py-1 text-xs font-medium transition',
+                  timeframe === tf
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                {tf}
+              </button>
+            ))}
             <select
               value={timeframe}
               onChange={(e) => setTimeframe(e.target.value)}
@@ -401,7 +859,118 @@ export function WorkbenchPage() {
           </button>
         </div>
 
-        {/* Chart overlay quick switches */}
+        {/* Row 2: Analysis mode, stance, long_only, incremental & Start/Stop CTA */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Analysis mode toggle */}
+            <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => setAnalysisMode('two_stage')}
+                className={[
+                  'rounded-md px-2.5 py-1 font-medium transition disabled:opacity-60',
+                  analysisMode === 'two_stage'
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                两阶段精析
+              </button>
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => setAnalysisMode('fast')}
+                className={[
+                  'rounded-md px-2.5 py-1 font-medium transition disabled:opacity-60',
+                  analysisMode === 'fast'
+                    ? 'bg-violet-600 text-white shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                单阶段极速
+              </button>
+            </div>
+
+            {/* Decision stance selector */}
+            <select
+              value={decisionStance}
+              disabled={isAnalyzing}
+              onChange={(e) => setDecisionStance(e.target.value as DecisionStance)}
+              aria-label="决策档位"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none disabled:opacity-60"
+            >
+              {STANCE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  档位：{opt.label}
+                </option>
+              ))}
+            </select>
+
+            {/* long_only toggle */}
+            <button
+              type="button"
+              disabled={isAnalyzing}
+              onClick={() => setLongOnly((v) => !v)}
+              className={[
+                'rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60',
+                longOnly
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-500 dark:text-emerald-400'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              {longOnly ? '仅做多 · 开' : '多空双向'}
+            </button>
+
+            {/* Incremental toggle (two-stage only) */}
+            {analysisMode === 'two_stage' && (
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => setUseIncremental((v) => !v)}
+                className={[
+                  'rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60',
+                  useIncremental
+                    ? 'border-sky-500/40 bg-sky-500/15 text-sky-500 dark:text-sky-300'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                {useIncremental ? '增量复用 · 开' : '全量重析'}
+              </button>
+            )}
+          </div>
+
+          {/* Start / Stop primary button */}
+          <div className="flex items-center gap-2">
+            {!isAnalyzing ? (
+              <button
+                type="button"
+                disabled={!canFetchMarket || loadingKlines}
+                onClick={() => void handleStartAnalysis()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>开始分析</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isCancelling}
+                onClick={() => void handleStopAnalysis()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-red-500 disabled:opacity-60"
+              >
+                {isCancelling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                )}
+                <span>{isCancelling ? '停止中…' : '停止分析'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Row 3: Chart overlay quick switches */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[var(--text-muted)]">图层：</span>
@@ -414,9 +983,14 @@ export function WorkbenchPage() {
                 toggle: () => setShowLimitLabels((v) => !v),
               },
               {
-                label: 'K线序号',
+                label: 'K线序号 (K1-K20)',
                 active: showBarSeqMarkers,
                 toggle: () => setShowBarSeqMarkers((v) => !v),
+              },
+              {
+                label: '三价与支撑阻力',
+                active: showAnalysisOverlays,
+                toggle: () => setShowAnalysisOverlays((v) => !v),
               },
             ].map((item) => (
               <button
@@ -439,6 +1013,11 @@ export function WorkbenchPage() {
             <div className="text-[var(--text-muted)] tabular-nums">
               已收盘 {klineData.bar_count} 根 · {klineData.source.toUpperCase()}
               {klineData.exchange ? `:${klineData.exchange}` : ''}
+              {overlaysMatchChart && chartPriceLines.length > 0 && (
+                <span className="ml-2 text-sky-500 dark:text-sky-400">
+                  · 已叠加 {chartPriceLines.length} 条三价线
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -446,7 +1025,7 @@ export function WorkbenchPage() {
 
       {/* Main grid: K-line chart + AI Workbench panel */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <div className="flex flex-col gap-3 xl:col-span-8">
+        <div className="flex flex-col gap-3 xl:col-span-7 2xl:col-span-8">
           {klineError && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-400">
               <div className="flex items-center gap-2">
@@ -466,28 +1045,32 @@ export function WorkbenchPage() {
           <div className="relative">
             <KlineChart
               bars={klineData?.bars ?? []}
-              symbol={klineData?.symbol ?? symbol}
+              symbol={activeSymbol}
               displayName={klineData?.display_name ?? ''}
-              timeframe={klineData?.timeframe ?? timeframe}
+              timeframe={activeTimeframe}
               showEma20={showEma20}
               showVolume={showVolume}
               showLimitLabels={showLimitLabels && source === 'ashare'}
               showBarSeqMarkers={showBarSeqMarkers}
-              height={500}
+              priceLines={chartPriceLines}
+              zones={chartZones}
+              height={520}
             />
 
             {loadingKlines && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-[var(--bg-panel)]/55 backdrop-blur-[1px]">
                 <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3.5 py-2 text-xs text-[var(--text-primary)] shadow-lg">
                   <Loader2 className="h-4 w-4 animate-spin text-sky-500" />
-                  <span>正在拉取 {symbol} ({timeframe}) 已收盘 K 线…</span>
+                  <span>
+                    正在拉取 {symbol} ({timeframe}) 已收盘 K 线…
+                  </span>
                 </div>
               </div>
             )}
           </div>
 
           {/* Concise program-computed features strip */}
-          <section className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-6">
+          <section className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-3 py-2">
               <div className="text-[11px] text-[var(--text-muted)]">最新收盘 (K1)</div>
               <div
@@ -546,33 +1129,106 @@ export function WorkbenchPage() {
           </section>
         </div>
 
-        {/* Right AI Analysis panel mount slot (wired in T3) */}
-        <aside className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 xl:col-span-4">
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+        {/* Right AI Analysis Workbench panel */}
+        <aside className="flex flex-col gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 xl:col-span-5 2xl:col-span-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-sky-500" />
               <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                AI 价格行为分析面板
+                AI 价格行为分析工作台
               </h2>
             </div>
-            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-              Stage 1 + Stage 2
-            </span>
+
+            {/* Sub-tabs: Decision / Stream / Trace */}
+            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setActivePanelTab('decision')}
+                className={[
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition',
+                  activePanelTab === 'decision'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                <Target className="h-3 w-3" />
+                <span>交易决策</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActivePanelTab('stream')}
+                className={[
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition',
+                  activePanelTab === 'stream'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                <Brain className="h-3 w-3" />
+                <span>流式思考</span>
+                {isAnalyzing && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActivePanelTab('trace')}
+                className={[
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition',
+                  activePanelTab === 'trace'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                <GitBranch className="h-3 w-3" />
+                <span>§1–§14 轨迹</span>
+                {analysisResult && analysisResult.trace.total_nodes > 0 && (
+                  <span className="rounded bg-black/20 px-1 text-[10px] tabular-nums">
+                    {analysisResult.trace.total_nodes}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 py-10 text-center">
-            <div className="rounded-full bg-sky-500/10 p-3 text-sky-500">
-              <Sparkles className="h-6 w-6" />
+          {analysisError && (
+            <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="leading-relaxed">{analysisError}</span>
             </div>
-            <div className="max-w-xs space-y-1">
-              <p className="text-sm font-medium text-[var(--text-primary)]">
-                实时流式诊断与三价叠加即将就绪
-              </p>
-              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
-                当前 K 线图表已支持 Entry / Stop / TP1 / TP2 价格线与支撑阻力区叠加。
-                两阶段流式推理、决策卡片与 §1–§14 节点时间线将在后续模块接入此处。
-              </p>
-            </div>
+          )}
+
+          <div className="min-h-[420px] flex-1 overflow-y-auto pr-0.5">
+            {activePanelTab === 'decision' && (
+              <DecisionCard
+                decision={analysisResult?.decision ?? null}
+                recordId={runRecordId ?? analysisResult?.record_id ?? null}
+                exception={analysisResult?.exception ?? null}
+                onNotify={activeJobId ? handleNotify : undefined}
+              />
+            )}
+
+            {activePanelTab === 'stream' && (
+              <StreamingPanel
+                mode={analysisResult?.mode ?? analysisMode}
+                stage={analysisStage}
+                stageMessage={stageMessage}
+                isRunning={isAnalyzing}
+                stage1Reasoning={stage1Reasoning}
+                stage1Content={stage1Content}
+                stage2Reasoning={stage2Reasoning}
+                stage2Content={stage2Content}
+                stage1Files={stage1Files}
+                stage2Files={stage2Files}
+                usage={liveUsage ?? analysisResult?.usage ?? null}
+              />
+            )}
+
+            {activePanelTab === 'trace' && (
+              <DecisionTraceTimeline trace={analysisResult?.trace ?? null} />
+            )}
           </div>
         </aside>
       </div>
