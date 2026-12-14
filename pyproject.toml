@@ -11,8 +11,6 @@ requires-python = ">=3.11"
 license = { text = "AGPL-3.0-or-later" }
 authors = [{ name = "PA Agent Team" }]
 dependencies = [
-    "PyQt6>=6.6",
-    "pyqtgraph>=0.13",
     "numpy>=1.26",
     "pandas>=2.2",
     "openai>=1.40",
@@ -31,6 +29,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# PyQt6 桌面端依赖（无 Qt 的 Linux VPS / Docker 部署无需安装）
+desktop = [
+    "PyQt6>=6.6",
+    "pyqtgraph>=0.13",
+]
+# 单进程私有 Web 平台服务端依赖（零 Qt 依赖）
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
 # 交易记录 K 线图（缺失时静默跳过出图，不影响分析流程）
 charts = [
     "matplotlib>=3.8",
@@ -41,6 +49,10 @@ ashare-fallback = [
     "zzshare",
 ]
 dev = [
+    "PyQt6>=6.6",
+    "pyqtgraph>=0.13",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
     "pytest>=8",
     "pytest-qt>=4.4",
     "pytest-timeout>=2.3",
@@ -52,6 +64,7 @@ dev = [
 
 [project.scripts]
 pa-agent = "pa_agent.main:main"
+pa-agent-web = "pa_agent.web.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["pa_agent*"]
@@ -107,4 +120,5 @@ files = [
     "pa_agent/records/trade_logger.py",
     "pa_agent/scanner",
     "pa_agent/backtest",
+    "pa_agent/web",
 ]

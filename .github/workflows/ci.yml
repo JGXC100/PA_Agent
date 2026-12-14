@@ -22,7 +22,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[desktop,web,dev]"
 
       - name: Verify install
         run: python -c "import pa_agent; print('OK')"
