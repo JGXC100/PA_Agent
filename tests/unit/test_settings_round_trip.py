@@ -1,10 +1,10 @@
 """Unit tests for settings load/save round-trip (task 2.4)."""
 from __future__ import annotations
+
 import json
+from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-from pathlib import Path
 from pa_agent.config.settings import Settings, load_settings, save_settings
 
 
@@ -44,15 +44,93 @@ def test_round_trip(tmp_path):
     assert loaded.provider.model == original.provider.model
 
 
-def test_api_key_present_on_disk(tmp_path):
-    """The saved JSON contains the plaintext API key."""
+def test_secrets_are_fernet_encrypted_on_disk_and_round_trip(tmp_path):
+    """Saved settings.json stores sensitive secrets Fernet-encrypted and decrypts transparently."""
+    import os
+    import stat
+
+    from pa_agent.security import ENCRYPTED_PREFIX
+
     p = tmp_path / "settings.json"
     s = Settings()
     s.provider.api_key = "sk-super-secret-key"
+    s.feishu.secret = "feishu-sign-secret"
+    s.feishu.app_secret = "feishu-app-secret"
+    s.pushplus.token = "pushplus-secret-token"
+    s.tushare.token = "tushare-secret-token"
     save_settings(s, p)
+
+    # In-memory Settings object must stay plaintext.
+    assert s.provider.api_key == "sk-super-secret-key"
+    assert s.feishu.secret == "feishu-sign-secret"
+
     raw = p.read_text(encoding="utf-8")
+    for plain in (
+        "sk-super-secret-key",
+        "feishu-sign-secret",
+        "feishu-app-secret",
+        "pushplus-secret-token",
+        "tushare-secret-token",
+    ):
+        assert plain not in raw
+
     data = json.loads(raw)
-    assert data["provider"]["api_key"] == "sk-super-secret-key"
+    assert data["provider"]["api_key"].startswith(ENCRYPTED_PREFIX)
+    assert data["feishu"]["secret"].startswith(ENCRYPTED_PREFIX)
+    assert data["feishu"]["app_secret"].startswith(ENCRYPTED_PREFIX)
+    assert data["pushplus"]["token"].startswith(ENCRYPTED_PREFIX)
+    assert data["tushare"]["token"].startswith(ENCRYPTED_PREFIX)
+    assert "api_key_encrypted" not in data["provider"]
+
+    key_file = tmp_path / "secret.key"
+    assert key_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+
+    loaded = load_settings(p)
+    assert loaded.provider.api_key == "sk-super-secret-key"
+    assert loaded.feishu.secret == "feishu-sign-secret"
+    assert loaded.feishu.app_secret == "feishu-app-secret"
+    assert loaded.pushplus.token == "pushplus-secret-token"
+    assert loaded.tushare.token == "tushare-secret-token"
+
+
+def test_plaintext_settings_json_backward_compatible_without_side_effects(tmp_path):
+    """Existing plaintext config/settings.json files load seamlessly without creating secret.key."""
+    p = tmp_path / "settings.json"
+    raw_before = json.dumps(
+        {
+            "provider": {"api_key": "sk-legacy-plain-9999"},
+            "feishu": {"secret": "legacy-feishu-sec", "app_secret": "legacy-app-sec"},
+            "pushplus": {"enabled": True, "token": "legacy-pp-tok"},
+            "tushare": {"token": "legacy-ts-tok"},
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    p.write_text(raw_before, encoding="utf-8")
+
+    loaded = load_settings(p)
+    assert loaded.provider.api_key == "sk-legacy-plain-9999"
+    assert loaded.feishu.secret == "legacy-feishu-sec"
+    assert loaded.feishu.app_secret == "legacy-app-sec"
+    assert loaded.pushplus.token == "legacy-pp-tok"
+    assert loaded.tushare.token == "legacy-ts-tok"
+    assert p.read_text(encoding="utf-8") == raw_before
+    assert not (tmp_path / "secret.key").exists()
+
+
+def test_unreadable_encrypted_secret_falls_back_to_empty_without_crashing(tmp_path):
+    """Missing secret.key degrades gracefully to empty string instead of crashing startup."""
+    p = tmp_path / "settings.json"
+    s = Settings()
+    s.provider.api_key = "sk-needs-key-1234"
+    save_settings(s, p)
+
+    (tmp_path / "secret.key").unlink()
+    loaded = load_settings(p)
+    assert loaded.provider.api_key == ""
+    assert not (tmp_path / "secret.key").exists()
 
 
 def test_corrupt_json_returns_defaults(tmp_path):

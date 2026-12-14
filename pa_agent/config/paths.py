@@ -26,6 +26,7 @@ LOGS_DIR: Path = PROJECT_ROOT / "logs"
 # ── Individual file paths ─────────────────────────────────────────────────────
 FEISHU_JSON_LEGACY_PATH: Path = CONFIG_DIR / "feishu.json"
 SETTINGS_JSON_PATH: Path = CONFIG_DIR / "settings.json"
+SECRET_KEY_PATH: Path = CONFIG_DIR / "secret.key"
 WEB_SECRET_PATH: Path = CONFIG_DIR / ".web_secret"
 LOG_FILE_PATH: Path = LOGS_DIR / "pa_agent.log"
 CRASH_LOG_PATH: Path = LOGS_DIR / "crash.log"
