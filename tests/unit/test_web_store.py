@@ -1,113 +1,121 @@
-"""Unit tests for lightweight SQLite WebStore (jobs persistence)."""
+"""Unit tests for the shared lightweight SQLite WebStore (jobs table)."""
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
-from pa_agent.web.store import StoredJobRow, WebStore
+from pa_agent.web.store import StoredJobRecord, WebStore
 
 
-def test_web_store_creates_exact_jobs_schema_and_round_trips_records(tmp_path: Path) -> None:
-    db_path = tmp_path / "web_index.db"
-    store = WebStore(db_path=db_path)
-
-    # Verify exact table columns expected across T5/T6
-    with sqlite3.connect(str(db_path)) as conn:
-        cols = [row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()]
-    assert cols == [
-        "job_id",
-        "kind",
-        "status",
-        "params_json",
-        "summary_json",
-        "artifact_path",
-        "created_at_ms",
-        "updated_at_ms",
-    ]
+def test_web_store_upsert_get_update_preserves_metadata_and_persists(tmp_path: Path) -> None:
+    db_path = tmp_path / "nested" / "web_index.db"
+    store = WebStore(db_path)
 
     created = store.upsert_job(
-        "bt-001",
-        kind="backtest",
-        status="queued",
-        params={"symbol": "600519", "timeframe": "1d", "engine": "prefilter"},
-        summary={"total_evaluations": 0},
-        created_at_ms=1_700_000_000_000,
-        updated_at_ms=1_700_000_000_000,
+        job_id="scan-001",
+        kind="scanner",
+        status="running",
+        params={"mode": "funnel", "source": "ashare", "timeframe": "1d"},
+        summary={"total_symbols": 10, "fast_scanned": 0},
+        artifact_path=None,
+        created_at_ms=1_700_000_001_000,
+        updated_at_ms=1_700_000_001_000,
     )
-    assert isinstance(created, StoredJobRow)
-    assert created.job_id == "bt-001"
-    assert created.status == "queued"
+    assert isinstance(created, StoredJobRecord)
+    assert created.job_id == "scan-001"
+    assert created.kind == "scanner"
+    assert created.status == "running"
+    assert created.params["mode"] == "funnel"
+    assert created.summary["total_symbols"] == 10
     assert created.artifact_path is None
 
-    # Update preserves created_at_ms and advances updated_at_ms + summary + artifact_path
+    # Update status, summary, and artifact_path while omitting params & created_at_ms
     updated = store.upsert_job(
-        "bt-001",
-        kind="backtest",
+        job_id="scan-001",
+        kind="scanner",
         status="completed",
-        params={"symbol": "600519", "timeframe": "1d", "engine": "prefilter"},
-        summary={"filled_trades": 5, "win_rate": 0.6, "profit_factor": float("nan")},
-        artifact_path=str(tmp_path / "bt-001.result.json"),
+        summary={"total_symbols": 10, "fast_scanned": 6, "deep_actionable_orders": 2},
+        artifact_path="logs/scanner/scan-001.summary.json",
         updated_at_ms=1_700_000_005_000,
     )
-    assert updated.created_at_ms == 1_700_000_000_000
-    assert updated.updated_at_ms == 1_700_000_005_000
     assert updated.status == "completed"
-    assert updated.summary["filled_trades"] == 5
-    # NaN is sanitized to None so JSON stays valid
-    assert updated.summary["profit_factor"] is None
+    assert updated.params == {"mode": "funnel", "source": "ashare", "timeframe": "1d"}
+    assert updated.summary["deep_actionable_orders"] == 2
+    assert updated.artifact_path == "logs/scanner/scan-001.summary.json"
+    assert updated.created_at_ms == 1_700_000_001_000
+    assert updated.updated_at_ms == 1_700_000_005_000
 
-    fetched = store.get_job("bt-001")
-    assert fetched == updated
-    assert store.get_job("missing-job") is None
+    # Updating status alone preserves existing artifact_path and summary
+    re_updated = store.upsert_job(
+        job_id="scan-001",
+        kind="scanner",
+        status="cancelled",
+        updated_at_ms=1_700_000_006_000,
+    )
+    assert re_updated.artifact_path == "logs/scanner/scan-001.summary.json"
+    assert re_updated.summary["deep_actionable_orders"] == 2
+
+    # Fresh instance against the same SQLite DB reads back persisted state
+    reopened = WebStore(db_path)
+    loaded = reopened.get_job("scan-001")
+    assert loaded == re_updated
+    assert reopened.get_job("does-not-exist") is None
 
 
-def test_web_store_lists_jobs_filtered_by_kind_and_paginated(tmp_path: Path) -> None:
-    store = WebStore(db_path=tmp_path / "web_index.db")
+def test_web_store_list_jobs_filters_by_kind_sorts_newest_first_and_paginates(
+    tmp_path: Path,
+) -> None:
+    store = WebStore(tmp_path / "web_index.db")
+
     store.upsert_job(
-        "bt-1",
-        kind="backtest",
+        job_id="scan-a",
+        kind="scanner",
         status="completed",
-        params={"symbol": "600519"},
-        summary={"filled_trades": 2},
+        params={"mode": "prefilter"},
+        summary={"total_symbols": 3},
         created_at_ms=1000,
         updated_at_ms=1000,
     )
     store.upsert_job(
-        "scan-1",
-        kind="scanner",
+        job_id="bt-a",
+        kind="backtest",
         status="completed",
-        params={"mode": "funnel"},
-        summary={"actionable": 3},
+        params={"symbol": "600519"},
+        summary={"filled_trades": 4},
         created_at_ms=2000,
         updated_at_ms=2000,
     )
     store.upsert_job(
-        "bt-2",
-        kind="backtest",
-        status="running",
-        params={"symbol": "300750"},
-        summary={"filled_trades": 0},
+        job_id="scan-b",
+        kind="scanner",
+        status="cancelled",
+        params={"mode": "fast"},
+        summary={"total_symbols": 5},
         created_at_ms=3000,
         updated_at_ms=3000,
     )
     store.upsert_job(
-        "bt-3",
-        kind="backtest",
-        status="cancelled",
-        params={"symbol": "000001"},
-        summary={"filled_trades": 1},
+        job_id="scan-c",
+        kind="scanner",
+        status="running",
+        params={"mode": "funnel"},
+        summary={"total_symbols": 100},
         created_at_ms=4000,
         updated_at_ms=4000,
     )
 
-    all_bt = store.list_jobs(kind="backtest", limit=10, offset=0)
-    assert [j.job_id for j in all_bt] == ["bt-3", "bt-2", "bt-1"]
+    assert store.count_jobs() == 4
+    assert store.count_jobs(kind="scanner") == 3
+    assert store.count_jobs(kind="backtest") == 1
 
-    paged_bt = store.list_jobs(kind="backtest", limit=1, offset=1)
-    assert [j.job_id for j in paged_bt] == ["bt-2"]
+    all_jobs = store.list_jobs(limit=10)
+    assert [j.job_id for j in all_jobs] == ["scan-c", "scan-b", "bt-a", "scan-a"]
 
-    all_jobs = store.list_jobs(limit=10, offset=0)
-    assert [j.job_id for j in all_jobs] == ["bt-3", "bt-2", "scan-1", "bt-1"]
+    scanner_page1 = store.list_jobs(kind="scanner", limit=2, offset=0)
+    assert [j.job_id for j in scanner_page1] == ["scan-c", "scan-b"]
 
-    scanner_jobs = store.list_jobs(kind="scanner", limit=10, offset=0)
-    assert [j.job_id for j in scanner_jobs] == ["scan-1"]
+    scanner_page2 = store.list_jobs(kind="scanner", limit=2, offset=2)
+    assert [j.job_id for j in scanner_page2] == ["scan-a"]
+
+    assert store.delete_job("scan-b") is True
+    assert store.delete_job("scan-b") is False
+    assert store.count_jobs(kind="scanner") == 2

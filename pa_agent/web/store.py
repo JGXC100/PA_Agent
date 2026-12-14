@@ -1,8 +1,13 @@
-"""Lightweight SQLite persistence for PA Agent Web background jobs."""
+"""Lightweight SQLite store for PA Agent Web persistent job history.
+
+Shared across scanner (T5), backtest (T6), and record indexing (T4) so all
+long-running web jobs survive browser refreshes and server restarts without any
+external database dependency.
+"""
 from __future__ import annotations
 
+import contextlib
 import json
-import math
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -13,14 +18,7 @@ from pa_agent.config.paths import WEB_INDEX_DB_PATH
 from pa_agent.util.timefmt import now_local_ms
 from pa_agent.web.schemas import JobKind, JobStatus
 
-_VALID_JOB_KINDS: frozenset[str] = frozenset(
-    {"analysis", "followup", "scanner", "backtest", "generic"}
-)
-_VALID_JOB_STATUSES: frozenset[str] = frozenset(
-    {"queued", "running", "completed", "cancelled", "failed"}
-)
-
-_CREATE_JOBS_TABLE_SQL = """
+_JOBS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -31,58 +29,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
-"""
-
-_CREATE_JOBS_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_created
-ON jobs (kind, created_at_ms DESC);
+    ON jobs (kind, created_at_ms DESC);
 """
-
-
-def _sanitize_json(value: Any) -> Any:
-    if isinstance(value, float):
-        return None if (math.isnan(value) or math.isinf(value)) else value
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json(v) for v in value]
-    return value
-
-
-def _dumps_json(payload: dict[str, Any]) -> str:
-    return json.dumps(
-        _sanitize_json(payload),
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-
-def _loads_dict(raw: str | None) -> dict[str, Any]:
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _coerce_kind(value: str) -> JobKind:
-    if value in _VALID_JOB_KINDS:
-        return cast(JobKind, value)
-    return "generic"
-
-
-def _coerce_status(value: str) -> JobStatus:
-    if value in _VALID_JOB_STATUSES:
-        return cast(JobStatus, value)
-    return "failed"
 
 
 @dataclass(frozen=True)
-class StoredJobRow:
-    """Persisted metadata row from the SQLite ``jobs`` table."""
+class StoredJobRecord:
+    """Immutable row view of a persisted job in the SQLite ``jobs`` table."""
 
     job_id: str
     kind: JobKind
@@ -94,13 +48,36 @@ class StoredJobRow:
     updated_at_ms: int
 
 
-class WebStore:
-    """Thread-safe lightweight SQLite store for Web job history & metadata."""
+def _decode_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
-    def __init__(self, db_path: Path | None = None) -> None:
-        self._db_path = Path(db_path) if db_path is not None else WEB_INDEX_DB_PATH
+
+def _row_to_job_record(row: sqlite3.Row) -> StoredJobRecord:
+    return StoredJobRecord(
+        job_id=str(row["job_id"]),
+        kind=cast(JobKind, str(row["kind"])),
+        status=cast(JobStatus, str(row["status"])),
+        params=_decode_json_dict(row["params_json"]),
+        summary=_decode_json_dict(row["summary_json"]),
+        artifact_path=str(row["artifact_path"]) if row["artifact_path"] is not None else None,
+        created_at_ms=int(row["created_at_ms"]),
+        updated_at_ms=int(row["updated_at_ms"]),
+    )
+
+
+class WebStore:
+    """Thread-safe SQLite-backed store for ``jobs`` metadata and artifact pointers."""
+
+    def __init__(self, db_path: Path = WEB_INDEX_DB_PATH) -> None:
+        self._db_path = Path(db_path)
         self._lock = threading.Lock()
-        self._ensure_schema()
+        self._init_db()
 
     @property
     def db_path(self) -> Path:
@@ -108,125 +85,111 @@ class WebStore:
 
     def _connect(self) -> sqlite3.Connection:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path), timeout=15.0)
+        conn = sqlite3.connect(str(self._db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _ensure_schema(self) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.execute(_CREATE_JOBS_TABLE_SQL)
-                conn.execute(_CREATE_JOBS_INDEX_SQL)
-                conn.commit()
-            finally:
-                conn.close()
-
-    def _row_to_model(self, row: sqlite3.Row) -> StoredJobRow:
-        return StoredJobRow(
-            job_id=str(row["job_id"]),
-            kind=_coerce_kind(str(row["kind"])),
-            status=_coerce_status(str(row["status"])),
-            params=_loads_dict(row["params_json"]),
-            summary=_loads_dict(row["summary_json"]),
-            artifact_path=(
-                str(row["artifact_path"]) if row["artifact_path"] is not None else None
-            ),
-            created_at_ms=int(row["created_at_ms"]),
-            updated_at_ms=int(row["updated_at_ms"]),
-        )
+    def _init_db(self) -> None:
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.executescript(_JOBS_SCHEMA_SQL)
+            conn.commit()
 
     def upsert_job(
         self,
-        job_id: str,
         *,
+        job_id: str,
         kind: JobKind,
         status: JobStatus,
-        params: dict[str, Any],
+        params: dict[str, Any] | None = None,
         summary: dict[str, Any] | None = None,
         artifact_path: str | None = None,
         created_at_ms: int | None = None,
         updated_at_ms: int | None = None,
-    ) -> StoredJobRow:
-        """Insert or update one job metadata row, preserving original ``created_at_ms``."""
+    ) -> StoredJobRecord:
+        """Insert or update a job row, preserving omitted fields on update."""
         now_ms = now_local_ms()
         resolved_updated = int(updated_at_ms) if updated_at_ms is not None else now_ms
-        params_json = _dumps_json(params)
-        summary_json = _dumps_json(summary or {})
 
-        with self._lock:
-            conn = self._connect()
-            try:
-                existing = conn.execute(
-                    "SELECT created_at_ms, artifact_path FROM jobs WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
-                if created_at_ms is not None:
-                    resolved_created = int(created_at_ms)
-                elif existing is not None:
-                    resolved_created = int(existing["created_at_ms"])
-                else:
-                    resolved_created = resolved_updated
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            existing_row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            existing = _row_to_job_record(existing_row) if existing_row is not None else None
 
-                resolved_artifact = (
-                    artifact_path
-                    if artifact_path is not None
-                    else (
-                        str(existing["artifact_path"])
-                        if existing is not None and existing["artifact_path"] is not None
-                        else None
-                    )
+            resolved_params = (
+                dict(params)
+                if params is not None
+                else (dict(existing.params) if existing is not None else {})
+            )
+            resolved_summary = (
+                dict(summary)
+                if summary is not None
+                else (dict(existing.summary) if existing is not None else {})
+            )
+            resolved_artifact = (
+                artifact_path
+                if artifact_path is not None
+                else (existing.artifact_path if existing is not None else None)
+            )
+            resolved_created = (
+                int(created_at_ms)
+                if created_at_ms is not None
+                else (existing.created_at_ms if existing is not None else resolved_updated)
+            )
+
+            params_json = json.dumps(resolved_params, ensure_ascii=False, separators=(",", ":"))
+            summary_json = json.dumps(resolved_summary, ensure_ascii=False, separators=(",", ":"))
+
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, kind, status, params_json, summary_json,
+                    artifact_path, created_at_ms, updated_at_ms
                 )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    kind = excluded.kind,
+                    status = excluded.status,
+                    params_json = excluded.params_json,
+                    summary_json = excluded.summary_json,
+                    artifact_path = excluded.artifact_path,
+                    created_at_ms = excluded.created_at_ms,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (
+                    job_id,
+                    kind,
+                    status,
+                    params_json,
+                    summary_json,
+                    resolved_artifact,
+                    resolved_created,
+                    resolved_updated,
+                ),
+            )
+            conn.commit()
 
-                conn.execute(
-                    """
-                    INSERT INTO jobs (
-                        job_id, kind, status, params_json, summary_json,
-                        artifact_path, created_at_ms, updated_at_ms
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(job_id) DO UPDATE SET
-                        kind = excluded.kind,
-                        status = excluded.status,
-                        params_json = excluded.params_json,
-                        summary_json = excluded.summary_json,
-                        artifact_path = excluded.artifact_path,
-                        updated_at_ms = excluded.updated_at_ms
-                    """,
-                    (
-                        job_id,
-                        kind,
-                        status,
-                        params_json,
-                        summary_json,
-                        resolved_artifact,
-                        resolved_created,
-                        resolved_updated,
-                    ),
-                )
-                conn.commit()
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
-                assert row is not None
-                return self._row_to_model(row)
-            finally:
-                conn.close()
+        return StoredJobRecord(
+            job_id=job_id,
+            kind=kind,
+            status=status,
+            params=resolved_params,
+            summary=resolved_summary,
+            artifact_path=resolved_artifact,
+            created_at_ms=resolved_created,
+            updated_at_ms=resolved_updated,
+        )
 
-    def get_job(self, job_id: str) -> StoredJobRow | None:
-        """Fetch one persisted job row by ``job_id``."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM jobs WHERE job_id = ?",
-                    (job_id,),
-                ).fetchone()
-                return self._row_to_model(row) if row is not None else None
-            finally:
-                conn.close()
+    def get_job(self, job_id: str) -> StoredJobRecord | None:
+        """Fetch a single job by ``job_id``, or ``None`` if absent."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return _row_to_job_record(row) if row is not None else None
 
     def list_jobs(
         self,
@@ -234,32 +197,47 @@ class WebStore:
         kind: JobKind | None = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[StoredJobRow]:
-        """List persisted jobs newest-first, optionally filtered by ``kind``."""
-        cap = max(1, min(int(limit), 500))
-        skip = max(0, int(offset))
-        with self._lock:
-            conn = self._connect()
-            try:
-                if kind is not None:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM jobs
-                        WHERE kind = ?
-                        ORDER BY created_at_ms DESC, job_id DESC
-                        LIMIT ? OFFSET ?
-                        """,
-                        (kind, cap, skip),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT * FROM jobs
-                        ORDER BY created_at_ms DESC, job_id DESC
-                        LIMIT ? OFFSET ?
-                        """,
-                        (cap, skip),
-                    ).fetchall()
-                return [self._row_to_model(r) for r in rows]
-            finally:
-                conn.close()
+    ) -> list[StoredJobRecord]:
+        """List jobs ordered newest-first, optionally filtered by ``kind``."""
+        safe_limit = max(1, min(500, int(limit)))
+        safe_offset = max(0, int(offset))
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            if kind is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE kind = ?
+                    ORDER BY created_at_ms DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (kind, safe_limit, safe_offset),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    ORDER BY created_at_ms DESC, rowid DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (safe_limit, safe_offset),
+                ).fetchall()
+        return [_row_to_job_record(r) for r in rows]
+
+    def count_jobs(self, *, kind: JobKind | None = None) -> int:
+        """Return total persisted job count (optionally filtered by ``kind``)."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            if kind is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM jobs WHERE kind = ?",
+                    (kind,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM jobs").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def delete_job(self, job_id: str) -> bool:
+        """Delete a job row by ``job_id``. Returns ``True`` if a row was removed."""
+        with self._lock, contextlib.closing(self._connect()) as conn:
+            cur = conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+            conn.commit()
+            return cur.rowcount > 0
