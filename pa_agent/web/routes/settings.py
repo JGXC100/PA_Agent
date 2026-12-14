@@ -494,7 +494,7 @@ class SettingsService:
                     raise WebAPIError(
                         422,
                         "invalid_provider_config",
-                        "请填写有效的模型名称（model）。",
+                        "请填写有效的模型名称 (model)。",
                     )
                 field_err = validate_provider_fields(next_model, next_base_url)
                 if field_err:
@@ -632,7 +632,7 @@ class SettingsService:
                     raise WebAPIError(
                         422,
                         "missing_pushplus_token",
-                        "已启用 PushPlus 通知，但尚未配置 Token（或设置环境变量 PUSHPLUS_TOKEN）。",
+                        "已启用 PushPlus 通知, 但尚未配置 Token (或设置环境变量 PUSHPLUS_TOKEN)。",
                     )
 
             if patch.tushare is not None:

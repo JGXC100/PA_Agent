@@ -316,7 +316,7 @@ export function HistoryPage() {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[1680px] flex-col gap-3">
+    <div className="mx-auto flex w-full min-w-0 max-w-[1680px] flex-col gap-3">
       {/* Mobile collapsible list header */}
       <div className="lg:hidden">
         <button
@@ -389,7 +389,7 @@ export function HistoryPage() {
               <span>正在加载历史 K 线快照与决策投影…</span>
             </div>
           ) : detailError ? (
-            <div className="flex items-start gap-2.5 rounded-xl border border-red-500/35 bg-red-500/10 p-4 text-xs text-red-400">
+            <div className="flex items-start gap-2.5 rounded-xl border border-red-500/35 bg-red-500/10 p-4 text-xs text-red-600 dark:text-red-400">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="space-y-1">
                 <div className="font-semibold">加载历史记录失败</div>
@@ -450,9 +450,9 @@ export function HistoryPage() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-muted)]">
-                    <span className="font-mono">{detail.record_id}.json</span>
+                    <span className="max-w-full break-all font-mono">{detail.record_id}.json</span>
                     {detail.htf_text && (
-                      <span className="truncate max-w-md" title={detail.htf_text}>
+                      <span className="max-w-full truncate sm:max-w-md" title={detail.htf_text}>
                         高周期: {detail.htf_text}
                       </span>
                     )}
@@ -620,7 +620,7 @@ export function HistoryPage() {
                       )}
 
                       {activeTab === 'followup' && !drawerOpen && (
-                        <div className="h-[520px]">
+                        <div className="h-[min(520px,70dvh)]">
                           <FollowupChatDrawer
                             recordId={detail.record_id}
                             symbol={detail.symbol}
@@ -674,10 +674,10 @@ export function HistoryPage() {
                                 </div>
                                 {st.reasoning && (
                                   <details open className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-2.5">
-                                    <summary className="cursor-pointer text-[11px] font-medium text-violet-400">
+                                    <summary className="cursor-pointer text-[11px] font-medium text-violet-700 dark:text-violet-400">
                                       思考推理流（{st.reasoning.length} 字）
                                     </summary>
-                                    <pre className="mt-2 max-h-64 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+                                    <pre className="mt-2 max-h-64 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-secondary)]">
                                       {st.reasoning}
                                     </pre>
                                   </details>
@@ -687,7 +687,7 @@ export function HistoryPage() {
                                     <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-secondary)]">
                                       结构化输出 JSON
                                     </summary>
-                                    <pre className="mt-2 max-h-64 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-muted)]">
+                                    <pre className="mt-2 max-h-64 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--text-muted)]">
                                       {st.content_json}
                                     </pre>
                                   </details>

@@ -62,7 +62,7 @@ export function SignalInspectorCard({
     <div className="rounded-lg border border-sky-500/35 bg-[var(--bg-elevated)]/70 px-3.5 py-2.5 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-400">
+          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-400">
             {isHoverPreview ? '悬停检视' : '已锁定交易'}
           </span>
           <span
@@ -83,13 +83,13 @@ export function SignalInspectorCard({
             </span>
           )}
           {confidence !== null && (
-            <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-400 tabular-nums">
+            <span className="inline-flex items-center gap-0.5 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 tabular-nums dark:text-sky-400">
               <Sparkles className="h-2.5 w-2.5" />
               信心 {confidence}
             </span>
           )}
           {signal?.from_cache && (
-            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
+            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-400">
               缓存命中
             </span>
           )}
@@ -120,14 +120,14 @@ export function SignalInspectorCard({
           入场：<strong className="text-[var(--text-primary)]">{formatPrice(entryPx)}</strong>
         </span>
         <span>
-          止损：<strong className="text-red-400">{formatPrice(stopPx)}</strong>
+          止损：<strong className={palette.downTextClass}>{formatPrice(stopPx)}</strong>
         </span>
         <span>
-          TP1：<strong className="text-emerald-400">{formatPrice(tp1Px)}</strong>
+          TP1：<strong className={palette.upTextClass}>{formatPrice(tp1Px)}</strong>
         </span>
         {tp2Px !== null && (
           <span>
-            TP2：<strong className="text-emerald-400">{formatPrice(tp2Px)}</strong>
+            TP2：<strong className={palette.upTextClass}>{formatPrice(tp2Px)}</strong>
           </span>
         )}
         {trade && (
@@ -147,7 +147,10 @@ export function SignalInspectorCard({
       </div>
 
       {reasoning && (
-        <div className="mt-1.5 truncate text-[11px] text-[var(--text-muted)]" title={reasoning}>
+        <div
+          className="mt-1.5 line-clamp-2 break-words text-[11px] text-[var(--text-muted)] sm:truncate"
+          title={reasoning}
+        >
           依据：{reasoning}
         </div>
       )}

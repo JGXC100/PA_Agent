@@ -682,18 +682,25 @@ def test_web_package_has_no_direct_qt_imports_in_ast() -> None:
 
 
 def test_web_backend_and_qt_free_submodules_import_without_pyqt6_installed() -> None:
-    """Subprocess import-blocker proves zero transitive PyQt6/pyqtgraph imports in web backend."""
+    """Subprocess import-blocker proves zero transitive PyQt6/pyqtgraph imports across all of pa_agent/web."""
     import subprocess
     import sys
 
-    probe = """
+    web_modules = sorted(
+        _module_name_for_path(py_file)
+        for py_file in _iter_python_files(PA_AGENT_DIR / "web")
+    )
+    assert len(web_modules) >= 15, f"Expected full pa_agent/web module tree, got {web_modules}"
+
+    probe = f"""
+import importlib
 import sys
 
 class _BlockQtFinder:
     def find_spec(self, fullname, path=None, target=None):
         top = fullname.split(".", 1)[0]
-        if top in {"PyQt6", "pyqtgraph"}:
-            raise ModuleNotFoundError(f"Blocked Qt dependency in headless web test: {fullname}")
+        if top in {{"PyQt6", "pyqtgraph"}}:
+            raise ModuleNotFoundError(f"Blocked Qt dependency in headless web test: {{fullname}}")
         return None
 
 sys.meta_path.insert(0, _BlockQtFinder())
@@ -707,22 +714,21 @@ import pa_agent.notify.pushplus_notifier
 import pa_agent.gui.analysis_presenter
 import pa_agent.demo.record_loader
 import pa_agent.orchestrator.free_chat
-import pa_agent.web
-import pa_agent.web.app
-import pa_agent.web.auth
-import pa_agent.web.jobs
-import pa_agent.web.records_service
-import pa_agent.web.store
-import pa_agent.web.routes.market
-import pa_agent.web.routes.records
-import pa_agent.web.routes.settings
+
+web_modules = {web_modules!r}
+for mod_name in web_modules:
+    importlib.import_module(mod_name)
+
+from pa_agent.web import create_app
+app = create_app(static_dir=None)
+assert app is not None
 
 loaded_qt = [
     name for name in sys.modules
     if name == "PyQt6" or name.startswith("PyQt6.") or name == "pyqtgraph" or name.startswith("pyqtgraph.")
 ]
-assert not loaded_qt, f"Qt modules leaked into sys.modules: {loaded_qt}"
-print("QT_FREE_OK")
+assert not loaded_qt, f"Qt modules leaked into sys.modules: {{loaded_qt}}"
+print(f"QT_FREE_OK:{{len(web_modules)}}")
 """
     proc = subprocess.run(
         [sys.executable, "-c", probe],
@@ -735,7 +741,7 @@ print("QT_FREE_OK")
         f"Qt-free import probe failed (rc={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
-    assert "QT_FREE_OK" in proc.stdout
+    assert f"QT_FREE_OK:{len(web_modules)}" in proc.stdout
 
 
 def test_pyproject_decouples_desktop_qt_from_core_and_exposes_web_extra() -> None:

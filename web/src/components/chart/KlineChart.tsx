@@ -153,6 +153,23 @@ export function KlineChart({
   onCrosshairRef.current = onCrosshairBarChange;
 
   const [hoveredBar, setHoveredBar] = useState<MarketKlineBar | null>(null);
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 639px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const onChange = (ev: MediaQueryListEvent) => setIsCompactViewport(ev.matches);
+    setIsCompactViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const effectiveHeight = isCompactViewport ? Math.min(height, 340) : height;
 
   const barsByTime = useMemo(() => {
     const map = new Map<number, MarketKlineBar>();
@@ -172,8 +189,8 @@ export function KlineChart({
     if (!container) return;
 
     const chart = createChart(container, {
-      width: container.clientWidth || 640,
-      height,
+      width: container.clientWidth || 320,
+      height: effectiveHeight,
       layout: {
         background: { type: ColorType.Solid, color: 'transparent' },
         textColor: '#9fb0c8',
@@ -265,7 +282,7 @@ export function KlineChart({
       priceLineHandlesRef.current = [];
       tradePathSeriesRef.current = [];
     };
-  }, [height]);
+  }, [effectiveHeight]);
 
   // Sync theme & up/down colors reactively without destroying chart
   useEffect(() => {
@@ -542,10 +559,10 @@ export function KlineChart({
     : true;
 
   return (
-    <div className="relative w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]">
-      {/* Floating OHLCV crosshair HUD */}
+    <div className="relative w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]">
+      {/* OHLCV crosshair HUD: dedicated top strip on <640px mobile (zero candle occlusion), floating on sm+ */}
       {activeBar && (
-        <div className="pointer-events-none absolute top-2 left-3 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-[var(--bg-panel)]/85 px-2.5 py-1 text-[11px] backdrop-blur-sm tabular-nums">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[11px] tabular-nums sm:pointer-events-none sm:absolute sm:top-2 sm:right-16 sm:left-3 sm:z-10 sm:gap-x-3 sm:rounded-lg sm:border-0 sm:bg-[var(--bg-panel)]/85 sm:py-1 sm:backdrop-blur-sm">
           <span className="font-semibold text-[var(--text-primary)]">
             {symbol}
             {displayName ? ` ${displayName}` : ''}
@@ -585,10 +602,14 @@ export function KlineChart({
             量 {formatVolume(activeBar.volume)}
           </span>
           {showEma20 && activeBar.ema20 !== null && (
-            <span className="text-amber-500">EMA20 {formatPrice(activeBar.ema20)}</span>
+            <span className="text-amber-600 dark:text-amber-400">
+              EMA20 {formatPrice(activeBar.ema20)}
+            </span>
           )}
           {activeBar.atr14 !== null && (
-            <span className="text-sky-500">ATR14 {formatPrice(activeBar.atr14)}</span>
+            <span className="text-sky-600 dark:text-sky-400">
+              ATR14 {formatPrice(activeBar.atr14)}
+            </span>
           )}
           {activeBar.limit_label && (
             <span
@@ -607,7 +628,7 @@ export function KlineChart({
       <div
         ref={containerRef}
         className="w-full"
-        style={{ height: `${height}px` }}
+        style={{ height: `${effectiveHeight}px` }}
         aria-label={`${symbol} ${timeframe} K-line chart`}
       />
     </div>

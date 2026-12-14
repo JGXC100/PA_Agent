@@ -232,11 +232,11 @@ function SecretInput({
         </label>
         <div className="flex items-center gap-1.5">
           {cleared ? (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
               待清除
             </span>
           ) : hasStored ? (
-            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-500 dark:text-emerald-400">
+            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400">
               <Lock className="h-2.5 w-2.5" />
               {maskedValue}
             </span>
@@ -246,7 +246,7 @@ function SecretInput({
             </span>
           )}
           {extraBadge ? (
-            <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-500 dark:text-sky-300">
+            <span className="rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
               {extraBadge}
             </span>
           ) : null}
@@ -254,7 +254,7 @@ function SecretInput({
       </div>
 
       <div className="flex items-center gap-2">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <input
             id={id}
             type={visible ? 'text' : 'password'}
@@ -284,8 +284,8 @@ function SecretInput({
             className={[
               'inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-2 text-xs font-medium transition',
               cleared
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-400 hover:bg-amber-500/20'
-                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-red-500/40 hover:text-red-400',
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-700 hover:bg-amber-500/20 dark:text-amber-400'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-red-500/40 hover:text-red-600 dark:hover:text-red-400',
             ].join(' ')}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -598,8 +598,8 @@ export function SettingsPage() {
 
   if (loadError || !settings || !form) {
     return (
-      <div className="mx-auto max-w-5xl rounded-xl border border-red-500/35 bg-red-500/10 p-6 text-sm text-red-400">
-        <div className="flex items-center justify-between gap-4">
+      <div className="mx-auto max-w-5xl rounded-xl border border-red-500/35 bg-red-500/10 p-6 text-sm text-red-600 dark:text-red-400">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{loadError ?? '无法读取系统配置。'}</span>
@@ -627,15 +627,15 @@ export function SettingsPage() {
   ];
 
   return (
-    <form onSubmit={(e) => void handleSave(e)} className="mx-auto flex max-w-5xl flex-col gap-5">
-      {/* Page header + action bar */}
-      <section className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]/95 px-4 py-3 backdrop-blur">
+    <form onSubmit={(e) => void handleSave(e)} className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-5">
+      {/* Page header + action bar (docks cleanly below AppShell sticky h-14 header) */}
+      <section className="sticky top-14 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]/95 px-3.5 py-3 backdrop-blur sm:px-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-base font-semibold text-[var(--text-primary)]">
               系统设置与推送测试
             </h1>
-            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500 dark:text-emerald-400">
+            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
               <ShieldCheck className="h-3 w-3" />
               Fernet 加密托管 · 热生效
             </span>
@@ -646,9 +646,9 @@ export function SettingsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {isDirty ? (
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-400">
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
               有未保存更改
             </span>
           ) : null}
@@ -680,13 +680,13 @@ export function SettingsPage() {
 
       {/* Global feedback banners */}
       {saveError && (
-        <div className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-400">
+        <div className="flex items-start gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-3 text-xs text-red-600 dark:text-red-400">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span className="whitespace-pre-line">{saveError}</span>
+          <span className="min-w-0 break-words whitespace-pre-line">{saveError}</span>
         </div>
       )}
       {saveSuccess && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-500 dark:text-emerald-400">
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-400">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{saveSuccess}</span>
         </div>
@@ -913,9 +913,9 @@ export function SettingsPage() {
         {/* Resolved Provider Profile capabilities card */}
         <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 p-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-[var(--text-primary)]">
+            <div className="min-w-0 break-words text-xs font-semibold text-[var(--text-primary)]">
               已解析 Provider Profile：{profile.display_name}
-              <span className="ml-2 font-mono text-[11px] font-normal text-[var(--text-muted)]">
+              <span className="ml-2 break-all font-mono text-[11px] font-normal text-[var(--text-muted)]">
                 ({profile.provider_id} · protocol={profile.thinking_protocol} · max_out=
                 {formatTokenCount(profile.max_output_tokens)})
               </span>
@@ -946,8 +946,8 @@ export function SettingsPage() {
             className={[
               'mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs',
               aiProbeResult.ok
-                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
-                : 'border-red-500/35 bg-red-500/10 text-red-400',
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-400',
             ].join(' ')}
           >
             {aiProbeResult.ok ? (
@@ -967,9 +967,9 @@ export function SettingsPage() {
           </div>
         )}
         {aiProbeError && (
-          <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-600 dark:text-red-400">
             <AlertCircle className="h-4 w-4 shrink-0" />
-            <span>{aiProbeError}</span>
+            <span className="min-w-0 break-words">{aiProbeError}</span>
           </div>
         )}
       </section>
@@ -977,7 +977,7 @@ export function SettingsPage() {
       {/* Section 2: Trading & Data Preferences */}
       <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-5">
         <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-400">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
             <SlidersHorizontal className="h-4 w-4" />
           </div>
           <div>
@@ -1022,7 +1022,7 @@ export function SettingsPage() {
             <div className="text-xs font-medium text-[var(--text-secondary)]">
               A 股复权方式（保存即热生效）
             </div>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
               {KLINE_ADJUST_OPTIONS.map((opt) => {
                 const active = form.kline_adjust === opt.value;
                 return (
@@ -1049,7 +1049,7 @@ export function SettingsPage() {
             <div className="text-xs font-medium text-[var(--text-secondary)]">
               Stage Adjudicator 校验模式
             </div>
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
               {(
                 [
                   {
@@ -1329,8 +1329,8 @@ export function SettingsPage() {
 
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
           {/* Feishu Card */}
-          <div className="flex flex-col gap-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
-            <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 sm:p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                   飞书群自定义机器人
@@ -1513,8 +1513,8 @@ export function SettingsPage() {
                 className={[
                   'flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
                   feishuProbeResult.ok
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
-                    : 'border-red-500/35 bg-red-500/10 text-red-400',
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-400',
                 ].join(' ')}
               >
                 {feishuProbeResult.ok ? (
@@ -1532,16 +1532,16 @@ export function SettingsPage() {
               </div>
             )}
             {feishuProbeError && (
-              <div className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+              <div className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
                 <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{feishuProbeError}</span>
+                <span className="min-w-0 break-words">{feishuProbeError}</span>
               </div>
             )}
           </div>
 
           {/* PushPlus Card */}
-          <div className="flex flex-col gap-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
-            <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 sm:p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                   PushPlus 微信推送
@@ -1615,8 +1615,8 @@ export function SettingsPage() {
                 className={[
                   'flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
                   pushPlusProbeResult.ok
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
-                    : 'border-red-500/35 bg-red-500/10 text-red-400',
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-400',
                 ].join(' ')}
               >
                 {pushPlusProbeResult.ok ? (
@@ -1636,9 +1636,9 @@ export function SettingsPage() {
               </div>
             )}
             {pushPlusProbeError && (
-              <div className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+              <div className="flex items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
                 <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{pushPlusProbeError}</span>
+                <span className="min-w-0 break-words">{pushPlusProbeError}</span>
               </div>
             )}
           </div>

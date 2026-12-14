@@ -44,9 +44,9 @@ function confidenceBarColor(score: number): string {
 }
 
 function confidenceTextClass(score: number): string {
-  if (score >= 70) return 'text-emerald-500 dark:text-emerald-400';
-  if (score >= 50) return 'text-amber-500 dark:text-amber-400';
-  return 'text-red-500 dark:text-red-400';
+  if (score >= 70) return 'text-emerald-600 dark:text-emerald-400';
+  if (score >= 50) return 'text-amber-600 dark:text-amber-400';
+  return 'text-red-600 dark:text-red-400';
 }
 
 export function DecisionCard({
@@ -97,11 +97,13 @@ export function DecisionCard({
   if (!decision && exception) {
     return (
       <div className="space-y-3 rounded-xl border border-red-500/35 bg-red-500/10 p-4 text-xs">
-        <div className="flex items-start gap-2 text-red-400">
+        <div className="flex items-start gap-2 text-red-700 dark:text-red-400">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="font-semibold">{exception.headline || exception.title}</div>
-            <div className="leading-relaxed text-red-300">{exception.detail}</div>
+            <div className="leading-relaxed break-words text-red-600 dark:text-red-300">
+              {exception.detail}
+            </div>
           </div>
         </div>
         {exception.debug_bundle && (
@@ -109,7 +111,7 @@ export function DecisionCard({
             <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-secondary)]">
               查看诊断调试信息
             </summary>
-            <pre className="mt-2 max-h-48 overflow-auto font-mono text-[10px] whitespace-pre-wrap text-[var(--text-muted)]">
+            <pre className="mt-2 max-h-48 overflow-auto font-mono text-[10px] whitespace-pre-wrap break-all text-[var(--text-muted)]">
               {exception.debug_bundle}
             </pre>
           </details>
@@ -175,7 +177,7 @@ export function DecisionCard({
                   ? palette.upBadgeClass
                   : isShort
                     ? palette.downBadgeClass
-                    : 'border border-sky-500/35 bg-sky-500/15 text-sky-400'
+                    : 'border border-sky-500/35 bg-sky-500/15 text-sky-700 dark:text-sky-400'
                 : 'border border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-secondary)]',
             ].join(' ')}
           >
@@ -202,7 +204,7 @@ export function DecisionCard({
           </span>
 
           {decision.fast_action_label && (
-            <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-400">
+            <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-400">
               {decision.fast_action_label}
               {decision.setup_type && decision.setup_type !== 'none'
                 ? ` · ${decision.setup_type}`
@@ -211,7 +213,7 @@ export function DecisionCard({
           )}
 
           {decision.chart_overlay_active && (
-            <span className="rounded-md border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="rounded-md border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
               延续前序挂单线
             </span>
           )}
@@ -240,8 +242,8 @@ export function DecisionCard({
         <div
           className={`rounded-lg border px-3 py-2 text-xs ${
             notifyFeedback.ok
-              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-              : 'border-amber-500/35 bg-amber-500/10 text-amber-400'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+              : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
           }`}
         >
           <div className="flex items-center gap-1.5 font-medium">
@@ -264,19 +266,19 @@ export function DecisionCard({
 
       {/* Long-only or Adjudicator adjustment banners */}
       {decision.long_only_suppressed && decision.long_only_note && (
-        <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
           <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{decision.long_only_note}</span>
         </div>
       )}
 
       {decision.decision_adjustments.length > 0 && (
-        <div className="flex items-start gap-2 rounded-lg border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-xs text-violet-300">
+        <div className="flex items-start gap-2 rounded-lg border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-xs text-violet-700 dark:text-violet-300">
           <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <div className="space-y-0.5">
+          <div className="min-w-0 space-y-0.5">
             <div className="font-medium">Stage Adjudicator 程序裁定调整</div>
             {decision.decision_adjustments.map((adj, idx) => (
-              <div key={idx} className="text-[11px] opacity-90">
+              <div key={idx} className="break-words text-[11px] opacity-90">
                 {String(adj.reason ?? adj.summary ?? adj.rule ?? JSON.stringify(adj))}
               </div>
             ))}
@@ -395,8 +397,8 @@ export function DecisionCard({
                 <span
                   className={`rounded px-2 py-0.5 font-semibold ${
                     decision.trader_equation_passed
-                      ? 'bg-emerald-500/15 text-emerald-500 dark:text-emerald-400'
-                      : 'bg-red-500/15 text-red-500 dark:text-red-400'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-red-500/15 text-red-600 dark:text-red-400'
                   }`}
                 >
                   {decision.trader_equation_passed ? '方程通过' : '方程不通过'}
@@ -514,15 +516,15 @@ export function DecisionCard({
         <div className="space-y-1.5 rounded-lg border border-red-500/25 bg-red-500/5 p-2.5 text-xs">
           {decision.invalidation_condition && (
             <div className="flex items-start gap-1.5 text-[var(--text-secondary)]">
-              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
-              <span>
-                <strong className="font-semibold text-red-400">失效条件：</strong>
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
+              <span className="min-w-0 break-words">
+                <strong className="font-semibold text-red-600 dark:text-red-400">失效条件：</strong>
                 {decision.invalidation_condition}
               </span>
             </div>
           )}
           {decision.risk_assessment && (
-            <div className="text-[11px] text-[var(--text-muted)]">
+            <div className="break-words text-[11px] text-[var(--text-muted)]">
               <strong className="font-medium text-[var(--text-secondary)]">风险提示：</strong>
               {decision.risk_assessment}
             </div>
@@ -532,9 +534,9 @@ export function DecisionCard({
 
       {/* Record ID footer */}
       {recordId && (
-        <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[var(--text-muted)]">
           <span>桌面兼容记录已保存</span>
-          <span className="font-mono">{recordId}.json</span>
+          <span className="max-w-full break-all font-mono">{recordId}.json</span>
         </div>
       )}
     </div>

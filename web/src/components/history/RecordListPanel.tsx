@@ -57,9 +57,9 @@ function formatRecordTimestamp(tsMs: number): { short: string; full: string } {
 }
 
 function confidenceBadgeClass(score: number): string {
-  if (score >= 70) return 'bg-emerald-500/15 text-emerald-500 dark:text-emerald-400';
-  if (score >= 50) return 'bg-amber-500/15 text-amber-500 dark:text-amber-400';
-  return 'bg-red-500/15 text-red-500 dark:text-red-400';
+  if (score >= 70) return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
+  if (score >= 50) return 'bg-amber-500/15 text-amber-700 dark:text-amber-400';
+  return 'bg-red-500/15 text-red-600 dark:text-red-400';
 }
 
 export function RecordListPanel({
@@ -177,7 +177,7 @@ export function RecordListPanel({
       {/* Record card list */}
       <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
         {error && (
-          <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+          <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
             {error}
           </div>
         )}
@@ -250,7 +250,7 @@ export function RecordListPanel({
                               ? palette.upBadgeClass
                               : isShort
                                 ? palette.downBadgeClass
-                                : 'border border-sky-500/30 bg-sky-500/15 text-sky-400'
+                                : 'border border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-400'
                             : 'border border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-muted)]',
                         ].join(' ')}
                       >
@@ -312,8 +312,8 @@ export function RecordListPanel({
 
                 {/* Inline delete confirmation */}
                 {isConfirming && (
-                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px]">
-                    <span className="text-red-400">确认永久删除记录与追问？</span>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[11px]">
+                    <span className="text-red-600 dark:text-red-400">确认永久删除记录与追问？</span>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -344,7 +344,7 @@ export function RecordListPanel({
       </div>
 
       {/* Pagination footer */}
-      <div className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
         <span className="tabular-nums">
           {total > 0 ? `第 ${pageStart}–${pageEnd} / ${total} 条` : '0 条记录'}
         </span>
