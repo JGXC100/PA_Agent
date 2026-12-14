@@ -42,6 +42,8 @@ DEFAULT_SESSION_TTL_S = 7 * 24 * 3600
 DEFAULT_MAX_LOGIN_FAILURES = 5
 DEFAULT_LOCKOUT_BASE_S = 30
 DEFAULT_LOCKOUT_MAX_S = 300
+DEFAULT_MAX_RATE_LIMIT_KEYS = 4096
+DEFAULT_RATE_LIMIT_TTL_S = 900
 
 PUBLIC_API_PATHS: frozenset[str] = frozenset(
     {
@@ -81,6 +83,9 @@ class AuthConfig:
     max_login_failures: int = DEFAULT_MAX_LOGIN_FAILURES
     lockout_base_s: int = DEFAULT_LOCKOUT_BASE_S
     lockout_max_s: int = DEFAULT_LOCKOUT_MAX_S
+    trust_proxy_headers: bool = False
+    max_rate_limit_keys: int = DEFAULT_MAX_RATE_LIMIT_KEYS
+    rate_limit_ttl_s: int = DEFAULT_RATE_LIMIT_TTL_S
 
     @property
     def auth_required(self) -> bool:
@@ -98,6 +103,9 @@ def resolve_auth_config(
     max_login_failures: int = DEFAULT_MAX_LOGIN_FAILURES,
     lockout_base_s: int = DEFAULT_LOCKOUT_BASE_S,
     lockout_max_s: int = DEFAULT_LOCKOUT_MAX_S,
+    trust_proxy_headers: bool | None = None,
+    max_rate_limit_keys: int = DEFAULT_MAX_RATE_LIMIT_KEYS,
+    rate_limit_ttl_s: int = DEFAULT_RATE_LIMIT_TTL_S,
 ) -> AuthConfig:
     """Resolve adaptive auth mode from host, env vars, and explicit overrides."""
     resolved_password = (
@@ -108,6 +116,11 @@ def resolve_auth_config(
         if session_secret is None
         else session_secret
     ).strip()
+    resolved_trust_proxy = (
+        os.environ.get("PA_WEB_TRUST_PROXY", "").strip().lower() in {"1", "true", "yes"}
+        if trust_proxy_headers is None
+        else bool(trust_proxy_headers)
+    )
 
     if resolved_password:
         mode: AuthMode = "password"
@@ -132,6 +145,9 @@ def resolve_auth_config(
         max_login_failures=max(1, int(max_login_failures)),
         lockout_base_s=max(1, int(lockout_base_s)),
         lockout_max_s=max(1, int(lockout_max_s)),
+        trust_proxy_headers=resolved_trust_proxy,
+        max_rate_limit_keys=max(1, int(max_rate_limit_keys)),
+        rate_limit_ttl_s=max(1, int(rate_limit_ttl_s)),
     )
 
 
@@ -172,6 +188,7 @@ def _b64url_decode(encoded: str) -> bytes:
 class _RateLimitState:
     failures: int = 0
     locked_until: float = 0.0
+    last_failure_at: float = 0.0
 
 
 class AuthService:
@@ -192,6 +209,7 @@ class AuthService:
         )
         self._lock = threading.Lock()
         self._rate_limits: dict[str, _RateLimitState] = {}
+        self._last_prune_at: float = self._monotonic_fn()
 
     @property
     def config(self) -> AuthConfig:
@@ -204,6 +222,50 @@ class AuthService:
     @property
     def mode(self) -> AuthMode:
         return self._config.mode
+
+    @property
+    def tracked_rate_limit_count(self) -> int:
+        """Number of client keys currently tracked in the login rate limiter."""
+        with self._lock:
+            return len(self._rate_limits)
+
+    def _is_bucket_expired(self, state: _RateLimitState, now: float) -> bool:
+        if state.locked_until > now:
+            return False
+        ref_ts = max(state.last_failure_at, state.locked_until)
+        return (now - ref_ts) >= self._config.rate_limit_ttl_s
+
+    def _prune_rate_limits_unlocked(self, now: float, *, force: bool = False) -> None:
+        max_keys = self._config.max_rate_limit_keys
+        ttl = self._config.rate_limit_ttl_s
+        prune_interval = min(60.0, float(ttl) / 2.0)
+        should_sweep = (
+            force
+            or len(self._rate_limits) >= max_keys
+            or (now - self._last_prune_at) >= prune_interval
+        )
+        if not should_sweep:
+            return
+        self._last_prune_at = now
+        expired_keys = [
+            key
+            for key, st in self._rate_limits.items()
+            if self._is_bucket_expired(st, now)
+        ]
+        for key in expired_keys:
+            self._rate_limits.pop(key, None)
+
+    def _evict_for_capacity_unlocked(self, now: float, *, target_size: int) -> None:
+        if len(self._rate_limits) <= target_size:
+            return
+        # Prefer evicting unlocked entries oldest-first, then oldest locked entries
+        ordered = sorted(
+            self._rate_limits.items(),
+            key=lambda kv: (kv[1].locked_until > now, kv[1].last_failure_at),
+        )
+        overflow = len(self._rate_limits) - target_size
+        for key, _ in ordered[:overflow]:
+            self._rate_limits.pop(key, None)
 
     def _get_signing_key(self) -> bytes:
         with self._lock:
@@ -223,8 +285,14 @@ class AuthService:
         """Return remaining lockout seconds if *client_key* is currently blocked."""
         now = self._monotonic_fn()
         with self._lock:
+            self._prune_rate_limits_unlocked(now)
             state = self._rate_limits.get(client_key)
-            if state is None or state.locked_until <= now:
+            if state is None:
+                return None
+            if self._is_bucket_expired(state, now):
+                self._rate_limits.pop(client_key, None)
+                return None
+            if state.locked_until <= now:
                 return None
             return max(1, int(state.locked_until - now + 0.999))
 
@@ -232,15 +300,28 @@ class AuthService:
         """Increment failure count and return lockout seconds if threshold reached."""
         now = self._monotonic_fn()
         with self._lock:
-            state = self._rate_limits.setdefault(client_key, _RateLimitState())
-            state.failures += 1
-            if state.failures >= self._config.max_login_failures:
-                over = state.failures - self._config.max_login_failures
+            self._prune_rate_limits_unlocked(now)
+            existing = self._rate_limits.get(client_key)
+            if existing is not None and self._is_bucket_expired(existing, now):
+                self._rate_limits.pop(client_key, None)
+                existing = None
+            if existing is None:
+                if len(self._rate_limits) >= self._config.max_rate_limit_keys:
+                    self._prune_rate_limits_unlocked(now, force=True)
+                    self._evict_for_capacity_unlocked(
+                        now, target_size=self._config.max_rate_limit_keys - 1
+                    )
+                existing = _RateLimitState()
+                self._rate_limits[client_key] = existing
+            existing.failures += 1
+            existing.last_failure_at = now
+            if existing.failures >= self._config.max_login_failures:
+                over = existing.failures - self._config.max_login_failures
                 backoff = min(
                     self._config.lockout_base_s * (2**over),
                     self._config.lockout_max_s,
                 )
-                state.locked_until = now + backoff
+                existing.locked_until = now + backoff
                 return int(backoff)
             return None
 
@@ -313,11 +394,26 @@ def request_is_https(request: Request) -> bool:
     return request.url.scheme == "https"
 
 
-def client_ip_from_request(request: Request) -> str:
-    """Extract a stable client identifier for rate limiting."""
-    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-    if forwarded:
-        return forwarded
+def client_ip_from_request(
+    request: Request,
+    *,
+    trust_proxy_headers: bool = False,
+) -> str:
+    """Extract a stable client identifier for rate limiting.
+
+    By default ignores ``X-Forwarded-For`` so clients cannot spoof rotating
+    headers to bypass login lockout. When *trust_proxy_headers* is enabled
+    (``PA_WEB_TRUST_PROXY=1``), reads the rightmost non-loopback hop appended
+    by the trusted reverse proxy.
+    """
+    if trust_proxy_headers:
+        raw_xff = request.headers.get("x-forwarded-for", "")
+        hops = [part.strip() for part in raw_xff.split(",") if part.strip()]
+        if hops:
+            for hop in reversed(hops):
+                if not is_loopback_host(hop):
+                    return hop
+            return hops[-1]
     if request.client and request.client.host:
         return request.client.host
     return "unknown"

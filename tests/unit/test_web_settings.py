@@ -506,3 +506,141 @@ def test_settings_endpoints_require_auth_when_password_mode_enabled(tmp_path: Pa
 
         assert client.post("/api/auth/login", json={"password": "strong-password"}).status_code == 200
         assert client.get("/api/settings").status_code == 200
+
+
+def test_secret_masking_active_at_startup_before_visiting_settings_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup eagerly configures logging and masks all configured secrets + PA_WEB_PASSWORD."""
+    from pa_agent.data.base import DataSourceError
+    from pa_agent.web.errors import sanitize_error_text
+    from pa_agent.web.market import MarketService
+
+    # 1. sanitize_error_text delegates to redact_secrets (longest-first + short secrets)
+    assert "abc" not in sanitize_error_text("short=abc", secrets=("abc",))
+    longest = sanitize_error_text(
+        "tok=sk-secret-key-full-9999",
+        secrets=("sk-secret", "sk-secret-key-full-9999"),
+    )
+    assert "sk-secret-key-full-9999" not in longest
+    assert "full-9999" not in longest
+
+    log_file = tmp_path / "startup_masked.log"
+    monkeypatch.setattr(logging_module, "LOG_FILE_PATH", log_file)
+    for name in ("", "urllib3", "openai", "httpx"):
+        lg = logging.getLogger(name)
+        for h in list(lg.handlers):
+            lg.removeHandler(h)
+
+    settings_path = tmp_path / "settings.json"
+    _make_seeded_settings(settings_path)
+    web_password = "vps-startup-password-7777"
+
+    class _LeakySource:
+        def supported_timeframes(self) -> list[str]:
+            return ["1d"]
+
+        def connect(self) -> None:
+            raise DataSourceError(
+                "upstream failed key=sk-seeded-api-key-9876 "
+                "hook=https://open.feishu.cn/open-apis/bot/v2/hook/feishu-hook-secret-1234 "
+                f"pw={web_password}"
+            )
+
+        def disconnect(self) -> None:
+            pass
+
+    cfg = resolve_auth_config(
+        host="127.0.0.1",
+        password=web_password,
+        session_secret="startup-mask-secret",
+        secret_path=tmp_path / ".web_secret",
+    )
+    app = create_app(
+        auth_config=cfg,
+        settings_path=settings_path,
+        market_service=MarketService(source_factory=lambda _k: _LeakySource()),  # type: ignore[arg-type,return-value]
+        static_dir=None,
+    )
+
+    with TestClient(app) as client:
+        # Login without EVER calling /api/settings
+        assert client.post("/api/auth/login", json={"password": web_password}).status_code == 200
+
+        # Error handler must redact all secrets even though /api/settings was never visited
+        resp = client.get(
+            "/api/market/klines",
+            params={"source": "ashare", "symbol": "000001", "tf": "1d", "bars": 20},
+        )
+        assert resp.status_code == 502
+        for secret in (
+            "sk-seeded-api-key-9876",
+            "feishu-hook-secret-1234",
+            web_password,
+        ):
+            assert secret not in resp.text
+
+        # Logger MaskingFormatter must already redact all secrets + PA_WEB_PASSWORD
+        logging.getLogger("pa_agent.web.startup_test").error(
+            "leak api=%s hook=%s sec=%s app=%s pp=%s ts=%s pw=%s",
+            "sk-seeded-api-key-9876",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/feishu-hook-secret-1234",
+            "feishu-sign-secret-5678",
+            "feishu-app-secret-4321",
+            "pushplus-live-token-2468",
+            "tushare-live-token-1357",
+            web_password,
+        )
+        for h in logging.getLogger().handlers:
+            h.flush()
+
+    log_text = log_file.read_text(encoding="utf-8")
+    for secret in (
+        "sk-seeded-api-key-9876",
+        "feishu-hook-secret-1234",
+        "feishu-sign-secret-5678",
+        "feishu-app-secret-4321",
+        "pushplus-live-token-2468",
+        "tushare-live-token-1357",
+        web_password,
+    ):
+        assert secret not in log_text
+
+
+def test_put_settings_rejects_selecting_mt5_while_preserving_existing_desktop_mt5(
+    tmp_path: Path,
+) -> None:
+    """Web settings reject selecting Windows-only mt5, yet preserve existing desktop mt5 on unrelated saves."""
+    settings_path = tmp_path / "settings.json"
+    desktop_settings = Settings()
+    desktop_settings.general.last_data_source = "mt5"
+    save_settings(desktop_settings, settings_path)
+    app = _create_test_app(tmp_path, settings_path=settings_path)
+
+    with TestClient(app) as client:
+        # 1. Explicitly selecting mt5 via PUT /api/settings is rejected with 422
+        rejected = client.put(
+            "/api/settings",
+            json={"general": {"last_data_source": "mt5"}},
+        )
+        assert rejected.status_code == 422
+
+        # 2. Saving unrelated fields without touching last_data_source preserves desktop mt5
+        unrelated = client.put(
+            "/api/settings",
+            json={"general": {"analysis_bar_count": 160}},
+        )
+        assert unrelated.status_code == 200
+        assert unrelated.json()["general"]["analysis_bar_count"] == 160
+        assert unrelated.json()["general"]["last_data_source"] == "mt5"
+        assert load_settings(settings_path).general.last_data_source == "mt5"
+
+        # 3. Switching to a supported web data source succeeds
+        switched = client.put(
+            "/api/settings",
+            json={"general": {"last_data_source": "ashare"}},
+        )
+        assert switched.status_code == 200
+        assert switched.json()["general"]["last_data_source"] == "ashare"
+        assert load_settings(settings_path).general.last_data_source == "ashare"

@@ -5,7 +5,7 @@ import asyncio
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pa_agent.ai.provider import (
     ProviderId,
+    ProviderProbeErrorType,
     ProviderProbeResult,
     ThinkingProtocol,
     format_provider_status_label,
@@ -32,6 +33,7 @@ from pa_agent.config.settings import (
     collect_settings_secrets,
     load_settings,
     save_settings,
+    validate_feishu_webhook_url,
     validate_provider_fields,
 )
 from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
@@ -54,6 +56,9 @@ from pa_agent.web.errors import WebAPIError
 logger = logging.getLogger(__name__)
 
 KlineAdjustMode = Literal["qfq", "hfq", "none"]
+WebSettingsDataSourceKind = Literal[
+    "tradingview", "ashare", "akshare", "eastmoney_futures", "tushare"
+]
 
 AIProbeFn = Callable[[AIProviderSettings], ProviderProbeResult]
 FeishuTestFn = Callable[..., NotifyTestResult]
@@ -183,7 +188,7 @@ class GeneralSettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     analysis_bar_count: int | None = Field(default=None, ge=2, le=5000)
-    last_data_source: DataSourceKind | None = None
+    last_data_source: WebSettingsDataSourceKind | None = None
     kline_adjust: KlineAdjustMode | None = None
     last_tradingview_exchange: str | None = None
     last_symbol: str | None = None
@@ -278,7 +283,7 @@ class TestAIResponse(BaseModel):
     model: str
     latency_ms: int
     reply_preview: str = ""
-    error_type: str | None = None
+    error_type: ProviderProbeErrorType | None = None
     status_code: int | None = None
     message: str
 
@@ -428,11 +433,16 @@ def _serialize_settings(settings: Settings) -> SettingsResponse:
     )
 
 
-def _hot_apply_settings(settings: Settings) -> None:
+def _hot_apply_settings(
+    settings: Settings,
+    *,
+    extra_secrets: Iterable[str] = (),
+) -> None:
     """Apply runtime process settings immediately without restarting the server."""
     apply_kline_adjust_from_settings(settings)
     update_api_key(settings.provider.api_key)
-    update_masked_secrets(collect_settings_secrets(settings))
+    combined = (*collect_settings_secrets(settings), *extra_secrets)
+    update_masked_secrets(combined)
 
 
 class SettingsService:
@@ -445,20 +455,48 @@ class SettingsService:
         ai_probe_fn: AIProbeFn | None = None,
         feishu_test_fn: FeishuTestFn | None = None,
         pushplus_test_fn: PushPlusTestFn | None = None,
+        extra_secrets_fn: Callable[[], Iterable[str]] | None = None,
     ) -> None:
         self._settings_path = settings_path
         self._ai_probe_fn = ai_probe_fn or probe_provider_connection
         self._feishu_test_fn = feishu_test_fn or send_feishu_test_message
         self._pushplus_test_fn = pushplus_test_fn or send_pushplus_test_message
+        self._extra_secrets_fn = extra_secrets_fn
         self._lock = threading.Lock()
 
     @property
     def settings_path(self) -> Path:
         return self._settings_path
 
+    def _extra_secrets(self) -> tuple[str, ...]:
+        if self._extra_secrets_fn is None:
+            return ()
+        try:
+            return tuple(
+                s.strip()
+                for s in self._extra_secrets_fn()
+                if isinstance(s, str) and s.strip()
+            )
+        except Exception:
+            return ()
+
+    def _sync_masked_secrets(self, settings: Settings) -> tuple[str, ...]:
+        combined = tuple(
+            dict.fromkeys(
+                s
+                for s in (*collect_settings_secrets(settings), *self._extra_secrets())
+                if s
+            )
+        )
+        update_api_key(settings.provider.api_key)
+        update_masked_secrets(combined)
+        return combined
+
     def load_current_settings(self) -> Settings:
         with self._lock:
-            return load_settings(self._settings_path)
+            settings = load_settings(self._settings_path)
+        self._sync_masked_secrets(settings)
+        return settings
 
     def get_settings(self) -> SettingsResponse:
         settings = self.load_current_settings()
@@ -467,9 +505,17 @@ class SettingsService:
     def active_secrets(self) -> tuple[str, ...]:
         """Return currently configured secrets for centralized error/log masking."""
         try:
-            return collect_settings_secrets(self.load_current_settings())
+            with self._lock:
+                settings = load_settings(self._settings_path)
+            return tuple(
+                dict.fromkeys(
+                    s
+                    for s in (*collect_settings_secrets(settings), *self._extra_secrets())
+                    if s
+                )
+            )
         except Exception:
-            return ()
+            return self._extra_secrets()
 
     def update_settings(self, patch: SettingsUpdateRequest) -> SettingsResponse:
         with self._lock:
@@ -490,12 +536,6 @@ class SettingsService:
                     if p.base_url is not None
                     else updated.provider.base_url.strip()
                 )
-                if not next_model:
-                    raise WebAPIError(
-                        422,
-                        "invalid_provider_config",
-                        "请填写有效的模型名称 (model)。",
-                    )
                 field_err = validate_provider_fields(next_model, next_base_url)
                 if field_err:
                     raise WebAPIError(
@@ -593,11 +633,12 @@ class SettingsService:
                     clear=f.clear_webhook_url,
                     is_url=True,
                 )
-                if next_webhook and not next_webhook.startswith(("http://", "https://")):
+                webhook_err = validate_feishu_webhook_url(next_webhook, allow_empty=True)
+                if webhook_err:
                     raise WebAPIError(
                         422,
                         "invalid_feishu_webhook",
-                        "飞书 Webhook URL 必须以 http:// 或 https:// 开头。",
+                        webhook_err,
                     )
                 updated.feishu.webhook_url = next_webhook
                 updated.feishu.secret = _resolve_secret_update(
@@ -646,7 +687,7 @@ class SettingsService:
                 )
 
             save_settings(updated, self._settings_path)
-            _hot_apply_settings(updated)
+            _hot_apply_settings(updated, extra_secrets=self._extra_secrets())
             return _serialize_settings(updated)
 
     def test_ai(self, req: TestAIRequest) -> TestAIResponse:
@@ -728,7 +769,12 @@ def _get_settings_service(request: Request) -> SettingsService:
     svc = getattr(request.app.state, "settings_service", None)
     if isinstance(svc, SettingsService):
         return svc
-    created = SettingsService()
+    auth_svc = getattr(request.app.state, "auth_service", None)
+    auth_cfg = getattr(auth_svc, "config", None) if auth_svc is not None else None
+    web_pw = str(getattr(auth_cfg, "password", "") or "").strip() if auth_cfg is not None else ""
+    created = SettingsService(
+        extra_secrets_fn=(lambda: (web_pw,)) if web_pw else None,
+    )
     request.app.state.settings_service = created
     return created
 

@@ -175,7 +175,11 @@ def provider_api_key_configured(settings: Settings | None) -> bool:
 
 def validate_provider_fields(model: str, base_url: str) -> str | None:
     """Return user-facing error text, or None if provider fields look consistent."""
-    if model.startswith(("http://", "https://")) and not base_url.startswith(
+    cleaned_model = (model or "").strip()
+    cleaned_url = (base_url or "").strip()
+    if not cleaned_model:
+        return "请填写有效的模型名称（model）。"
+    if cleaned_model.startswith(("http://", "https://")) and not cleaned_url.startswith(
         ("http://", "https://")
     ):
         return (
@@ -183,16 +187,28 @@ def validate_provider_fields(model: str, base_url: str) -> str | None:
             "• 模型应填模型名，如 deepseek-v4-pro 或 claude-sonnet-4-6\n"
             "• Base URL 应填接口地址，如 https://api.deepseek.com"
         )
-    if base_url.startswith(("http://", "https://")):
+    if cleaned_url.startswith(("http://", "https://")):
         return None
-    if not base_url:
+    if not cleaned_url:
         return "请填写 Base URL（API 接口地址）。"
     return (
-        f"Base URL 不是有效网址（当前：{base_url}）。\n"
+        f"Base URL 不是有效网址（当前：{cleaned_url}）。\n"
         "DeepSeek 示例：https://api.deepseek.com\n"
         "PackyAPI 示例：https://www.packyapi.com/v1\n"
         "MiMo 示例：https://api.xiaomimimo.com/v1"
     )
+
+
+def validate_feishu_webhook_url(url: str, *, allow_empty: bool = False) -> str | None:
+    """Return user-facing error text when a Feishu webhook URL is missing or invalid."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return None
+        return "请先配置有效的飞书 Webhook URL（以 http:// 或 https:// 开头）。"
+    if cleaned.startswith(("http://", "https://")):
+        return None
+    return "飞书 Webhook URL 必须以 http:// 或 https:// 开头。"
 
 
 # ── Persistence ───────────────────────────────────────────────────────────────

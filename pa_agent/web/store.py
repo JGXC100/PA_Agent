@@ -66,6 +66,59 @@ CREATE INDEX IF NOT EXISTS idx_records_actionable_ts
 """
 
 
+_UPSERT_RECORD_INDEX_SQL = """
+INSERT INTO records_index (
+    record_id, symbol, timeframe, timestamp_ms,
+    cycle_position, direction, order_type, order_direction,
+    trade_confidence, is_actionable, is_partial,
+    file_mtime, file_path
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(record_id) DO UPDATE SET
+    symbol = excluded.symbol,
+    timeframe = excluded.timeframe,
+    timestamp_ms = excluded.timestamp_ms,
+    cycle_position = excluded.cycle_position,
+    direction = excluded.direction,
+    order_type = excluded.order_type,
+    order_direction = excluded.order_direction,
+    trade_confidence = excluded.trade_confidence,
+    is_actionable = excluded.is_actionable,
+    is_partial = excluded.is_partial,
+    file_mtime = excluded.file_mtime,
+    file_path = excluded.file_path
+"""
+
+
+def _record_meta_to_row_tuple(meta: StoredAnalysisRecordMeta) -> tuple[Any, ...]:
+    return (
+        meta.record_id,
+        meta.symbol,
+        meta.timeframe,
+        meta.timestamp_ms,
+        meta.cycle_position,
+        meta.direction,
+        meta.order_type,
+        meta.order_direction or "",
+        meta.trade_confidence,
+        1 if meta.is_actionable else 0,
+        1 if meta.is_partial else 0,
+        meta.file_mtime,
+        meta.file_path,
+    )
+
+
+def _upsert_record_metas(
+    conn: sqlite3.Connection, metas: list[StoredAnalysisRecordMeta]
+) -> None:
+    if not metas:
+        return
+    conn.executemany(
+        _UPSERT_RECORD_INDEX_SQL,
+        [_record_meta_to_row_tuple(m) for m in metas],
+    )
+
+
 @dataclass(frozen=True)
 class StoredAnalysisRecordMeta:
     """Immutable row view of an indexed historical analysis record."""
@@ -493,48 +546,7 @@ class WebStore:
                 removed += len(failed_existing_ids)
 
             if to_upsert:
-                conn.executemany(
-                    """
-                    INSERT INTO records_index (
-                        record_id, symbol, timeframe, timestamp_ms,
-                        cycle_position, direction, order_type, order_direction,
-                        trade_confidence, is_actionable, is_partial,
-                        file_mtime, file_path
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(record_id) DO UPDATE SET
-                        symbol = excluded.symbol,
-                        timeframe = excluded.timeframe,
-                        timestamp_ms = excluded.timestamp_ms,
-                        cycle_position = excluded.cycle_position,
-                        direction = excluded.direction,
-                        order_type = excluded.order_type,
-                        order_direction = excluded.order_direction,
-                        trade_confidence = excluded.trade_confidence,
-                        is_actionable = excluded.is_actionable,
-                        is_partial = excluded.is_partial,
-                        file_mtime = excluded.file_mtime,
-                        file_path = excluded.file_path
-                    """,
-                    [
-                        (
-                            m.record_id,
-                            m.symbol,
-                            m.timeframe,
-                            m.timestamp_ms,
-                            m.cycle_position,
-                            m.direction,
-                            m.order_type,
-                            m.order_direction or "",
-                            m.trade_confidence,
-                            1 if m.is_actionable else 0,
-                            1 if m.is_partial else 0,
-                            m.file_mtime,
-                            m.file_path,
-                        )
-                        for m in to_upsert
-                    ],
-                )
+                _upsert_record_metas(conn, to_upsert)
 
             conn.commit()
 
@@ -550,45 +562,7 @@ class WebStore:
     def upsert_record_meta(self, meta: StoredAnalysisRecordMeta) -> None:
         """Insert or update a single ``records_index`` entry."""
         with self._lock, contextlib.closing(self._connect()) as conn:
-            conn.execute(
-                """
-                INSERT INTO records_index (
-                    record_id, symbol, timeframe, timestamp_ms,
-                    cycle_position, direction, order_type, order_direction,
-                    trade_confidence, is_actionable, is_partial,
-                    file_mtime, file_path
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(record_id) DO UPDATE SET
-                    symbol = excluded.symbol,
-                    timeframe = excluded.timeframe,
-                    timestamp_ms = excluded.timestamp_ms,
-                    cycle_position = excluded.cycle_position,
-                    direction = excluded.direction,
-                    order_type = excluded.order_type,
-                    order_direction = excluded.order_direction,
-                    trade_confidence = excluded.trade_confidence,
-                    is_actionable = excluded.is_actionable,
-                    is_partial = excluded.is_partial,
-                    file_mtime = excluded.file_mtime,
-                    file_path = excluded.file_path
-                """,
-                (
-                    meta.record_id,
-                    meta.symbol,
-                    meta.timeframe,
-                    meta.timestamp_ms,
-                    meta.cycle_position,
-                    meta.direction,
-                    meta.order_type,
-                    meta.order_direction or "",
-                    meta.trade_confidence,
-                    1 if meta.is_actionable else 0,
-                    1 if meta.is_partial else 0,
-                    meta.file_mtime,
-                    meta.file_path,
-                ),
-            )
+            _upsert_record_metas(conn, [meta])
             conn.commit()
 
     def get_record_meta(self, record_id: str) -> StoredAnalysisRecordMeta | None:

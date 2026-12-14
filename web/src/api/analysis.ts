@@ -1,14 +1,9 @@
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
-import type { WebSourceKind } from './types';
+import type { DecisionStance, JobStatus, NotifyChannel, WebSourceKind } from './types';
+
+export type { DecisionStance, JobStatus, NotifyChannel };
 
 export type AnalysisMode = 'two_stage' | 'fast';
-export type DecisionStance =
-  | 'conservative'
-  | 'balanced'
-  | 'aggressive'
-  | 'extreme_aggressive';
-
-export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 
 export type AnalysisStageStatus =
   | 'queued'
@@ -25,7 +20,6 @@ export type AnalysisStageStatus =
   | 'cancelled'
   | 'failed';
 
-export type NotifyChannel = 'feishu' | 'pushplus';
 export type OverlayLevelKind = 'entry' | 'stop_loss' | 'tp1' | 'tp2';
 export type TraceNodeSource = 'program' | 'ai' | 'ai_override' | 'program_override';
 export type TerminalOutcome = 'trade' | 'wait' | 'reject' | 'proceed' | 'unknown';

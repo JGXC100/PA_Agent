@@ -16,6 +16,7 @@ from pa_agent.web.backtest_service import (
     BacktestExportFormat,
     BacktestRunParams,
     BacktestService,
+    BacktestStage,
     SignalStatus,
 )
 from pa_agent.web.jobs import parse_after_id
@@ -67,7 +68,7 @@ class BacktestJobCancelResponse(BaseModel):
 
 
 class BacktestProgressSummary(BaseModel):
-    stage: str = "queued"
+    stage: BacktestStage = "queued"
     done: int = 0
     total: int = 0
     current_symbol: str = ""

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -9,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from pa_agent.security.secrets import redact_secrets
 from pa_agent.util.mask_secret import mask_secret
 
 logger = logging.getLogger(__name__)
@@ -61,13 +63,9 @@ def error_response(
     )
 
 
-def sanitize_error_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+def sanitize_error_text(text: str, *, secrets: Iterable[str] = ()) -> str:
     """Mask any known secret substrings inside error messages before returning/logging."""
-    out = text
-    for secret in secrets:
-        if secret and len(secret) >= 4 and secret in out:
-            out = out.replace(secret, mask_secret(secret))
-    return out
+    return redact_secrets(text, secrets)
 
 
 def _http_status_code_name(status_code: int) -> str:
@@ -98,19 +96,32 @@ _SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _scrub_sensitive_value(value: Any, *, parent_key: str = "") -> Any:
-    """Recursively mask sensitive credential fields in validation error details."""
+def _scrub_sensitive_value(
+    value: Any,
+    *,
+    parent_key: str = "",
+    secrets: tuple[str, ...] = (),
+) -> Any:
+    """Recursively mask sensitive credential fields and secret substrings in error details."""
     if isinstance(value, dict):
         return {
-            k: _scrub_sensitive_value(v, parent_key=str(k).lower())
+            k: _scrub_sensitive_value(v, parent_key=str(k).lower(), secrets=secrets)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_scrub_sensitive_value(item, parent_key=parent_key) for item in value]
+        return [
+            _scrub_sensitive_value(item, parent_key=parent_key, secrets=secrets)
+            for item in value
+        ]
     if isinstance(value, tuple):
-        return tuple(_scrub_sensitive_value(item, parent_key=parent_key) for item in value)
+        return tuple(
+            _scrub_sensitive_value(item, parent_key=parent_key, secrets=secrets)
+            for item in value
+        )
     if parent_key in _SENSITIVE_FIELD_NAMES and isinstance(value, str) and value:
         return mask_secret(value) if len(value) > 4 else "****"
+    if isinstance(value, str) and secrets:
+        return sanitize_error_text(value, secrets=secrets)
     return value
 
 
@@ -135,21 +146,43 @@ def _sanitize_validation_errors(
                     else "****"
                 )
             else:
-                item["input"] = _scrub_sensitive_value(item["input"])
+                item["input"] = _scrub_sensitive_value(item["input"], secrets=secrets)
         sanitized.append(item)
     return sanitized
 
 
-def _active_secrets_for_request(request: Request) -> tuple[str, ...]:
-    svc = getattr(request.app.state, "settings_service", None)
+def collect_app_secrets(app: Any) -> tuple[str, ...]:
+    """Return all currently configured secrets for *app* (settings + PA_WEB_PASSWORD)."""
+    state = getattr(app, "state", None)
+    if state is None:
+        return ()
+
+    collected: list[str] = []
+
+    svc = getattr(state, "settings_service", None)
     if svc is not None and hasattr(svc, "active_secrets"):
         try:
-            secrets = svc.active_secrets()
-            if isinstance(secrets, tuple):
-                return secrets
+            svc_secrets = svc.active_secrets()
+            if isinstance(svc_secrets, (tuple, list)):
+                collected.extend(s for s in svc_secrets if isinstance(s, str) and s.strip())
         except Exception:
-            return ()
-    return ()
+            pass
+
+    seeded = getattr(state, "seeded_secrets", None)
+    if isinstance(seeded, (tuple, list)):
+        collected.extend(s for s in seeded if isinstance(s, str) and s.strip())
+
+    auth_svc = getattr(state, "auth_service", None)
+    auth_cfg = getattr(auth_svc, "config", None) if auth_svc is not None else None
+    web_pw = getattr(auth_cfg, "password", "") if auth_cfg is not None else ""
+    if isinstance(web_pw, str) and web_pw.strip():
+        collected.append(web_pw.strip())
+
+    return tuple(dict.fromkeys(s.strip() for s in collected if s.strip()))
+
+
+def _active_secrets_for_request(request: Request) -> tuple[str, ...]:
+    return collect_app_secrets(request.app)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -159,7 +192,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _handle_web_api_error(request: Request, exc: WebAPIError) -> JSONResponse:
         secrets = _active_secrets_for_request(request)
         safe_msg = sanitize_error_text(exc.message, secrets=secrets)
-        safe_detail = _scrub_sensitive_value(exc.detail)
+        safe_detail = _scrub_sensitive_value(exc.detail, secrets=secrets)
         return error_response(
             exc.status_code,
             exc.code,
@@ -176,12 +209,16 @@ def register_exception_handlers(app: FastAPI) -> None:
         if isinstance(exc.detail, dict) and "error" in exc.detail:
             return JSONResponse(
                 status_code=exc.status_code,
-                content=exc.detail,
+                content=_scrub_sensitive_value(exc.detail, secrets=secrets),
                 headers=dict(exc.headers) if exc.headers else None,
             )
         raw_msg = exc.detail if isinstance(exc.detail, str) else "Request failed"
         msg = sanitize_error_text(raw_msg, secrets=secrets)
-        extra = None if isinstance(exc.detail, str) else _scrub_sensitive_value(exc.detail)
+        extra = (
+            None
+            if isinstance(exc.detail, str)
+            else _scrub_sensitive_value(exc.detail, secrets=secrets)
+        )
         return error_response(
             exc.status_code,
             _http_status_code_name(exc.status_code),

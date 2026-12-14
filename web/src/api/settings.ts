@@ -1,4 +1,7 @@
 import { apiRequest } from './client';
+import type { DecisionStance, NotifyChannel } from './types';
+
+export type { DecisionStance, NotifyChannel };
 
 export type ProviderId =
   | 'deepseek'
@@ -26,11 +29,6 @@ export type ThinkingProtocol =
   | 'openai_compat';
 
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
-export type DecisionStance =
-  | 'conservative'
-  | 'balanced'
-  | 'aggressive'
-  | 'extreme_aggressive';
 export type KlineAdjustMode = 'qfq' | 'hfq' | 'none';
 export type NormalizationMode = 'strict' | 'lenient';
 export type SettingsDataSourceKind =
@@ -40,7 +38,16 @@ export type SettingsDataSourceKind =
   | 'akshare'
   | 'eastmoney_futures'
   | 'tushare';
-export type NotifyChannel = 'feishu' | 'pushplus';
+export type WebSettingsDataSourceKind = Exclude<SettingsDataSourceKind, 'mt5'>;
+export type ProviderProbeErrorType =
+  | 'invalid_config'
+  | 'missing_api_key'
+  | 'network_error'
+  | 'rate_limited'
+  | 'quota_exhausted'
+  | 'auth_error'
+  | 'server_error'
+  | 'provider_error';
 
 export interface ProviderProfile {
   provider_id: ProviderId;
@@ -158,7 +165,7 @@ export interface SettingsUpdateRequest {
   };
   general?: {
     analysis_bar_count?: number;
-    last_data_source?: SettingsDataSourceKind;
+    last_data_source?: WebSettingsDataSourceKind;
     kline_adjust?: KlineAdjustMode;
     last_tradingview_exchange?: string;
     last_symbol?: string;
@@ -225,7 +232,7 @@ export interface TestAIResponse {
   model: string;
   latency_ms: number;
   reply_preview: string;
-  error_type: string | null;
+  error_type: ProviderProbeErrorType | null;
   status_code: number | null;
   message: string;
 }

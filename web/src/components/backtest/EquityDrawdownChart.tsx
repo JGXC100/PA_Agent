@@ -48,12 +48,15 @@ export function EquityDrawdownChart({
     return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
   }, [points]);
 
+  const hasChartData = cleanPoints.length > 1;
+
   useEffect(() => {
     const map = new Map<number, BacktestEquityPoint>();
     for (const pt of cleanPoints) {
       map.set(pt.time, pt);
     }
     pointByTimeRef.current = map;
+    setHovered(null);
   }, [cleanPoints]);
 
   useEffect(() => {
@@ -169,6 +172,17 @@ export function EquityDrawdownChart({
     const chart = chartRef.current;
     if (!eqSeries || !ddSeries || !chart) return;
 
+    if (!hasChartData) {
+      eqSeries.setData([]);
+      ddSeries.setData([]);
+      return;
+    }
+
+    const container = containerRef.current;
+    if (container && container.clientWidth > 0) {
+      chart.applyOptions({ width: container.clientWidth });
+    }
+
     const eqData: AreaData<Time>[] = cleanPoints.map((p) => ({
       time: p.time as UTCTimestamp,
       value: p.equity,
@@ -180,10 +194,8 @@ export function EquityDrawdownChart({
 
     eqSeries.setData(eqData);
     ddSeries.setData(ddData);
-    if (cleanPoints.length > 0) {
-      chart.timeScale().fitContent();
-    }
-  }, [cleanPoints]);
+    chart.timeScale().fitContent();
+  }, [cleanPoints, hasChartData]);
 
   const active = hovered ?? (cleanPoints.length > 0 ? cleanPoints[cleanPoints.length - 1] ?? null : null);
   const activeRetPct =
@@ -221,21 +233,19 @@ export function EquityDrawdownChart({
         )}
       </div>
 
-      {cleanPoints.length <= 1 ? (
-        <div
-          className="flex items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]"
-          style={{ height: `${height}px` }}
-        >
-          本次回测暂无已平仓成交，净值保持初始本金 {formatMoney(initialEquity)}
-        </div>
-      ) : (
+      <div className="relative w-full" style={{ height: `${height}px` }}>
         <div
           ref={containerRef}
-          className="w-full"
-          style={{ height: `${height}px` }}
+          className={`h-full w-full ${hasChartData ? '' : 'pointer-events-none opacity-0'}`}
           aria-label="账户净值与回撤曲线"
+          aria-hidden={!hasChartData}
         />
-      )}
+        {!hasChartData && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-panel)] text-xs text-[var(--text-muted)]">
+            本次回测暂无已平仓成交，净值保持初始本金 {formatMoney(initialEquity)}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -687,3 +687,70 @@ def test_backtest_job_cancellation_and_exports_and_error_envelopes(tmp_path: Pat
         assert exported["report"]["symbol"] == "600519"
         assert len(exported["trades"]) == done["report"]["filled_trades"]
         assert len(exported["signals"]) == len(done["signals"])
+
+
+def test_backtest_service_reconciles_orphaned_running_and_queued_jobs_on_restart(
+    tmp_path: Path,
+) -> None:
+    """Stale running/queued backtest rows with no live JobManager task transition cleanly to cancelled."""
+    store = WebStore(tmp_path / "restart.db")
+    store.upsert_job(
+        job_id="bt-orphan-running",
+        kind="backtest",
+        status="running",
+        params={"symbol": "600519", "timeframe": "1d", "engine": "fast"},
+        summary={"symbol": "600519", "timeframe": "1d", "engine": "fast"},
+    )
+    store.upsert_job(
+        job_id="bt-orphan-queued",
+        kind="backtest",
+        status="queued",
+        params={"symbol": "000001", "timeframe": "1d", "engine": "prefilter"},
+        summary={"symbol": "000001", "timeframe": "1d", "engine": "prefilter"},
+    )
+
+    # Fresh JobManager simulating a server restart (no live tasks)
+    fresh_jm = JobManager(max_workers=2)
+    try:
+        svc = BacktestService(
+            job_manager=fresh_jm,
+            store=store,
+            logs_dir=tmp_path / "logs",
+        )
+
+        # 1. Reconciled immediately on init
+        listed = svc.list_jobs()
+        by_id = {row["job_id"]: row for row in listed}
+        assert by_id["bt-orphan-running"]["status"] == "cancelled"
+        assert by_id["bt-orphan-running"]["summary"].get("interrupted") is True
+        assert by_id["bt-orphan-running"]["summary"].get("interrupted_reason")
+        assert by_id["bt-orphan-queued"]["status"] == "cancelled"
+        assert by_id["bt-orphan-queued"]["summary"].get("interrupted") is True
+
+        # 2. Stale row inserted later is also reconciled on get & cancel
+        store.upsert_job(
+            job_id="bt-orphan-late-get",
+            kind="backtest",
+            status="running",
+            params={"symbol": "300725", "timeframe": "1d", "engine": "deep"},
+            summary={"symbol": "300725"},
+        )
+        detail = svc.get_job_detail("bt-orphan-late-get")
+        assert detail["status"] == "cancelled"
+
+        store.upsert_job(
+            job_id="bt-orphan-late-cancel",
+            kind="backtest",
+            status="running",
+            params={"symbol": "300750", "timeframe": "1d", "engine": "fast"},
+            summary={"symbol": "300750"},
+        )
+        cancel_res = svc.cancel_job("bt-orphan-late-cancel")
+        assert cancel_res["status"] == "cancelled"
+        assert cancel_res["cancelled"] is True
+        reloaded = store.get_job("bt-orphan-late-cancel")
+        assert reloaded is not None
+        assert reloaded.status == "cancelled"
+        assert reloaded.summary.get("interrupted") is True
+    finally:
+        fresh_jm.shutdown(wait=True)

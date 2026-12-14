@@ -8,7 +8,6 @@ Replay (T4).
 """
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -37,6 +36,7 @@ from pa_agent.util.trade_metrics import (
     passes_trader_equation,
 )
 from pa_agent.web.errors import sanitize_error_text
+from pa_agent.web.formatting import clean_float, sanitize_json_value
 
 AnalysisMode = Literal["two_stage", "fast"]
 TracePhase = Literal["gate", "decision"]
@@ -45,6 +45,8 @@ TerminalOutcome = Literal["trade", "wait", "reject", "proceed", "unknown"]
 OverlayLevelKind = Literal["entry", "stop_loss", "tp1", "tp2"]
 
 ACTIONABLE_ORDER_TYPES: frozenset[str] = frozenset({"限价单", "突破单", "市价单"})
+LONG_ONLY_SUPPRESSION_NOTE = "当前已启用仅做多 (long_only) 约束, 已屏蔽空头下单计划。"
+_SHORT_DIRECTION_VALUES: frozenset[str] = frozenset({"做空", "short", "bearish", "sell"})
 
 _MARKET_PHASE_ZH: dict[str, str] = {
     "stable": "稳定",
@@ -73,18 +75,17 @@ def is_actionable_order_type(order_type: Any) -> bool:
     return str(order_type or "").strip() in ACTIONABLE_ORDER_TYPES
 
 
-def _clean_float(value: Any) -> float | None:
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
+def is_short_order_decision(order_type: Any, order_direction: Any) -> bool:
+    """Return True when the decision represents an executable short order."""
+    norm_type = str(order_type or "").strip()
+    norm_dir = str(order_direction or "").strip().lower()
+    if norm_type == "做空":
+        return True
+    return is_actionable_order_type(norm_type) and norm_dir in _SHORT_DIRECTION_VALUES
 
 
 def _clean_int(value: Any) -> int | None:
-    num = _clean_float(value)
+    num = clean_float(value)
     if num is None:
         return None
     return round(num)
@@ -95,16 +96,6 @@ def _clean_score_100(value: Any) -> int | None:
     if num is None:
         return None
     return max(0, min(100, num))
-
-
-def _sanitize_json(value: Any) -> Any:
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json(v) for v in value]
-    return value
 
 
 def _str_list(raw: Any, *, limit: int = 12) -> list[str]:
@@ -170,12 +161,12 @@ def _collect_decision_adjustments(stage2_full: dict[str, Any] | None) -> list[di
     if isinstance(plural, list):
         for entry in plural:
             if isinstance(entry, dict):
-                out.append(_sanitize_json(entry))
+                out.append(sanitize_json_value(entry))
             elif entry:
                 out.append({"summary": str(entry)})
     singular = stage2_full.get("decision_adjustment")
     if isinstance(singular, dict) and singular:
-        cleaned = _sanitize_json(singular)
+        cleaned = sanitize_json_value(singular)
         if cleaned not in out:
             out.append(cleaned)
     elif isinstance(singular, str) and singular.strip():
@@ -242,7 +233,7 @@ def _build_price_lines(
     )
     lines: list[dict[str, Any]] = []
     for kind, key, label in specs:
-        price = _clean_float(chart_decision.get(key))
+        price = clean_float(chart_decision.get(key))
         if price is None:
             continue
         lines.append(
@@ -266,8 +257,8 @@ def _serialize_zones(levels: Any) -> list[dict[str, Any]]:
         kind_raw = str(getattr(lvl, "kind", "") or "").strip().lower()
         if kind_raw not in ("support", "resistance"):
             continue
-        low = _clean_float(getattr(lvl, "low", None))
-        high = _clean_float(getattr(lvl, "high", None))
+        low = clean_float(getattr(lvl, "low", None))
+        high = clean_float(getattr(lvl, "high", None))
         if low is None or high is None:
             continue
         lo, hi = (low, high) if low <= high else (high, low)
@@ -473,8 +464,8 @@ def _build_usage_payload(
         else None
     )
 
-    s1_hit = _clean_float(cache_hits.get("stage1"))
-    s2_hit = _clean_float(cache_hits.get("stage2"))
+    s1_hit = clean_float(cache_hits.get("stage1"))
+    s2_hit = clean_float(cache_hits.get("stage2"))
 
     return {
         "prompt_tokens": prompt_tokens,
@@ -571,12 +562,32 @@ def project_analysis_record(
         )
         reasoning = f"{prefix}\n\n{reasoning}" if reasoning else prefix
 
-    # Enforce long_only guard at Web presentation layer without mutating persisted AnalysisRecord
-    long_only_suppressed = False
-    long_only_note: str | None = None
-    if long_only and is_actionable_order_type(order_type) and order_direction == "做空":
+    # Enforce long_only guard at Web presentation layer without mutating persisted AnalysisRecord,
+    # while also honoring persisted long_only_suppressed metadata on /history replay.
+    persisted_long_only = bool(
+        decision_inner.get("long_only_suppressed")
+        or (isinstance(stage2_full, dict) and stage2_full.get("long_only_suppressed"))
+    )
+    persisted_long_only_note = (
+        str(
+            decision_inner.get("long_only_note")
+            or decision_inner.get("no_order_reason")
+            or (stage2_full.get("long_only_note") if isinstance(stage2_full, dict) else "")
+            or ""
+        ).strip()
+        or None
+    )
+    long_only_suppressed = persisted_long_only
+    long_only_note: str | None = (
+        (persisted_long_only_note or LONG_ONLY_SUPPRESSION_NOTE)
+        if persisted_long_only
+        else None
+    )
+    if persisted_long_only:
+        order_type = "不下单"
+    elif long_only and is_short_order_decision(order_type, order_direction):
         long_only_suppressed = True
-        long_only_note = "当前已启用仅做多 (long_only) 约束, 已屏蔽空头下单计划。"
+        long_only_note = LONG_ONLY_SUPPRESSION_NOTE
         order_type = "不下单"
         reasoning = f"{long_only_note}\n\n{reasoning}" if reasoning else long_only_note
 
@@ -591,18 +602,18 @@ def project_analysis_record(
         )
     )
 
-    entry_price = _clean_float(decision_inner.get("entry_price"))
-    stop_loss_price = _clean_float(decision_inner.get("stop_loss_price"))
-    tp1_price = _clean_float(decision_inner.get("take_profit_price"))
-    tp2_price = _clean_float(decision_inner.get("take_profit_price_2"))
+    entry_price = clean_float(decision_inner.get("entry_price"))
+    stop_loss_price = clean_float(decision_inner.get("stop_loss_price"))
+    tp1_price = clean_float(decision_inner.get("take_profit_price"))
+    tp2_price = clean_float(decision_inner.get("take_profit_price_2"))
 
     rr_info = compute_risk_reward(entry_price, tp1_price, stop_loss_price, order_direction)
     tp2_rr_info = compute_risk_reward(entry_price, tp2_price, stop_loss_price, order_direction)
     win_rate_int = _clean_score_100(decision_inner.get("estimated_win_rate"))
     win_rate_text = format_estimated_win_rate(decision_inner)
 
-    risk_val = _clean_float(rr_info["risk"]) if rr_info else None
-    reward_val = _clean_float(rr_info["reward"]) if rr_info else None
+    risk_val = clean_float(rr_info["risk"]) if rr_info else None
+    reward_val = clean_float(rr_info["reward"]) if rr_info else None
     rr_ratio = round(float(rr_info["ratio"]), 3) if rr_info else None
     rr_text = str(rr_info["ratio_text"]) if rr_info else None
     tp2_rr_ratio = round(float(tp2_rr_info["ratio"]), 3) if tp2_rr_info else None
@@ -665,8 +676,8 @@ def project_analysis_record(
                 else None
             ),
             "risk_assessment": str(decision_inner.get("risk_assessment") or "").strip(),
-            "next_cycle_prediction": _sanitize_json(decision_inner.get("next_cycle_prediction")),
-            "next_bar_prediction": _sanitize_json(decision_inner.get("next_bar_prediction")),
+            "next_cycle_prediction": sanitize_json_value(decision_inner.get("next_cycle_prediction")),
+            "next_bar_prediction": sanitize_json_value(decision_inner.get("next_bar_prediction")),
             "chart_overlay_active": continuity_active,
             "confidence_suppressed": confidence_suppressed,
             "long_only_suppressed": long_only_suppressed,
@@ -760,7 +771,7 @@ def project_analysis_record(
     meta = getattr(record, "meta", None)
     record_id = getattr(record, "record_id", None)
 
-    return _sanitize_json(
+    return sanitize_json_value(
         {
             "mode": "two_stage",
             "record_id": str(record_id) if record_id else None,
@@ -803,9 +814,9 @@ def project_fast_scan_result(
     cycle_label = format_cycle_with_direction(cycle_pos, direction)
     trend_label = format_trend_label(direction, cycle_pos)
 
-    entry_price = _clean_float(fast_result.entry_hint)
-    stop_loss_price = _clean_float(fast_result.stop_hint)
-    tp1_price = _clean_float(fast_result.tp1_hint)
+    entry_price = clean_float(fast_result.entry_hint)
+    stop_loss_price = clean_float(fast_result.stop_hint)
+    tp1_price = clean_float(fast_result.tp1_hint)
     order_dir = fast_result.order_direction
 
     has_three_prices = (
@@ -830,8 +841,8 @@ def project_fast_scan_result(
         badge = "快扫建议: 跳过"
 
     rr_info = compute_risk_reward(entry_price, tp1_price, stop_loss_price, order_dir)
-    risk_val = _clean_float(rr_info["risk"]) if rr_info else None
-    reward_val = _clean_float(rr_info["reward"]) if rr_info else None
+    risk_val = clean_float(rr_info["risk"]) if rr_info else None
+    reward_val = clean_float(rr_info["reward"]) if rr_info else None
     rr_ratio = round(float(rr_info["ratio"]), 3) if rr_info else None
     rr_text = str(rr_info["ratio_text"]) if rr_info else None
 
@@ -952,7 +963,7 @@ def project_fast_scan_result(
     ]
 
     bar_count = len(getattr(frame, "bars", ()) or ())
-    return _sanitize_json(
+    return sanitize_json_value(
         {
             "mode": "fast",
             "record_id": None,

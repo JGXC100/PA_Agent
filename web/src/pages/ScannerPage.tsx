@@ -50,6 +50,7 @@ import {
   type ScannerJobHeader,
   type ScannerLiveProgress,
   type ScannerSortField,
+  type ScannerStage,
   type SortDirection,
 } from '../api/scanner';
 import type { WebSourceKind } from '../api/types';
@@ -146,6 +147,26 @@ function writeStoredJobId(jobId: string): void {
   } catch {
     // Ignore sessionStorage restrictions
   }
+}
+
+const MAX_SSE_RETRIES = 4;
+const SSE_RETRY_BASE_MS = 800;
+const FALLBACK_POLL_INTERVAL_MS = 3000;
+
+const VALID_SCANNER_STAGES = new Set<ScannerStage>([
+  'queued',
+  'fetch',
+  'prefilter',
+  'fast',
+  'deep',
+  'completed',
+  'cancelled',
+  'failed',
+]);
+
+function normalizeScannerStage(raw: unknown, fallback: ScannerStage = 'fetch'): ScannerStage {
+  const s = String(raw ?? '').trim() as ScannerStage;
+  return VALID_SCANNER_STAGES.has(s) ? s : fallback;
 }
 
 function isRunningStatus(status: JobStatus | undefined): boolean {
@@ -438,150 +459,245 @@ export function ScannerPage() {
 
     const ctrl = new AbortController();
     let active = true;
-    setStreamConnected(true);
+    let sawTerminal = false;
+    let retryAttempt = 0;
+    let reconnectTimer: number | null = null;
+    let fallbackPollTimer: number | null = null;
 
-    void subscribeScannerStream(selectedJobId, {
-      afterId: lastEventIdRef.current,
-      signal: ctrl.signal,
-      onEvent: (frame) => {
-        if (!active) return;
-        if (frame.id > lastEventIdRef.current) {
-          lastEventIdRef.current = frame.id;
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (fallbackPollTimer !== null) {
+        window.clearInterval(fallbackPollTimer);
+        fallbackPollTimer = null;
+      }
+    };
+
+    const startFallbackPolling = () => {
+      if (!active || ctrl.signal.aborted || sawTerminal || fallbackPollTimer !== null) return;
+      fallbackPollTimer = window.setInterval(() => {
+        if (!active || ctrl.signal.aborted || sawTerminal) {
+          clearTimers();
+          return;
         }
-        const data = frame.data;
-
-        if (frame.event === 'progress') {
-          const p: ScannerLiveProgress = {
-            stage: String(data.stage ?? 'fetch'),
-            done: Number(data.done ?? 0),
-            total: Number(data.total ?? 0),
-            current_symbol: String(data.current_symbol ?? ''),
-            cost_cny: Number(data.cost_cny ?? 0),
-            actionable_count: Number(data.actionable_count ?? 0),
-            total_tokens: Number(data.total_tokens ?? 0),
-            prompt_tokens: Number(data.prompt_tokens ?? 0),
-            cached_prompt_tokens: Number(data.cached_prompt_tokens ?? 0),
-            completion_tokens: Number(data.completion_tokens ?? 0),
-            total_symbols: Number(data.total_symbols ?? 0),
-            fetched_count: Number(data.fetched_count ?? 0),
-            fetch_error_count: Number(data.fetch_error_count ?? 0),
-            prefilter_passed: Number(data.prefilter_passed ?? 0),
-            fast_scanned: Number(data.fast_scanned ?? 0),
-            fast_from_cache: Number(data.fast_from_cache ?? 0),
-            deep_analyzed: Number(data.deep_analyzed ?? 0),
-            deep_from_cache: Number(data.deep_from_cache ?? 0),
-          };
-          setLiveProgress(p);
-          setActiveDetail((prev) => {
-            if (!prev || prev.job_id !== selectedJobId) return prev;
-            return {
-              ...prev,
-              status: 'running',
-              progress: p,
-              summary: {
-                ...prev.summary,
-                total_symbols: p.total_symbols ?? prev.summary.total_symbols,
-                fetched_count: p.fetched_count ?? prev.summary.fetched_count,
-                fetch_error_count: p.fetch_error_count ?? prev.summary.fetch_error_count,
-                prefilter_passed: p.prefilter_passed ?? prev.summary.prefilter_passed,
-                fast_scanned: p.fast_scanned ?? prev.summary.fast_scanned,
-                fast_from_cache: p.fast_from_cache ?? prev.summary.fast_from_cache,
-                deep_analyzed: p.deep_analyzed ?? prev.summary.deep_analyzed,
-                deep_from_cache: p.deep_from_cache ?? prev.summary.deep_from_cache,
-                deep_actionable_orders: p.actionable_count,
-                total_prompt_tokens: p.prompt_tokens ?? prev.summary.total_prompt_tokens,
-                total_cached_prompt_tokens:
-                  p.cached_prompt_tokens ?? prev.summary.total_cached_prompt_tokens,
-                total_completion_tokens:
-                  p.completion_tokens ?? prev.summary.total_completion_tokens,
-                total_tokens: p.total_tokens,
-                total_cost_cny: p.cost_cny,
-              },
-            };
+        void getScannerJob(selectedJobId, { limit: 1, offset: 0 }, ctrl.signal)
+          .then((snap) => {
+            if (!active || ctrl.signal.aborted) return;
+            if (!isRunningStatus(snap.status)) {
+              sawTerminal = true;
+              clearTimers();
+              setStreamConnected(false);
+              void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
+              void fetchJobListRef.current?.();
+            } else {
+              void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
+            }
+          })
+          .catch(() => {
+            // Keep polling on transient snapshot error until terminal or unmount
           });
-        } else if (frame.event === 'item_completed') {
-          const sym = String(data.symbol ?? '');
-          const stage = String(data.stage ?? '');
-          const name = String(data.name ?? '');
-          const fromCache = Boolean(data.from_cache);
-          const fetchError = String(data.fetch_error ?? '');
-          const fastObj = (data.fast as Record<string, unknown> | undefined) ?? undefined;
-          const deepObj = (data.deep as Record<string, unknown> | undefined) ?? undefined;
-          const preObj = (data.prefilter as Record<string, unknown> | undefined) ?? undefined;
+      }, FALLBACK_POLL_INTERVAL_MS);
+    };
 
-          let note = '';
-          let isError = false;
-          if (fetchError) {
-            note = `拉取失败: ${fetchError}`;
-            isError = true;
-          } else if (deepObj) {
-            const errStr = String(deepObj.error ?? '');
-            if (errStr) {
-              note = `精析异常: ${errStr}`;
-              isError = true;
-            } else {
-              note = `精析 ${String(deepObj.order_type ?? '不下单')} ${String(
-                deepObj.order_direction ?? '',
-              )}`;
-            }
-          } else if (fastObj) {
-            const errStr = String(fastObj.error ?? '');
-            if (errStr) {
-              note = `快扫异常: ${errStr}`;
-              isError = true;
-            } else {
-              note = `快扫 ${String(fastObj.action ?? '')} (${String(fastObj.score ?? 0)}分)`;
-            }
-          } else if (preObj) {
-            note = preObj.passed
-              ? `预筛通过 (${String(preObj.score ?? 0)}分)`
-              : `预筛淘汰 (${String(preObj.reject_reason ?? '')})`;
-          }
-
-          setRecentActivity((prev) => [
-            {
-              id: frame.id || Date.now(),
-              stage,
-              symbol: sym,
-              name,
-              note,
-              fromCache,
-              isError,
-            },
-            ...prev.slice(0, 11),
-          ]);
-
-          const now = Date.now();
-          if (now - lastLiveRefreshRef.current > 1200) {
-            lastLiveRefreshRef.current = now;
+    const scheduleReconnectOrFallback = () => {
+      if (!active || ctrl.signal.aborted || sawTerminal) return;
+      setStreamConnected(false);
+      void getScannerJob(selectedJobId, { limit: 1, offset: 0 }, ctrl.signal)
+        .then((snap) => {
+          if (!active || ctrl.signal.aborted || sawTerminal) return;
+          if (!isRunningStatus(snap.status)) {
+            sawTerminal = true;
+            clearTimers();
             void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
+            void fetchJobListRef.current?.();
+            return;
           }
-        } else if (
-          frame.event === 'completed' ||
-          frame.event === 'cancelled' ||
-          frame.event === 'failed'
-        ) {
+          if (retryAttempt < MAX_SSE_RETRIES) {
+            const delayMs = SSE_RETRY_BASE_MS * 2 ** retryAttempt;
+            retryAttempt += 1;
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              if (active && !ctrl.signal.aborted && !sawTerminal) {
+                connect();
+              }
+            }, delayMs);
+          } else {
+            startFallbackPolling();
+          }
+        })
+        .catch(() => {
+          if (!active || ctrl.signal.aborted || sawTerminal) return;
+          if (retryAttempt < MAX_SSE_RETRIES) {
+            const delayMs = SSE_RETRY_BASE_MS * 2 ** retryAttempt;
+            retryAttempt += 1;
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              if (active && !ctrl.signal.aborted && !sawTerminal) {
+                connect();
+              }
+            }, delayMs);
+          } else {
+            startFallbackPolling();
+          }
+        });
+    };
+
+    const connect = () => {
+      if (!active || ctrl.signal.aborted || sawTerminal) return;
+      setStreamConnected(true);
+
+      void subscribeScannerStream(selectedJobId, {
+        afterId: lastEventIdRef.current,
+        signal: ctrl.signal,
+        onEvent: (frame) => {
+          if (!active) return;
+          if (frame.id > lastEventIdRef.current) {
+            lastEventIdRef.current = frame.id;
+          }
+          retryAttempt = 0;
+          setStreamConnected(true);
+          const data = frame.data;
+
+          if (frame.event === 'progress') {
+            const p: ScannerLiveProgress = {
+              stage: normalizeScannerStage(data.stage, 'fetch'),
+              done: Number(data.done ?? 0),
+              total: Number(data.total ?? 0),
+              current_symbol: String(data.current_symbol ?? ''),
+              cost_cny: Number(data.cost_cny ?? 0),
+              actionable_count: Number(data.actionable_count ?? 0),
+              total_tokens: Number(data.total_tokens ?? 0),
+              prompt_tokens: Number(data.prompt_tokens ?? 0),
+              cached_prompt_tokens: Number(data.cached_prompt_tokens ?? 0),
+              completion_tokens: Number(data.completion_tokens ?? 0),
+              total_symbols: Number(data.total_symbols ?? 0),
+              fetched_count: Number(data.fetched_count ?? 0),
+              fetch_error_count: Number(data.fetch_error_count ?? 0),
+              prefilter_passed: Number(data.prefilter_passed ?? 0),
+              fast_scanned: Number(data.fast_scanned ?? 0),
+              fast_from_cache: Number(data.fast_from_cache ?? 0),
+              deep_analyzed: Number(data.deep_analyzed ?? 0),
+              deep_from_cache: Number(data.deep_from_cache ?? 0),
+            };
+            setLiveProgress(p);
+            setActiveDetail((prev) => {
+              if (!prev || prev.job_id !== selectedJobId) return prev;
+              return {
+                ...prev,
+                status: 'running',
+                progress: p,
+                summary: {
+                  ...prev.summary,
+                  total_symbols: p.total_symbols ?? prev.summary.total_symbols,
+                  fetched_count: p.fetched_count ?? prev.summary.fetched_count,
+                  fetch_error_count: p.fetch_error_count ?? prev.summary.fetch_error_count,
+                  prefilter_passed: p.prefilter_passed ?? prev.summary.prefilter_passed,
+                  fast_scanned: p.fast_scanned ?? prev.summary.fast_scanned,
+                  fast_from_cache: p.fast_from_cache ?? prev.summary.fast_from_cache,
+                  deep_analyzed: p.deep_analyzed ?? prev.summary.deep_analyzed,
+                  deep_from_cache: p.deep_from_cache ?? prev.summary.deep_from_cache,
+                  deep_actionable_orders: p.actionable_count,
+                  total_prompt_tokens: p.prompt_tokens ?? prev.summary.total_prompt_tokens,
+                  total_cached_prompt_tokens:
+                    p.cached_prompt_tokens ?? prev.summary.total_cached_prompt_tokens,
+                  total_completion_tokens:
+                    p.completion_tokens ?? prev.summary.total_completion_tokens,
+                  total_tokens: p.total_tokens,
+                  total_cost_cny: p.cost_cny,
+                },
+              };
+            });
+          } else if (frame.event === 'item_completed') {
+            const sym = String(data.symbol ?? '');
+            const stage = String(data.stage ?? '');
+            const name = String(data.name ?? '');
+            const fromCache = Boolean(data.from_cache);
+            const fetchError = String(data.fetch_error ?? '');
+            const fastObj = (data.fast as Record<string, unknown> | undefined) ?? undefined;
+            const deepObj = (data.deep as Record<string, unknown> | undefined) ?? undefined;
+            const preObj = (data.prefilter as Record<string, unknown> | undefined) ?? undefined;
+
+            let note = '';
+            let isError = false;
+            if (fetchError) {
+              note = `拉取失败: ${fetchError}`;
+              isError = true;
+            } else if (deepObj) {
+              const errStr = String(deepObj.error ?? '');
+              if (errStr) {
+                note = `精析异常: ${errStr}`;
+                isError = true;
+              } else {
+                note = `精析 ${String(deepObj.order_type ?? '不下单')} ${String(
+                  deepObj.order_direction ?? '',
+                )}`;
+              }
+            } else if (fastObj) {
+              const errStr = String(fastObj.error ?? '');
+              if (errStr) {
+                note = `快扫异常: ${errStr}`;
+                isError = true;
+              } else {
+                note = `快扫 ${String(fastObj.action ?? '')} (${String(fastObj.score ?? 0)}分)`;
+              }
+            } else if (preObj) {
+              note = preObj.passed
+                ? `预筛通过 (${String(preObj.score ?? 0)}分)`
+                : `预筛淘汰 (${String(preObj.reject_reason ?? '')})`;
+            }
+
+            setRecentActivity((prev) => [
+              {
+                id: frame.id || Date.now(),
+                stage,
+                symbol: sym,
+                name,
+                note,
+                fromCache,
+                isError,
+              },
+              ...prev.slice(0, 11),
+            ]);
+
+            const now = Date.now();
+            if (now - lastLiveRefreshRef.current > 1200) {
+              lastLiveRefreshRef.current = now;
+              void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
+            }
+          } else if (
+            frame.event === 'completed' ||
+            frame.event === 'cancelled' ||
+            frame.event === 'failed'
+          ) {
+            sawTerminal = true;
+            clearTimers();
+            setStreamConnected(false);
+            void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
+            void fetchJobListRef.current?.();
+          }
+        },
+        onDone: () => {
+          if (!active || ctrl.signal.aborted || sawTerminal) return;
+          scheduleReconnectOrFallback();
+        },
+        onError: () => {
+          if (!active || ctrl.signal.aborted || sawTerminal) return;
+          scheduleReconnectOrFallback();
+        },
+      }).catch(() => {
+        if (active && !ctrl.signal.aborted && !sawTerminal) {
           setStreamConnected(false);
-          void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
-          void fetchJobListRef.current?.();
         }
-      },
-      onDone: () => {
-        if (!active) return;
-        setStreamConnected(false);
-        void fetchJobDetailRef.current?.(selectedJobId, undefined, true);
-        void fetchJobListRef.current?.();
-      },
-      onError: () => {
-        if (!active) return;
-        setStreamConnected(false);
-      },
-    }).catch(() => {
-      if (active) setStreamConnected(false);
-    });
+      });
+    };
+
+    connect();
 
     return () => {
       active = false;
+      clearTimers();
       ctrl.abort();
     };
   }, [shouldStream, selectedJobId]);

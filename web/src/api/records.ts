@@ -1,6 +1,14 @@
-import type { JobStatus, ProjectedAnalysisResult } from './analysis';
+import type { ProjectedAnalysisResult } from './analysis';
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
-import type { MarketKlineBar, MarketProgramFeatures, WebSourceKind } from './types';
+import type {
+  DecisionStance,
+  JobStatus,
+  MarketKlineBar,
+  MarketProgramFeatures,
+  WebSourceKind,
+} from './types';
+
+export type { DecisionStance, JobStatus };
 
 export interface FollowupTurnItem {
   turn: number;
@@ -54,7 +62,7 @@ export interface RecordDetailResponse {
   timestamp_local_iso: string;
   timestamp_ms: number;
   bar_count: number;
-  decision_stance: string;
+  decision_stance: DecisionStance;
   suggested_source: WebSourceKind;
   is_partial: boolean;
   partial_reason: string | null;

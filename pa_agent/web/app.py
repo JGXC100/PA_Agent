@@ -15,18 +15,24 @@ from fastapi.staticfiles import StaticFiles
 
 from pa_agent import __version__
 from pa_agent.config.paths import RECORDS_PENDING_DIR, SETTINGS_JSON_PATH, WEB_DIST_DIR
-from pa_agent.config.settings import load_settings
+from pa_agent.config.settings import collect_settings_secrets, load_settings
 from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
+from pa_agent.util.logging import configure_logging, update_api_key, update_masked_secrets
 from pa_agent.web.auth import (
     AdaptiveAuthMiddleware,
     AuthConfig,
     AuthService,
     resolve_auth_config,
 )
-from pa_agent.web.errors import error_response, register_exception_handlers
+from pa_agent.web.errors import (
+    collect_app_secrets,
+    error_response,
+    register_exception_handlers,
+)
 from pa_agent.web.jobs import JobManager
 from pa_agent.web.market import MarketService
 from pa_agent.web.routes import register_routes
+from pa_agent.web.routes.settings import SettingsService
 from pa_agent.web.schemas import HealthResponse
 from pa_agent.web.store import WebStore
 
@@ -93,12 +99,65 @@ def _render_missing_bundle_html(static_dir: Path) -> str:
     )
 
 
+def _seed_runtime_secrets(
+    app: FastAPI,
+    *,
+    create_if_missing: bool,
+    apply_adjust: bool,
+) -> tuple[str, ...]:
+    """Configure logging idempotently and eagerly seed active secrets into formatters & app state."""
+    auth_svc: AuthService | None = getattr(app.state, "auth_service", None)
+    web_pw = auth_svc.config.password if auth_svc is not None else ""
+    extra: list[str] = [web_pw] if web_pw else []
+
+    settings_svc = getattr(app.state, "settings_service", None)
+    settings_path: Path = (
+        settings_svc.settings_path
+        if isinstance(settings_svc, SettingsService)
+        else SETTINGS_JSON_PATH
+    )
+
+    api_key = ""
+    settings = None
+    if create_if_missing or settings_path.is_file():
+        try:
+            settings = (
+                settings_svc.load_current_settings()
+                if isinstance(settings_svc, SettingsService)
+                else load_settings(settings_path)
+            )
+            api_key = settings.provider.api_key or ""
+            if apply_adjust:
+                apply_kline_adjust_from_settings(settings)
+        except Exception as exc:
+            logger.warning("Failed to load settings while seeding runtime secrets: %s", exc)
+
+    combined = tuple(
+        dict.fromkeys(
+            s
+            for s in (*collect_settings_secrets(settings), *extra)
+            if isinstance(s, str) and s.strip()
+        )
+    )
+    app.state.seeded_secrets = combined
+
+    try:
+        configure_logging(api_key=api_key, extra_secrets=combined)
+    except OSError as exc:
+        logger.warning("Failed to configure logging handlers on startup: %s", exc)
+    update_api_key(api_key)
+    update_masked_secrets(combined)
+    return combined
+
+
 def create_app(
     *,
     auth_config: AuthConfig | None = None,
     auth_service: AuthService | None = None,
     job_manager: JobManager | None = None,
     market_service: MarketService | None = None,
+    settings_service: SettingsService | None = None,
+    settings_path: Path | None = None,
     web_store: WebStore | None = None,
     records_dir: Path | None = None,
     static_dir: Path | None = WEB_DIST_DIR,
@@ -109,15 +168,19 @@ def create_app(
     )
     resolved_job_manager = job_manager or JobManager()
     resolved_market_service = market_service or MarketService()
+    resolved_settings_service = settings_service or SettingsService(
+        settings_path=settings_path or SETTINGS_JSON_PATH,
+        extra_secrets_fn=lambda: (
+            (resolved_auth_service.config.password,)
+            if resolved_auth_service.config.password
+            else ()
+        ),
+    )
     owns_job_manager = job_manager is None
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
-            settings = load_settings(SETTINGS_JSON_PATH)
-            apply_kline_adjust_from_settings(settings)
-        except Exception as exc:
-            logger.warning("Failed to apply kline_adjust from settings on startup: %s", exc)
+        _seed_runtime_secrets(_app, create_if_missing=True, apply_adjust=True)
         try:
             rec_svc = getattr(_app.state, "records_service", None)
             if rec_svc is not None and hasattr(rec_svc, "sync_index"):
@@ -151,10 +214,20 @@ def create_app(
     app.state.auth_service = resolved_auth_service
     app.state.job_manager = resolved_job_manager
     app.state.market_service = resolved_market_service
+    app.state.settings_service = resolved_settings_service
     if web_store is not None:
         app.state.web_store = web_store
     if records_dir is not None:
         app.state.records_dir = Path(records_dir)
+
+    if owns_job_manager:
+        resolved_job_manager.set_secret_provider(lambda: collect_app_secrets(app))
+
+    _seed_runtime_secrets(
+        app,
+        create_if_missing=settings_path is not None or settings_service is not None,
+        apply_adjust=False,
+    )
 
     register_exception_handlers(app)
     app.add_middleware(AdaptiveAuthMiddleware, auth_service=resolved_auth_service)
