@@ -65,6 +65,7 @@ from pa_agent.web.presenters import (
     project_fast_scan_result,
 )
 from pa_agent.web.schemas import JobStatus, MarketKlinesResponse, WebSourceKind
+from pa_agent.web.store import WebStore
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +374,7 @@ class AnalysisService:
         *,
         job_manager: JobManager,
         market_service: MarketService,
+        store: WebStore | None = None,
         pending_dir: Path | None = None,
         prompt_dir: Path | None = None,
         experience_dir: Path | None = None,
@@ -387,6 +389,7 @@ class AnalysisService:
     ) -> None:
         self._job_manager = job_manager
         self._market_service = market_service
+        self._store = store
         self._pending_dir = pending_dir or RECORDS_PENDING_DIR
         self._prompt_dir = prompt_dir or PROMPT_DIR
         self._experience_dir = experience_dir or EXPERIENCE_DIR
@@ -797,6 +800,14 @@ class AnalysisService:
             return self._llm_client_factory(provider_settings)
         return LLMClient(provider_settings)
 
+    def _sync_records_index(self) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.sync_records_dir(self._pending_dir)
+        except Exception as exc:
+            logger.warning("Failed to refresh SQLite records index after analysis save: %s", exc)
+
     def _execute_two_stage(
         self,
         ctx: JobContext,
@@ -965,10 +976,12 @@ class AnalysisService:
             )
         except BaseException as exc:
             if ctx.is_cancelled() or type(exc).__name__ == "CancelledError":
+                self._sync_records_index()
                 self._emit_stage(ctx, "cancelled", mode="two_stage", message="用户已取消分析")
                 raise JobCancelledError("Analysis cancelled") from exc
             if isinstance(exc, Exception) and hasattr(orchestrator, "persist_program_error"):
                 orchestrator.persist_program_error(frame, exc)
+            self._sync_records_index()
             clean_msg = sanitize_error_text(str(exc), secrets=secrets)
             err_obj = {
                 "code": "analysis_runtime_error",
@@ -982,6 +995,7 @@ class AnalysisService:
             raise RuntimeError(clean_msg) from exc
 
         ctx.update_metadata(record_id=record.record_id)
+        self._sync_records_index()
 
         if stage_state["cancelled"] or ctx.is_cancelled():
             self._emit_stage(ctx, "cancelled", mode="two_stage", message="用户已取消分析")

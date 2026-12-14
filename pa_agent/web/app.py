@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from pa_agent import __version__
-from pa_agent.config.paths import SETTINGS_JSON_PATH, WEB_DIST_DIR
+from pa_agent.config.paths import RECORDS_PENDING_DIR, SETTINGS_JSON_PATH, WEB_DIST_DIR
 from pa_agent.config.settings import load_settings
 from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
 from pa_agent.web.auth import (
@@ -26,6 +26,7 @@ from pa_agent.web.jobs import JobManager
 from pa_agent.web.market import MarketService
 from pa_agent.web.routes import register_routes
 from pa_agent.web.schemas import HealthResponse
+from pa_agent.web.store import WebStore
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ def create_app(
     auth_service: AuthService | None = None,
     job_manager: JobManager | None = None,
     market_service: MarketService | None = None,
+    web_store: WebStore | None = None,
+    records_dir: Path | None = None,
     static_dir: Path | None = WEB_DIST_DIR,
 ) -> FastAPI:
     """Create and configure a Qt-free FastAPI application instance."""
@@ -63,6 +66,19 @@ def create_app(
             apply_kline_adjust_from_settings(settings)
         except Exception as exc:
             logger.warning("Failed to apply kline_adjust from settings on startup: %s", exc)
+        try:
+            rec_svc = getattr(_app.state, "records_service", None)
+            if rec_svc is not None and hasattr(rec_svc, "sync_index"):
+                rec_svc.sync_index()
+            else:
+                store = getattr(_app.state, "web_store", None)
+                if not isinstance(store, WebStore):
+                    store = WebStore()
+                    _app.state.web_store = store
+                target_dir = getattr(_app.state, "records_dir", RECORDS_PENDING_DIR)
+                store.sync_records_dir(target_dir)
+        except Exception as exc:
+            logger.warning("Failed to sync historical records index on startup: %s", exc)
         if resolved_auth_service.mode == "lan_unauthenticated":
             logger.warning(
                 "PA Agent Web started on %s WITHOUT authentication (--allow-unauthenticated-lan).",
@@ -83,6 +99,10 @@ def create_app(
     app.state.auth_service = resolved_auth_service
     app.state.job_manager = resolved_job_manager
     app.state.market_service = resolved_market_service
+    if web_store is not None:
+        app.state.web_store = web_store
+    if records_dir is not None:
+        app.state.records_dir = Path(records_dir)
 
     register_exception_handlers(app)
     app.add_middleware(AdaptiveAuthMiddleware, auth_service=resolved_auth_service)
