@@ -16,6 +16,8 @@ from pa_agent.backtest.models import (
 )
 from pa_agent.backtest.runner import (
     BacktestDecisionEngine,
+    BacktestIntentCallback,
+    BacktestProgressCallback,
     BacktestRunner,
     DecisionCacheStore,
     FastScannerEngine,
@@ -37,6 +39,8 @@ __all__ = [
     "BacktestConfig",
     "BacktestDecisionEngine",
     "BacktestEngineKind",
+    "BacktestIntentCallback",
+    "BacktestProgressCallback",
     "BacktestReport",
     "BacktestRunner",
     "CycleAttribution",

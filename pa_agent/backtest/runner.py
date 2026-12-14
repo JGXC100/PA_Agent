@@ -21,7 +21,7 @@ from pa_agent.backtest.models import (
     OrderSide,
     TradeRecord,
 )
-from pa_agent.backtest.simulator import simulate_trade_lifecycle
+from pa_agent.backtest.simulator import SimulationOutcome, simulate_trade_lifecycle
 from pa_agent.backtest.slicer import HistoricalSeries, slice_as_of
 from pa_agent.data.base import KlineFrame
 from pa_agent.records.schema import AnalysisRecord
@@ -32,6 +32,7 @@ from pa_agent.scanner.single_stage import SingleStageScanner
 from pa_agent.util.threading import CancelToken
 
 BacktestProgressCallback = Callable[[int, int, int], None]
+BacktestIntentCallback = Callable[[int, OrderIntent, SimulationOutcome | None], None]
 
 
 class BacktestDecisionEngine(Protocol):
@@ -348,6 +349,7 @@ class BacktestRunner:
         end_index: int | None = None,
         cancel_token: CancelToken | None = None,
         on_progress: BacktestProgressCallback | None = None,
+        on_intent: BacktestIntentCallback | None = None,
     ) -> BacktestReport:
         cfg = config or BacktestConfig()
         token = cancel_token or CancelToken()
@@ -413,8 +415,12 @@ class BacktestRunner:
                 on_progress(step_no, len(eval_indices), idx)
 
             if not intent.is_actionable:
+                if on_intent is not None:
+                    on_intent(idx, intent, None)
                 continue
             if cfg.long_only and intent.order_direction == "做空":
+                if on_intent is not None:
+                    on_intent(idx, intent, None)
                 continue
 
             actionable_cnt += 1
@@ -427,8 +433,7 @@ class BacktestRunner:
             )
             if outcome.expired:
                 expired_cnt += 1
-                continue
-            if outcome.filled and outcome.trade is not None:
+            elif outcome.filled and outcome.trade is not None:
                 tr = outcome.trade
                 trades.append(tr)
                 equity += tr.net_pnl
@@ -446,6 +451,9 @@ class BacktestRunner:
                 )
                 if not cfg.allow_overlapping_positions and outcome.exit_bar_index is not None:
                     locked_until_idx = outcome.exit_bar_index
+
+            if on_intent is not None:
+                on_intent(idx, intent, outcome)
 
         wins = [t for t in trades if t.net_pnl > 0.0]
         losses = [t for t in trades if t.net_pnl <= 0.0]

@@ -48,6 +48,24 @@ export interface ChartMarkerItem {
   color: string;
   text: string;
   id?: string;
+  size?: number;
+}
+
+export interface TradePathOverlay {
+  id: string;
+  entryTime: number; // Unix seconds
+  entryPrice: number;
+  exitTime: number; // Unix seconds
+  exitPrice: number;
+  profitable: boolean;
+  highlighted?: boolean;
+  color?: string;
+}
+
+export interface ChartFocusRange {
+  from: number; // Unix seconds
+  to: number; // Unix seconds
+  nonce?: number;
 }
 
 export interface KlineChartProps {
@@ -62,6 +80,8 @@ export interface KlineChartProps {
   priceLines?: PriceLineOverlay[];
   zones?: ZoneOverlay[];
   markers?: ChartMarkerItem[];
+  tradePaths?: TradePathOverlay[];
+  focusRange?: ChartFocusRange | null;
   height?: number;
   onCrosshairBarChange?: (bar: MarketKlineBar | null) => void;
 }
@@ -113,6 +133,8 @@ export function KlineChart({
   priceLines = [],
   zones = [],
   markers = [],
+  tradePaths = [],
+  focusRange = null,
   height = 480,
   onCrosshairBarChange,
 }: KlineChartProps) {
@@ -124,6 +146,7 @@ export function KlineChart({
   const emaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLineHandlesRef = useRef<IPriceLine[]>([]);
+  const tradePathSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
   const lastFitKeyRef = useRef<string>('');
   const barsByTimeRef = useRef<Map<number, MarketKlineBar>>(new Map());
   const onCrosshairRef = useRef(onCrosshairBarChange);
@@ -240,6 +263,7 @@ export function KlineChart({
       emaSeriesRef.current = null;
       markersPluginRef.current = null;
       priceLineHandlesRef.current = [];
+      tradePathSeriesRef.current = [];
     };
   }, [height]);
 
@@ -365,12 +389,83 @@ export function KlineChart({
         color: m.color,
         text: m.text,
         id: m.id,
+        ...(m.size !== undefined ? { size: m.size } : {}),
       });
     }
 
     merged.sort((a, b) => Number(a.time) - Number(b.time));
     plugin.setMarkers(merged);
   }, [bars, showLimitLabels, showBarSeqMarkers, markers, palette]);
+
+  // Sync optional dashed entry-to-exit trade path overlays (used by Backtest Lab)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    for (const series of tradePathSeriesRef.current) {
+      try {
+        chart.removeSeries(series);
+      } catch {
+        // Ignore cleanup if series was already removed
+      }
+    }
+    tradePathSeriesRef.current = [];
+
+    if (tradePaths.length === 0 || bars.length === 0) return;
+
+    const created: ISeriesApi<'Line'>[] = [];
+    for (const path of tradePaths) {
+      if (
+        !Number.isFinite(path.entryPrice) ||
+        !Number.isFinite(path.exitPrice) ||
+        path.exitTime <= path.entryTime
+      ) {
+        continue;
+      }
+      const baseColor = path.color ?? (path.profitable ? palette.upColor : palette.downColor);
+      const lineSeries = chart.addSeries(LineSeries, {
+        color: path.highlighted ? '#38bdf8' : baseColor,
+        lineWidth: path.highlighted ? 3 : 2,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+        pointMarkersVisible: true,
+        pointMarkersRadius: path.highlighted ? 4 : 3,
+      });
+      lineSeries.setData([
+        { time: path.entryTime as UTCTimestamp, value: path.entryPrice },
+        { time: path.exitTime as UTCTimestamp, value: path.exitPrice },
+      ]);
+      created.push(lineSeries);
+    }
+    tradePathSeriesRef.current = created;
+  }, [tradePaths, bars, palette]);
+
+  // Sync optional focus time range (zoom/scroll to selected trade bar window)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !focusRange || bars.length === 0) return;
+
+    const firstTime = bars[0]?.time;
+    const lastTime = bars[bars.length - 1]?.time;
+    if (firstTime === undefined || lastTime === undefined) return;
+
+    const clampedFrom = Math.max(firstTime, Math.min(focusRange.from, lastTime));
+    const clampedTo = Math.max(clampedFrom, Math.min(focusRange.to, lastTime));
+    if (clampedTo > clampedFrom) {
+      try {
+        chart.timeScale().setVisibleRange({
+          from: clampedFrom as UTCTimestamp,
+          to: clampedTo as UTCTimestamp,
+        });
+      } catch {
+        // Ignore if time scale has not yet rendered the requested window
+      }
+    } else {
+      chart.timeScale().fitContent();
+    }
+  }, [focusRange, bars]);
 
   // Sync Entry/Stop/TP price lines & Support/Resistance zones
   useEffect(() => {
