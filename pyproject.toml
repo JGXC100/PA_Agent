@@ -26,6 +26,7 @@ dependencies = [
     "curl_cffi>=0.13",
     "tushare>=1.4",
     "httpx[socks]>=0.27",
+    "websockets>=12",
 ]
 
 [project.optional-dependencies]
@@ -116,6 +117,7 @@ files = [
     "pa_agent/gui/analysis_presenter.py",
     "pa_agent/gui/post_order_followup.py",
     "pa_agent/data/eastmoney_quote.py",
+    "pa_agent/data/tradingview_ws.py",
     "pa_agent/records/schema.py",
     "pa_agent/records/trade_logger.py",
     "pa_agent/scanner",

@@ -17,7 +17,7 @@ from pa_agent.data.market_defaults import (
     resolve_tv_fetch_pair,
     tv_auto_probe_plan,
 )
-from pa_agent.data.tv_symbol_lookup import TvSymbolNotFoundError, is_tv_name_input
+from pa_agent.data.tv_symbol_lookup import TvSymbolNotFoundError
 from pa_agent.data.tradingview_errors import format_tradingview_fetch_error
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,8 @@ class TradingViewSource(DataSource):
     def __init__(self, username: str = "", password: str = "") -> None:
         self._username = username
         self._password = password
-        self._tv = None          # tvDatafeed instance
+        self._tv = None          # tvDatafeed or NativeTvDatafeed instance
+        self._interval_enum: object | None = None
         self._connected: bool = False
         self._symbol: str = ""
         self._timeframe: str = ""
@@ -105,11 +106,25 @@ class TradingViewSource(DataSource):
 
     def connect(self) -> None:
         try:
-            from tvDatafeed import TvDatafeed  # type: ignore[import]
-            if self._username and self._password:
-                self._tv = TvDatafeed(self._username, self._password)
-            else:
-                self._tv = TvDatafeed()  # anonymous
+            backend_name = "tvDatafeed"
+            try:
+                from tvDatafeed import Interval, TvDatafeed  # type: ignore[import]
+
+                self._interval_enum = Interval
+                if self._username and self._password:
+                    self._tv = TvDatafeed(self._username, self._password)
+                else:
+                    self._tv = TvDatafeed()  # anonymous
+            except ImportError:
+                from pa_agent.data.tradingview_ws import NativeTvDatafeed, NativeTvInterval
+
+                backend_name = "native-ws"
+                self._interval_enum = NativeTvInterval
+                self._tv = NativeTvDatafeed(
+                    self._username or None,
+                    self._password or None,
+                    ws_timeout=_TV_WS_TIMEOUT_S,
+                )
             # Bound tvDatafeed's hardcoded 15s WebSocket timeout so a stalled
             # connection fails faster instead of freezing the UI.
             try:
@@ -117,12 +132,15 @@ class TradingViewSource(DataSource):
             except Exception:  # noqa: BLE001
                 logger.debug("Could not override tvDatafeed ws timeout", exc_info=True)
             self._connected = True
-            logger.info("TradingViewSource connected (anonymous=%s)", not self._username)
+            logger.info(
+                "TradingViewSource connected (backend=%s, anonymous=%s)",
+                backend_name,
+                not self._username,
+            )
         except Exception as exc:
             self._connected = False
             raise DataSourceTransientError(
-                f"TradingView 连接失败：{exc}（若未安装请执行 "
-                "pip install git+https://github.com/rongardF/tvdatafeed.git）"
+                f"TradingView 连接失败：{exc}（请确认已安装 websockets 依赖且网络可访问 data.tradingview.com）"
             ) from exc
 
     def disconnect(self) -> None:
@@ -330,8 +348,17 @@ class TradingViewSource(DataSource):
         auto_probe = is_tv_exchange_auto(req_exchange)
         probe_plan = tv_auto_probe_plan(user_symbol) if auto_probe else []
         try:
-            from tvDatafeed import Interval  # type: ignore[import]
-            interval = getattr(Interval, _TF_MAP[self._timeframe])
+            interval_enum = self._interval_enum
+            if interval_enum is None:
+                try:
+                    from tvDatafeed import Interval as _TvInterval  # type: ignore[import]
+
+                    interval_enum = _TvInterval
+                except ImportError:
+                    from pa_agent.data.tradingview_ws import NativeTvInterval
+
+                    interval_enum = NativeTvInterval
+            interval = getattr(interval_enum, _TF_MAP[self._timeframe])
             if auto_probe and probe_plan:
                 df, exchange = self._fetch_tv_auto_probe(
                     symbol=user_symbol,
