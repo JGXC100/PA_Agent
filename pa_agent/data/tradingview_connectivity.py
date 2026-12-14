@@ -16,7 +16,13 @@ def _probe_once(*, timeout_s: float) -> tuple[bool, str | None, bool]:
     """Single probe. Returns (ok, failure_detail, retryable)."""
 
     def _probe() -> None:
-        from tvDatafeed import Interval, TvDatafeed  # type: ignore[import]
+        try:
+            from tvDatafeed import Interval, TvDatafeed  # type: ignore[import]
+        except ImportError:
+            from pa_agent.data.tradingview_ws import (
+                NativeTvDatafeed as TvDatafeed,
+                NativeTvInterval as Interval,
+            )
 
         tv = TvDatafeed()
         df = tv.get_hist(

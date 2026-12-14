@@ -18,6 +18,7 @@ from pa_agent.data.base import (
     KlineFrame,
 )
 from pa_agent.data.factory import create_data_source, data_source_label, default_symbol_for_kind
+from pa_agent.data.market_defaults import TV_CRYPTO_EXCHANGES
 from pa_agent.data.snapshot import INDICATOR_WARMUP_BARS, build_analysis_frame
 from pa_agent.data.tradingview import TV_EXCHANGE_PRESETS
 from pa_agent.data.tv_symbol_lookup import lookup_tv_symbol_by_name
@@ -187,7 +188,12 @@ class MarketService:
                 timeframes=list(TRADINGVIEW_TIMEFRAMES),
                 enabled_v1=True,
                 supports_exchange=True,
-                exchanges=[ex for ex in TV_EXCHANGE_PRESETS if ex],
+                exchanges=list(
+                    dict.fromkeys(
+                        [ex for ex in TV_CRYPTO_EXCHANGES if ex]
+                        + [ex for ex in TV_EXCHANGE_PRESETS if ex]
+                    )
+                ),
                 description="TradingView 全球市场 (黄金、加密货币、美股、港股、外汇)",
             ),
         ]
