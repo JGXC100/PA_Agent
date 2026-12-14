@@ -4,6 +4,7 @@ All runtime directories are rooted at PROJECT_ROOT.
 Import this module everywhere instead of hard-coding paths.
 """
 from __future__ import annotations
+
 from pathlib import Path
 
 # ── Root ──────────────────────────────────────────────────────────────────────
@@ -25,5 +26,10 @@ LOGS_DIR: Path = PROJECT_ROOT / "logs"
 # ── Individual file paths ─────────────────────────────────────────────────────
 FEISHU_JSON_LEGACY_PATH: Path = CONFIG_DIR / "feishu.json"
 SETTINGS_JSON_PATH: Path = CONFIG_DIR / "settings.json"
+WEB_SECRET_PATH: Path = CONFIG_DIR / ".web_secret"
 LOG_FILE_PATH: Path = LOGS_DIR / "pa_agent.log"
 CRASH_LOG_PATH: Path = LOGS_DIR / "crash.log"
+WEB_INDEX_DB_PATH: Path = LOGS_DIR / "web_index.db"
+SCANNER_LOGS_DIR: Path = LOGS_DIR / "scanner"
+BACKTEST_LOGS_DIR: Path = LOGS_DIR / "backtest"
+WEB_DIST_DIR: Path = PROJECT_ROOT / "web" / "dist"
