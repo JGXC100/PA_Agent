@@ -1,0 +1,52 @@
+# =============================================================================
+# PA Agent Web Platform — Single-User Self-Hosted VPS Deployment
+#
+# Quick start:
+#   1. Set a strong login password in .env (or export in shell):
+#        export PA_WEB_PASSWORD="your-strong-password"
+#   2. Build and launch:
+#        docker compose up -d --build
+#   3. Open http://<your-vps-ip>:8000 (or put behind Caddy / Nginx HTTPS proxy)
+#
+# Environment variables:
+#   PA_WEB_PASSWORD         Required when binding 0.0.0.0 (enforces HttpOnly cookie login)
+#   PA_WEB_SESSION_SECRET   Optional HMAC signing secret (auto-generated in config/.web_secret if empty)
+#   PA_WEB_PORT             Optional host TCP port mapping (default: 8000)
+#   TZ                      Container timezone for local timestamps (default: Asia/Shanghai)
+#   PUSHPLUS_TOKEN          Optional PushPlus notification token override
+# =============================================================================
+
+services:
+  pa-agent-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pa-agent-web:latest
+    container_name: pa-agent-web
+    restart: unless-stopped
+    ports:
+      - "${PA_WEB_PORT:-8000}:8000"
+    environment:
+      PA_WEB_PASSWORD: "${PA_WEB_PASSWORD:-}"
+      PA_WEB_SESSION_SECRET: "${PA_WEB_SESSION_SECRET:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # Optional: uncomment to pass PushPlus token via env instead of UI settings
+      # PUSHPLUS_TOKEN: "${PUSHPLUS_TOKEN:-}"
+    volumes:
+      - ./config:/app/config
+      - ./records:/app/records
+      - ./experience:/app/experience
+      - ./logs:/app/logs
+      - ./trade_records:/app/trade_records
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -25,6 +25,12 @@ DEEPENED_PACKAGES: tuple[str, ...] = (
     "pa_agent.ai.adjudicator",
     "pa_agent.ai.provider",
     "pa_agent.orchestrator",
+    "pa_agent.web",
+)
+
+FORBIDDEN_WEB_QT_PACKAGES: tuple[str, ...] = (
+    "PyQt6",
+    "pyqtgraph",
 )
 
 FORBIDDEN_ADJUDICATOR_PROVIDER_PACKAGES: tuple[str, ...] = (
@@ -625,3 +631,169 @@ def test_eastmoney_ashare_data_layer_is_acyclic_and_uses_public_seams() -> None:
             _dfs(mod, [mod])
 
     assert not cycles, "Import cycle(s) in Eastmoney/A-share data subgraph:\n" + "\n".join(cycles)
+
+
+def _find_web_qt_import_violations(source: str, rel_path: str) -> list[str]:
+    """Inspect a Python module under pa_agent/web for forbidden PyQt6/pyqtgraph imports."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if any(_is_inside_package(alias.name, pkg) for pkg in FORBIDDEN_WEB_QT_PACKAGES):
+                    violations.append(f"{rel_path}:{node.lineno} imports {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if any(_is_inside_package(mod, pkg) for pkg in FORBIDDEN_WEB_QT_PACKAGES):
+                violations.append(f"{rel_path}:{node.lineno} imports from {mod}")
+            for alias in node.names:
+                qualified = f"{mod}.{alias.name}" if mod else alias.name
+                if any(_is_inside_package(qualified, pkg) for pkg in FORBIDDEN_WEB_QT_PACKAGES):
+                    violations.append(
+                        f"{rel_path}:{node.lineno} imports {alias.name} from {mod or '.'}"
+                    )
+    return violations
+
+
+def test_web_package_has_no_direct_qt_imports_in_ast() -> None:
+    """AST guardrail: pa_agent/web must never directly import PyQt6 or pyqtgraph."""
+    web_dir = PA_AGENT_DIR / "web"
+    assert web_dir.is_dir(), "Expected pa_agent/web package directory to exist"
+    py_files = _iter_python_files(web_dir)
+    assert py_files, "Expected Python modules under pa_agent/web"
+
+    violations: list[str] = []
+    for py_file in py_files:
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+        source = py_file.read_text(encoding="utf-8-sig")
+        violations.extend(_find_web_qt_import_violations(source, rel_path))
+
+    assert not violations, "Direct Qt imports detected in pa_agent/web:\n" + "\n".join(violations)
+
+    for forbidden in (
+        "import PyQt6\n",
+        "from PyQt6.QtCore import QObject\n",
+        "import pyqtgraph as pg\n",
+        "from pyqtgraph import PlotWidget\n",
+    ):
+        assert _find_web_qt_import_violations(forbidden, "pa_agent/web/synthetic.py"), (
+            f"Guardrail missed forbidden Qt import: {forbidden!r}"
+        )
+
+
+def test_web_backend_and_qt_free_submodules_import_without_pyqt6_installed() -> None:
+    """Subprocess import-blocker proves zero transitive PyQt6/pyqtgraph imports across all of pa_agent/web."""
+    import subprocess
+    import sys
+
+    web_modules = sorted(
+        _module_name_for_path(py_file)
+        for py_file in _iter_python_files(PA_AGENT_DIR / "web")
+    )
+    assert len(web_modules) >= 15, f"Expected full pa_agent/web module tree, got {web_modules}"
+
+    probe = f"""
+import importlib
+import sys
+
+class _BlockQtFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".", 1)[0]
+        if top in {{"PyQt6", "pyqtgraph"}}:
+            raise ModuleNotFoundError(f"Blocked Qt dependency in headless web test: {{fullname}}")
+        return None
+
+sys.meta_path.insert(0, _BlockQtFinder())
+
+import pa_agent.util.threading
+import pa_agent.util.mask_secret
+import pa_agent.util.logging
+import pa_agent.security
+import pa_agent.notify.feishu_notifier
+import pa_agent.notify.pushplus_notifier
+import pa_agent.gui.analysis_presenter
+import pa_agent.demo.record_loader
+import pa_agent.orchestrator.free_chat
+
+web_modules = {web_modules!r}
+for mod_name in web_modules:
+    importlib.import_module(mod_name)
+
+from pa_agent.web import create_app
+app = create_app(static_dir=None)
+assert app is not None
+
+loaded_qt = [
+    name for name in sys.modules
+    if name == "PyQt6" or name.startswith("PyQt6.") or name == "pyqtgraph" or name.startswith("pyqtgraph.")
+]
+assert not loaded_qt, f"Qt modules leaked into sys.modules: {{loaded_qt}}"
+print(f"QT_FREE_OK:{{len(web_modules)}}")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Qt-free import probe failed (rc={proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert f"QT_FREE_OK:{len(web_modules)}" in proc.stdout
+
+
+def test_pyproject_decouples_desktop_qt_from_core_and_exposes_web_extra() -> None:
+    """pyproject.toml moves PyQt6/pyqtgraph to desktop extra and defines web extra + CLI."""
+    import tomllib
+
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    project = data["project"]
+    core_deps: list[str] = project["dependencies"]
+    extras: dict[str, list[str]] = project["optional-dependencies"]
+    scripts: dict[str, str] = project["scripts"]
+
+    def _pkg_names(reqs: list[str]) -> set[str]:
+        names: set[str] = set()
+        for req in reqs:
+            token = req.split(";", 1)[0].strip()
+            for sep in ("[", ">=", "<=", "==", "~=", "!=", ">", "<"):
+                token = token.split(sep, 1)[0]
+            names.add(token.strip().lower())
+        return names
+
+    core_names = _pkg_names(core_deps)
+    assert "pyqt6" not in core_names, f"PyQt6 must not be a core dependency: {core_deps}"
+    assert "pyqtgraph" not in core_names, f"pyqtgraph must not be a core dependency: {core_deps}"
+
+    desktop_names = _pkg_names(extras.get("desktop", []))
+    assert {"pyqt6", "pyqtgraph"}.issubset(desktop_names), f"desktop extra incomplete: {extras.get('desktop')}"
+
+    web_names = _pkg_names(extras.get("web", []))
+    assert {"fastapi", "uvicorn"}.issubset(web_names), f"web extra incomplete: {extras.get('web')}"
+    assert "pyqt6" not in web_names and "pyqtgraph" not in web_names
+
+    assert scripts.get("pa-agent-web") == "pa_agent.web.__main__:main"
+    assert "pa_agent/web" in data["tool"]["mypy"]["files"]
+
+
+def test_lazy_package_inits_preserve_public_exports_and_dir() -> None:
+    """Lazy __getattr__ in util/gui/demo keeps desktop exports & dir() 100% compatible."""
+    import pa_agent.demo as demo_pkg
+    import pa_agent.gui as gui_pkg
+    import pa_agent.util as util_pkg
+
+    for name in util_pkg.__all__:
+        assert name in dir(util_pkg)
+    assert util_pkg.CancelToken is not None
+    assert util_pkg.EventBus is not None
+
+    for name in gui_pkg.__all__:
+        assert name in dir(gui_pkg)
+    assert gui_pkg.MainWindow is not None
+    assert gui_pkg.ChartWidget is not None
+
+    for name in demo_pkg.__all__:
+        assert name in dir(demo_pkg)
+    assert demo_pkg.DemoReplayer is not None

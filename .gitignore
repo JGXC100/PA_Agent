@@ -25,6 +25,7 @@ config/settings.local.json.*
 config/exception_state.json
 config/secret.key
 config/secret.key.*
+config/.web_secret
 config/tv_symbol_aliases.json
 config/feishu.json
 config/feishu.json.*
@@ -117,6 +118,11 @@ docs/changelog/
 
 # 日志应完整保存在本地，但不提交到源码仓库
 *.log
+
+# ── Web 前端构建与依赖目录（切勿提交）────────────────────────────────────────
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
 
 # ── OS ───────────────────────────────────────────────────────────────────────
 Thumbs.db

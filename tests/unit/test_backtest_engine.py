@@ -380,3 +380,111 @@ def test_backtest_runner_budget_circuit_breaker_and_cli_parser() -> None:
     assert args.engine == "fast"
     assert args.step == 5
     assert args.long_only is False
+
+
+def test_backtest_runner_on_intent_captures_filled_and_expired_on_fresh_and_cached_runs(
+    tmp_path: Path,
+) -> None:
+    """on_intent receives every evaluated OrderIntent (filled, expired, non-actionable) on fresh & cache hits."""
+    series = _make_multi_regime_series("600519", n=90)
+    cache_path = tmp_path / "signals_cache.jsonl"
+
+    class _MixedIntentEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @property
+        def name(self) -> str:
+            return "mixed_test_engine"
+
+        def evaluate(self, frame: KlineFrame, *, cancel_token: CancelToken) -> OrderIntent:
+            _ = cancel_token
+            self.calls += 1
+            k1 = frame.bars[0]
+            ts_ms = int(k1.ts_open)
+            if self.calls == 1:
+                # Actionable limit buy far below market -> will EXPIRE unfilled
+                return OrderIntent(
+                    symbol=frame.symbol,
+                    timeframe=frame.timeframe,
+                    decision_bar_ts_ms=ts_ms,
+                    order_type="限价单",
+                    order_direction="做多",
+                    entry_price=round(k1.close * 0.5, 4),
+                    stop_loss_price=round(k1.close * 0.45, 4),
+                    take_profit_price=round(k1.close * 0.65, 4),
+                    cycle_position="trading_range",
+                    trade_confidence=72,
+                    reasoning="far-limit-planned",
+                )
+            if self.calls == 2:
+                # Actionable market buy -> will FILL
+                return OrderIntent(
+                    symbol=frame.symbol,
+                    timeframe=frame.timeframe,
+                    decision_bar_ts_ms=ts_ms,
+                    order_type="市价单",
+                    order_direction="做多",
+                    entry_price=k1.close,
+                    stop_loss_price=round(k1.close * 0.90, 4),
+                    take_profit_price=round(k1.close * 1.03, 4),
+                    cycle_position="normal_channel",
+                    trade_confidence=85,
+                    reasoning="market-fill",
+                )
+            return OrderIntent(
+                symbol=frame.symbol,
+                timeframe=frame.timeframe,
+                decision_bar_ts_ms=ts_ms,
+                order_type="不下单",
+                reasoning="wait",
+            )
+
+    cfg = BacktestConfig(
+        window_bars=50,
+        warmup_bars=10,
+        step_bars=3,
+        market_rule="general",
+        long_only=True,
+        order_expiry_bars=2,
+        max_hold_bars=5,
+    )
+
+    eng1 = _MixedIntentEngine()
+    captured_fresh: list[tuple[int, OrderIntent, object]] = []
+    rep1 = BacktestRunner(cache=DecisionCacheStore(cache_path)).run(
+        series,
+        eng1,
+        cfg,
+        on_intent=lambda idx, intent, outcome: captured_fresh.append((idx, intent, outcome)),
+    )
+    assert rep1.total_evaluations == len(captured_fresh)
+    actionable_fresh = [row for row in captured_fresh if row[1].is_actionable]
+    assert len(actionable_fresh) == 2
+    assert actionable_fresh[0][2] is not None and getattr(actionable_fresh[0][2], "expired", False) is True
+    assert actionable_fresh[1][2] is not None and getattr(actionable_fresh[1][2], "filled", False) is True
+    assert all(not row[1].from_cache for row in actionable_fresh)
+
+    # Re-run from cache with forbidden engine: on_intent must STILL capture both filled & expired signals!
+    class _ForbiddenMixedEngine:
+        @property
+        def name(self) -> str:
+            return "mixed_test_engine"
+
+        def evaluate(self, frame: KlineFrame, *, cancel_token: CancelToken) -> OrderIntent:
+            raise AssertionError("Expected 100% cache hit")
+
+    captured_cached: list[tuple[int, OrderIntent, object]] = []
+    rep2 = BacktestRunner(cache=DecisionCacheStore(cache_path)).run(
+        series,
+        _ForbiddenMixedEngine(),
+        cfg,
+        on_intent=lambda idx, intent, outcome: captured_cached.append((idx, intent, outcome)),
+    )
+    assert rep2.total_evaluations == len(captured_cached) == rep1.total_evaluations
+    actionable_cached = [row for row in captured_cached if row[1].is_actionable]
+    assert len(actionable_cached) == 2
+    assert all(row[1].from_cache for row in actionable_cached)
+    assert getattr(actionable_cached[0][2], "expired", False) is True
+    assert getattr(actionable_cached[1][2], "filled", False) is True
+
