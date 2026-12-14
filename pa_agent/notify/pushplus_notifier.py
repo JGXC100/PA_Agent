@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from html import escape
 from typing import TYPE_CHECKING, Any
+
+from pa_agent.notify.types import HttpPostFn, NotifyTestResult
+from pa_agent.security.secrets import redact_secrets
 
 if TYPE_CHECKING:
     from pa_agent.config.settings import Settings
@@ -79,9 +83,9 @@ def send_pushplus_raw(
         if res.get("code") == 200:
             logger.info("PushPlus 推送成功: '%s'", title)
             return True
-        logger.error("PushPlus 返回异常: %s", res.get("msg"))
+        logger.error("PushPlus 返回异常: %s", redact_secrets(str(res.get("msg")), (push_token,)))
     except Exception as exc:
-        logger.error("发送 PushPlus 推送出错: %s", exc)
+        logger.error("发送 PushPlus 推送出错: %s", redact_secrets(str(exc), (push_token,)))
     return False
 
 
@@ -169,3 +173,78 @@ def send_order_signal(
         timeframe=timeframe,
     )
     return send_pushplus_raw(title, html_content, settings=settings)
+
+
+def send_test_message(
+    *,
+    token: str | None = None,
+    settings: Settings | None = None,
+    timeout_s: float = _REQUEST_TIMEOUT_S,
+    http_post: HttpPostFn | None = None,
+) -> NotifyTestResult:
+    """Send a live diagnostic HTML test message to PushPlus (Qt-free)."""
+    push_token = (
+        token.strip() if token is not None and token.strip() else resolve_pushplus_token(settings)
+    ).strip()
+    if not push_token:
+        return NotifyTestResult(
+            ok=False,
+            channel="pushplus",
+            latency_ms=0,
+            error_code="missing_config",
+            message="请先配置 PushPlus Token（或设置环境变量 PUSHPLUS_TOKEN）。",
+        )
+
+    payload = {
+        "token": push_token,
+        "title": "PA Agent PushPlus 推送测试",
+        "content": "<p>✅ PA Agent PushPlus 通知测试消息，配置正常！</p>",
+        "template": "html",
+    }
+
+    post_fn = http_post
+    if post_fn is None:
+        import httpx
+
+        post_fn = httpx.post
+
+    t0 = time.perf_counter()
+    try:
+        resp = post_fn(
+            _PUSHPLUS_SEND_URL,
+            json=payload,
+            timeout=timeout_s,
+        )
+        res = resp.json()
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        safe_err = redact_secrets(str(exc), (push_token,))
+        logger.warning("PushPlus 测试推送 HTTP 请求失败: %s", safe_err)
+        return NotifyTestResult(
+            ok=False,
+            channel="pushplus",
+            latency_ms=elapsed_ms,
+            error_code="request_failed",
+            message=f"HTTP 请求失败：{safe_err}",
+        )
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    if isinstance(res, dict) and res.get("code") == 200:
+        return NotifyTestResult(
+            ok=True,
+            channel="pushplus",
+            latency_ms=elapsed_ms,
+            message="PushPlus 测试消息发送成功，请在微信查收！",
+        )
+
+    code_val = res.get("code", "unknown") if isinstance(res, dict) else "unknown"
+    msg_val = res.get("msg", "") if isinstance(res, dict) else str(res)
+    safe_msg = redact_secrets(f"PushPlus 返回异常（code={code_val}）：{msg_val}", (push_token,))
+    logger.warning("PushPlus 测试推送失败: %s", safe_msg)
+    return NotifyTestResult(
+        ok=False,
+        channel="pushplus",
+        latency_ms=elapsed_ms,
+        error_code=str(code_val),
+        message=safe_msg,
+    )

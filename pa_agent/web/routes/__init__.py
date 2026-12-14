@@ -10,11 +10,13 @@ from fastapi import APIRouter, FastAPI
 from pa_agent.web.routes.auth import router as auth_router
 from pa_agent.web.routes.market import router as market_router
 from pa_agent.web.routes.scanner import router as scanner_router
+from pa_agent.web.routes.settings import router as settings_router
 
 API_ROUTERS: tuple[APIRouter, ...] = (
     auth_router,
     market_router,
     scanner_router,
+    settings_router,
 )
 
 

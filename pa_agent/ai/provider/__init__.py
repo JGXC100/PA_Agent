@@ -8,6 +8,14 @@ from pa_agent.ai.provider._client import (
     ClientFactory,
     LLMClient,
 )
+from pa_agent.ai.provider._probe import (
+    PROVIDER_PRESETS,
+    ProviderPreset,
+    ProviderProbeErrorType,
+    ProviderProbeResult,
+    list_provider_presets,
+    probe_provider_connection,
+)
 from pa_agent.ai.provider._profile import (
     ProviderId,
     ProviderProfile,
@@ -20,17 +28,23 @@ from pa_agent.ai.provider._profile import (
 )
 
 __all__ = [
+    "PROVIDER_PRESETS",
+    "AIReply",
+    "AIUsage",
+    "CancelledError",
+    "ClientFactory",
+    "LLMClient",
     "ProviderId",
-    "ThinkingProtocol",
-    "StatusLabelStyle",
+    "ProviderPreset",
+    "ProviderProbeErrorType",
+    "ProviderProbeResult",
     "ProviderProfile",
-    "resolve_provider_profile",
-    "supports_kv_prefix_chain",
+    "StatusLabelStyle",
+    "ThinkingProtocol",
     "format_assistant_turn",
     "format_provider_status_label",
-    "ClientFactory",
-    "AIUsage",
-    "AIReply",
-    "CancelledError",
-    "LLMClient",
+    "list_provider_presets",
+    "probe_provider_connection",
+    "resolve_provider_profile",
+    "supports_kv_prefix_chain",
 ]

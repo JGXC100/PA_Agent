@@ -33,6 +33,9 @@ import threading
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+from pa_agent.notify.types import HttpPostFn, NotifyTestResult
+from pa_agent.security.secrets import redact_secrets
+
 if TYPE_CHECKING:
     from pa_agent.config.settings import Settings
 
@@ -73,7 +76,7 @@ class _TokenCache:
             )
             data = resp.json()
             if data.get("code") != 0:
-                logger.warning("飞书 token 获取失败: %s", data)
+                logger.warning("飞书 token 获取失败: %s", redact_secrets(str(data), (app_secret,)))
                 return None
             self._token = data["tenant_access_token"]
             expire = int(data.get("expire", 7200))
@@ -81,7 +84,7 @@ class _TokenCache:
             logger.debug("飞书 tenant_access_token 已刷新，有效期 %ds", expire)
             return self._token
         except Exception as exc:
-            logger.warning("飞书 token 刷新异常: %s", exc)
+            logger.warning("飞书 token 刷新异常: %s", redact_secrets(str(exc), (app_secret,)))
             return None
 
 
@@ -403,5 +406,112 @@ def send_order_signal(
             )
             return False
     except Exception as exc:
-        logger.warning("飞书通知 HTTP 请求失败: %s", exc)
+        logger.warning(
+            "飞书通知 HTTP 请求失败: %s",
+            redact_secrets(str(exc), (webhook_url, secret)),
+        )
         return False
+
+
+_FEISHU_ERROR_HINTS: dict[int, str] = {
+    19021: "签名校验失败，请检查签名密钥是否正确或留空禁用签名。",
+    19024: "关键词校验失败，请检查机器人的自定义关键词设置。",
+    19022: "IP 校验失败，当前服务器 IP 不在飞书机器人白名单内。",
+}
+
+
+def send_test_message(
+    *,
+    webhook_url: str | None = None,
+    secret: str | None = None,
+    settings: Settings | None = None,
+    timeout_s: float = 10.0,
+    http_post: HttpPostFn | None = None,
+) -> NotifyTestResult:
+    """Send a live diagnostic text ping to a Feishu custom bot webhook (Qt-free)."""
+    cfg = _feishu_config_dict(settings) if (webhook_url is None or secret is None) else {}
+    resolved_url = (
+        webhook_url if webhook_url is not None else str(cfg.get("webhook_url") or "")
+    ).strip()
+    resolved_secret = (
+        secret if secret is not None else str(cfg.get("secret") or "")
+    ).strip()
+    secrets_to_mask = tuple(s for s in (resolved_url, resolved_secret) if s)
+
+    if not resolved_url or not resolved_url.startswith(("http://", "https://")):
+        return NotifyTestResult(
+            ok=False,
+            channel="feishu",
+            latency_ms=0,
+            error_code="missing_config",
+            message="请先配置有效的飞书 Webhook URL（以 http:// 或 https:// 开头）。",
+        )
+
+    payload: dict[str, Any] = {
+        "msg_type": "text",
+        "content": {"text": "✅ PA Agent 飞书通知测试消息，配置正常！"},
+    }
+    if resolved_secret:
+        ts = int(time.time())
+        payload["timestamp"] = str(ts)
+        payload["sign"] = _gen_sign(resolved_secret, ts)
+
+    post_fn = http_post
+    if post_fn is None:
+        import httpx
+
+        post_fn = httpx.post
+
+    t0 = time.perf_counter()
+    try:
+        resp = post_fn(
+            resolved_url,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=timeout_s,
+        )
+        result = resp.json()
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        safe_err = redact_secrets(str(exc), secrets_to_mask)
+        logger.warning("飞书测试推送 HTTP 请求失败: %s", safe_err)
+        return NotifyTestResult(
+            ok=False,
+            channel="feishu",
+            latency_ms=elapsed_ms,
+            error_code="request_failed",
+            message=f"HTTP 请求失败：{safe_err}",
+        )
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    if isinstance(result, dict) and (result.get("code") == 0 or result.get("StatusCode") == 0):
+        return NotifyTestResult(
+            ok=True,
+            channel="feishu",
+            latency_ms=elapsed_ms,
+            message="测试消息已成功发送到飞书群，请查收！",
+        )
+
+    code_val = (
+        result.get("code", result.get("StatusCode", "unknown"))
+        if isinstance(result, dict)
+        else "unknown"
+    )
+    msg_val = (
+        result.get("msg", result.get("StatusMessage", ""))
+        if isinstance(result, dict)
+        else str(result)
+    )
+    hint = _FEISHU_ERROR_HINTS.get(code_val, "") if isinstance(code_val, int) else ""
+    raw_msg = f"飞书返回错误（code={code_val}）：{msg_val}"
+    if hint:
+        raw_msg = f"{raw_msg} — {hint}"
+    safe_msg = redact_secrets(raw_msg, secrets_to_mask)
+    logger.warning("飞书测试推送失败: %s", safe_msg)
+    return NotifyTestResult(
+        ok=False,
+        channel="feishu",
+        latency_ms=elapsed_ms,
+        error_code=str(code_val),
+        message=safe_msg,
+    )
