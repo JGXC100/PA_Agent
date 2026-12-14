@@ -227,3 +227,59 @@ def test_job_manager_records_failure_and_cancels_queued_jobs() -> None:
             manager.shutdown(wait=True)
 
     asyncio.run(_run())
+
+
+def test_job_manager_redacts_secrets_from_chained_exception_logs_and_error() -> None:
+    import logging
+
+    class _ListHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.messages: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.messages.append(self.format(record))
+
+    secret_key = "sk-chained-secret-key-8899"
+    secret_hook = "https://open.feishu.cn/open-apis/bot/v2/hook/chained-hook-6677"
+
+    async def _run() -> None:
+        handler = _ListHandler()
+        jobs_logger = logging.getLogger("pa_agent.web.jobs")
+        jobs_logger.addHandler(handler)
+        manager = JobManager(
+            max_workers=1,
+            secret_provider=lambda: (secret_key, secret_hook),
+        )
+
+        def failing_chained(_ctx: JobContext) -> str:
+            try:
+                raise ConnectionError(f"upstream rejected {secret_key} via {secret_hook}")
+            except ConnectionError as cause:
+                raise RuntimeError(f"wrapper saw {secret_key}") from cause
+
+        try:
+            job = manager.submit("analysis", failing_chained)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                snap = manager.get_job(job.job_id)
+                if snap is not None and snap.status == "failed":
+                    break
+                await asyncio.sleep(0.01)
+
+            snap = manager.get_job(job.job_id)
+            assert snap is not None
+            assert snap.status == "failed"
+            assert snap.error is not None
+            assert secret_key not in str(snap.error.get("message", ""))
+
+            combined_logs = "\n".join(handler.messages)
+            assert "failed" in combined_logs
+            assert secret_key not in combined_logs
+            assert secret_hook not in combined_logs
+            assert "chained-hook-6677" not in combined_logs
+        finally:
+            jobs_logger.removeHandler(handler)
+            manager.shutdown(wait=True)
+
+    asyncio.run(_run())

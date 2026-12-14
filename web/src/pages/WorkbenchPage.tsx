@@ -50,6 +50,7 @@ import {
 } from '../components/decision';
 import { useAuth } from '../stores/auth';
 import { usePreferences } from '../stores/preferences';
+import { useSettings } from '../stores/settings';
 
 const QUICK_TIMEFRAMES = ['15m', '1h', '4h', '1d', '1w'] as const;
 const BAR_COUNT_OPTIONS = [60, 100, 120, 200, 300] as const;
@@ -169,15 +170,48 @@ function asUsage(value: unknown): ProjectedUsage | null {
   };
 }
 
+const VALID_STANCES = new Set<DecisionStance>([
+  'conservative',
+  'balanced',
+  'aggressive',
+  'extreme_aggressive',
+]);
+
+function clampWorkbenchBars(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 120;
+  return Math.max(10, Math.min(500, Math.round(raw)));
+}
+
+function isV1WebSource(raw: string | null | undefined): raw is 'ashare' | 'tradingview' {
+  return raw === 'ashare' || raw === 'tradingview';
+}
+
 export function WorkbenchPage() {
   const { palette } = usePreferences();
   const { status: authStatus, loading: authLoading } = useAuth();
+  const { settings } = useSettings();
   const [searchParams] = useSearchParams();
 
+  const hasExplicitSourceParam = isV1WebSource(searchParams.get('source')?.trim());
   const hasExplicitSymbolParam = Boolean(searchParams.get('symbol')?.trim());
-  const initialSourceParam = searchParams.get('source');
-  const initialSource: WebSourceKind =
-    initialSourceParam === 'tradingview' ? 'tradingview' : 'ashare';
+  const rawBarsParam = searchParams.get('bars')?.trim();
+  const parsedBarsParam = rawBarsParam ? Number.parseInt(rawBarsParam, 10) : Number.NaN;
+  const hasExplicitBarsParam = Number.isFinite(parsedBarsParam) && parsedBarsParam >= 10;
+  const rawStanceParam = searchParams.get('stance')?.trim() as DecisionStance | undefined;
+  const hasExplicitStanceParam = Boolean(rawStanceParam && VALID_STANCES.has(rawStanceParam));
+
+  const settingsDefaultSource: 'ashare' | 'tradingview' | null = isV1WebSource(
+    settings?.general.last_data_source,
+  )
+    ? settings.general.last_data_source
+    : null;
+
+  const initialSourceParam = searchParams.get('source')?.trim();
+  const initialSource: WebSourceKind = hasExplicitSourceParam
+    ? (initialSourceParam as 'ashare' | 'tradingview')
+    : !hasExplicitSymbolParam && settingsDefaultSource
+      ? settingsDefaultSource
+      : 'ashare';
   const initialSymbol =
     searchParams.get('symbol')?.trim() ||
     (initialSource === 'tradingview' ? 'XAUUSD' : '000001');
@@ -185,6 +219,12 @@ export function WorkbenchPage() {
   const initialExchange = searchParams.get('exchange')?.trim() || '';
   const initialModeParam = searchParams.get('mode');
   const initialMode: AnalysisMode = initialModeParam === 'fast' ? 'fast' : 'two_stage';
+  const initialBars = hasExplicitBarsParam
+    ? clampWorkbenchBars(parsedBarsParam)
+    : clampWorkbenchBars(settings?.general.analysis_bar_count);
+  const initialStance: DecisionStance = hasExplicitStanceParam
+    ? rawStanceParam!
+    : (settings?.general.decision_stance ?? 'balanced');
 
   const [sources, setSources] = useState<MarketSourceInfo[]>(FALLBACK_SOURCES);
   const [source, setSource] = useState<WebSourceKind>(initialSource);
@@ -192,13 +232,18 @@ export function WorkbenchPage() {
   const [symbolInput, setSymbolInput] = useState<string>(initialSymbol);
   const [exchange, setExchange] = useState<string>(initialExchange);
   const [timeframe, setTimeframe] = useState<string>(initialTf);
-  const [barsCount, setBarsCount] = useState<number>(120);
+  const [barsCount, setBarsCount] = useState<number>(initialBars);
 
   // Analysis controls state
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>(initialMode);
-  const [decisionStance, setDecisionStance] = useState<DecisionStance>('balanced');
+  const [decisionStance, setDecisionStance] = useState<DecisionStance>(initialStance);
   const [longOnly, setLongOnly] = useState<boolean>(initialSource === 'ashare');
   const [useIncremental, setUseIncremental] = useState<boolean>(true);
+
+  const userModifiedSourceRef = useRef<boolean>(false);
+  const userModifiedBarsRef = useRef<boolean>(false);
+  const userModifiedStanceRef = useRef<boolean>(false);
+  const restoredJobAppliedRef = useRef<boolean>(false);
 
   const canFetchMarket =
     !authLoading && Boolean(authStatus && (!authStatus.auth_required || authStatus.authenticated));
@@ -247,6 +292,47 @@ export function WorkbenchPage() {
     () => sources.find((s) => s.id === source) ?? sources[0] ?? FALLBACK_SOURCES[0]!,
     [sources, source],
   );
+
+  const barCountOptions = useMemo(() => {
+    const opts = new Set<number>(BAR_COUNT_OPTIONS);
+    opts.add(barsCount);
+    return Array.from(opts).sort((a, b) => a - b);
+  }, [barsCount]);
+
+  // Honor saved defaults from global settings store when not overridden by URL params or user edits
+  useEffect(() => {
+    if (!settings || restoredJobAppliedRef.current) return;
+
+    if (!hasExplicitBarsParam && !userModifiedBarsRef.current) {
+      setBarsCount(clampWorkbenchBars(settings.general.analysis_bar_count));
+    }
+    if (!hasExplicitStanceParam && !userModifiedStanceRef.current) {
+      setDecisionStance(settings.general.decision_stance);
+    }
+    if (
+      !hasExplicitSourceParam &&
+      !hasExplicitSymbolParam &&
+      !userModifiedSourceRef.current &&
+      isV1WebSource(settings.general.last_data_source)
+    ) {
+      const nextSource = settings.general.last_data_source;
+      setSource((prev) => {
+        if (prev === nextSource) return prev;
+        setLongOnly(nextSource === 'ashare');
+        const nextDefaultSym = nextSource === 'tradingview' ? 'XAUUSD' : '000001';
+        setSymbol(nextDefaultSym);
+        setSymbolInput(nextDefaultSym);
+        setExchange('');
+        return nextSource;
+      });
+    }
+  }, [
+    settings,
+    hasExplicitBarsParam,
+    hasExplicitStanceParam,
+    hasExplicitSourceParam,
+    hasExplicitSymbolParam,
+  ]);
 
   // Clean up active SSE connection on unmount
   useEffect(() => {
@@ -552,6 +638,7 @@ export function WorkbenchPage() {
     const ctrl = new AbortController();
     void getAnalysisRun(stored.jobId, ctrl.signal)
       .then((snap) => {
+        restoredJobAppliedRef.current = true;
         if (!hasExplicitSymbolParam) {
           setSource(snap.source);
           setSymbol(snap.symbol);
@@ -652,6 +739,7 @@ export function WorkbenchPage() {
   }, [activeJobId]);
 
   const handleSourceChange = (nextSource: WebSourceKind) => {
+    userModifiedSourceRef.current = true;
     setSource(nextSource);
     setLongOnly(nextSource === 'ashare');
     const meta = sources.find((s) => s.id === nextSource);
@@ -665,6 +753,7 @@ export function WorkbenchPage() {
   };
 
   const handleSelectSuggestion = (item: MarketSymbolItem) => {
+    userModifiedSourceRef.current = true;
     setSymbol(item.symbol);
     setSymbolInput(item.symbol);
     if (source === 'tradingview' && item.exchange) {
@@ -677,6 +766,7 @@ export function WorkbenchPage() {
     e.preventDefault();
     const cleaned = symbolInput.trim();
     if (!cleaned) return;
+    userModifiedSourceRef.current = true;
     setSymbol(cleaned);
     setDropdownOpen(false);
   };
@@ -839,11 +929,14 @@ export function WorkbenchPage() {
           {/* Bar count selector */}
           <select
             value={barsCount}
-            onChange={(e) => setBarsCount(Number(e.target.value))}
+            onChange={(e) => {
+              userModifiedBarsRef.current = true;
+              setBarsCount(Number(e.target.value));
+            }}
             aria-label="K 线根数"
             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
           >
-            {BAR_COUNT_OPTIONS.map((count) => (
+            {barCountOptions.map((count) => (
               <option key={count} value={count}>
                 {count} 根
               </option>
@@ -899,7 +992,10 @@ export function WorkbenchPage() {
             <select
               value={decisionStance}
               disabled={isAnalyzing}
-              onChange={(e) => setDecisionStance(e.target.value as DecisionStance)}
+              onChange={(e) => {
+                userModifiedStanceRef.current = true;
+                setDecisionStance(e.target.value as DecisionStance);
+              }}
               aria-label="决策档位"
               className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none disabled:opacity-60"
             >

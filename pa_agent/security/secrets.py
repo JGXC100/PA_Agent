@@ -9,14 +9,13 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from pa_agent.config.paths import SECRET_KEY_PATH
-from pa_agent.util.mask_secret import mask_secret
+from pa_agent.util.mask_secret import mask_secret, redact_secrets
 
 ENCRYPTED_PREFIX = "enc:v1:"
 
@@ -144,19 +143,14 @@ def is_masked_placeholder(
     return bool(_MASKED_RUN_RE.search(cleaned))
 
 
-def redact_secrets(text: str, secrets: Iterable[str]) -> str:
-    """Mask every non-empty secret substring found inside *text*."""
-    if not text:
-        return text
-    out = text
-    unique = sorted(
-        {s.strip() for s in secrets if isinstance(s, str) and s.strip()},
-        key=len,
-        reverse=True,
-    )
-    for secret in unique:
-        if secret not in out:
-            continue
-        replacement = mask_secret(secret) if len(secret) > 4 else "****"
-        out = out.replace(secret, replacement)
-    return out
+__all__ = [
+    "ENCRYPTED_PREFIX",
+    "SecretDecryptionError",
+    "decrypt_secret",
+    "encrypt_secret",
+    "is_encrypted_secret",
+    "is_masked_placeholder",
+    "load_or_create_fernet_key",
+    "mask_credential_display",
+    "redact_secrets",
+]

@@ -1,20 +1,20 @@
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
-import type { WebSourceKind } from './types';
+import type { DecisionStance, JobStatus, PricingPreset, WebSourceKind } from './types';
+
+export type { DecisionStance, JobStatus, PricingPreset };
 
 export type ScanTargetType = 'symbol' | 'symbols' | 'ashare_universe';
 export type ScanMode = 'prefilter' | 'fast' | 'deep' | 'funnel';
 export type FastAction = 'deep_dive' | 'watch' | 'skip';
-export type PricingPreset =
-  | 'deepseek_flash_offpeak'
-  | 'deepseek_flash_std'
-  | 'deepseek_pro_offpeak'
-  | 'deepseek_pro_std';
-export type DecisionStance =
-  | 'conservative'
-  | 'balanced'
-  | 'aggressive'
-  | 'extreme_aggressive';
-export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+export type ScannerStage =
+  | 'queued'
+  | 'fetch'
+  | 'prefilter'
+  | 'fast'
+  | 'deep'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
 export type ScannerSortField =
   | 'rank'
   | 'score'
@@ -132,7 +132,7 @@ export interface ScannerJobSummary {
 }
 
 export interface ScannerLiveProgress {
-  stage: string;
+  stage: ScannerStage;
   done: number;
   total: number;
   current_symbol: string;

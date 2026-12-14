@@ -8,23 +8,26 @@ import { SettingsPage } from './pages/SettingsPage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import { AuthProvider } from './stores/auth';
 import { PreferencesProvider } from './stores/preferences';
+import { SettingsProvider } from './stores/settings';
 
 export function App() {
   return (
     <PreferencesProvider>
       <AuthProvider>
-        <BrowserRouter>
-          <AppShell>
-            <Routes>
-              <Route path="/" element={<WorkbenchPage />} />
-              <Route path="/history" element={<HistoryPage />} />
-              <Route path="/scanner" element={<ScannerPage />} />
-              <Route path="/backtest" element={<BacktestPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </AppShell>
-        </BrowserRouter>
+        <SettingsProvider>
+          <BrowserRouter>
+            <AppShell>
+              <Routes>
+                <Route path="/" element={<WorkbenchPage />} />
+                <Route path="/history" element={<HistoryPage />} />
+                <Route path="/scanner" element={<ScannerPage />} />
+                <Route path="/backtest" element={<BacktestPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </AppShell>
+          </BrowserRouter>
+        </SettingsProvider>
       </AuthProvider>
     </PreferencesProvider>
   );

@@ -1,19 +1,22 @@
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
-import type { MarketKlineBar, WebSourceKind } from './types';
+import type {
+  DecisionStance,
+  JobStatus,
+  MarketKlineBar,
+  PricingPreset,
+  WebSourceKind,
+} from './types';
+
+export type { DecisionStance, JobStatus, PricingPreset };
 
 export type BacktestEngineKind = 'prefilter' | 'fast' | 'deep';
 export type MarketRule = 'ashare' | 'general';
-export type DecisionStance = 'conservative' | 'balanced' | 'aggressive' | 'extreme_aggressive';
-export type PricingPreset =
-  | 'deepseek_flash_offpeak'
-  | 'deepseek_flash_std'
-  | 'deepseek_pro_offpeak'
-  | 'deepseek_pro_std';
 export type OrderKind = '限价单' | '突破单' | '市价单' | '不下单';
 export type OrderSide = '做多' | '做空';
 export type ExitReason = 'stop_loss' | 'tp1' | 'tp2' | 'breakeven' | 'max_hold' | 'end_of_data';
 export type SignalStatus = 'filled' | 'expired' | 'unfilled';
-export type BacktestJobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+export type BacktestJobStatus = JobStatus;
+export type BacktestStage = 'queued' | 'fetch' | 'simulate' | 'completed' | 'cancelled' | 'failed';
 export type BacktestExportFormat = 'csv' | 'md' | 'json';
 
 export interface BacktestJobCreateRequest {
@@ -52,7 +55,7 @@ export interface BacktestJobCancelResponse {
 }
 
 export interface BacktestProgressSummary {
-  stage: string;
+  stage: BacktestStage;
   done: number;
   total: number;
   current_symbol: string;

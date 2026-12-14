@@ -30,13 +30,14 @@ import {
   type NormalizationMode,
   type ProviderPreset,
   type ReasoningEffort,
-  type SettingsDataSourceKind,
   type SettingsResponse,
   type SettingsUpdateRequest,
   type TestAIResponse,
   type TestNotifyResponse,
+  type WebSettingsDataSourceKind,
 } from '../api/settings';
 import { useAuth } from '../stores/auth';
+import { useSettings } from '../stores/settings';
 
 interface SettingsFormState {
   // Provider
@@ -52,7 +53,7 @@ interface SettingsFormState {
   decision_stance: DecisionStance;
   kline_adjust: KlineAdjustMode;
   analysis_bar_count: number;
-  last_data_source: SettingsDataSourceKind;
+  last_data_source: WebSettingsDataSourceKind;
   last_symbol: string;
   last_timeframe: string;
   last_tradingview_exchange: string;
@@ -112,16 +113,28 @@ const KLINE_ADJUST_OPTIONS: readonly { value: KlineAdjustMode; label: string; hi
   { value: 'none', label: '不复权 (none)', hint: '原始除权价格' },
 ];
 
-const DATA_SOURCE_OPTIONS: readonly { value: SettingsDataSourceKind; label: string }[] = [
+const DATA_SOURCE_OPTIONS: readonly { value: WebSettingsDataSourceKind; label: string }[] = [
   { value: 'ashare', label: 'A 股专属源（东财 / 腾讯 / Baostock）' },
   { value: 'tradingview', label: 'TradingView（黄金 / 加密 / 外盘）' },
   { value: 'akshare', label: 'AkShare（日线 / 小时线）' },
   { value: 'tushare', label: 'Tushare Pro' },
   { value: 'eastmoney_futures', label: '东方财富期货' },
-  { value: 'mt5', label: 'MT5（仅 Windows 桌面端）' },
 ];
 
 const QUICK_BAR_COUNTS = [60, 100, 120, 200] as const;
+
+function normalizeWebDataSource(src: string): WebSettingsDataSourceKind {
+  switch (src) {
+    case 'tradingview':
+    case 'ashare':
+    case 'akshare':
+    case 'eastmoney_futures':
+    case 'tushare':
+      return src;
+    default:
+      return 'ashare';
+  }
+}
 
 function formFromSettings(data: SettingsResponse): SettingsFormState {
   return {
@@ -136,7 +149,7 @@ function formFromSettings(data: SettingsResponse): SettingsFormState {
     decision_stance: data.general.decision_stance,
     kline_adjust: data.general.kline_adjust,
     analysis_bar_count: data.general.analysis_bar_count,
-    last_data_source: data.general.last_data_source,
+    last_data_source: normalizeWebDataSource(data.general.last_data_source),
     last_symbol: data.general.last_symbol,
     last_timeframe: data.general.last_timeframe,
     last_tradingview_exchange: data.general.last_tradingview_exchange,
@@ -340,12 +353,14 @@ function ToggleSwitch({ checked, onChange, label, description }: ToggleSwitchPro
 
 export function SettingsPage() {
   const { status: authStatus, loading: authLoading } = useAuth();
+  const { applySettings } = useSettings();
   const canLoad =
     !authLoading && Boolean(authStatus && (!authStatus.auth_required || authStatus.authenticated));
 
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [form, setForm] = useState<SettingsFormState | null>(null);
   const [baseline, setBaseline] = useState<SettingsFormState | null>(null);
+  const [dataSourceTouched, setDataSourceTouched] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -374,8 +389,10 @@ export function SettingsPage() {
       const data = await getSettings(signal);
       const nextForm = formFromSettings(data);
       setSettings(data);
+      applySettings(data);
       setForm(nextForm);
       setBaseline(nextForm);
+      setDataSourceTouched(false);
       if (data.feishu.app_id || data.feishu.has_app_secret) {
         setShowFeishuAppFields(true);
       }
@@ -385,7 +402,7 @@ export function SettingsPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applySettings]);
 
   useEffect(() => {
     if (!canLoad) return;
@@ -447,6 +464,7 @@ export function SettingsPage() {
   const handleReset = () => {
     if (!baseline) return;
     setForm({ ...baseline });
+    setDataSourceTouched(false);
     setSaveError(null);
     setSaveSuccess(null);
   };
@@ -473,7 +491,10 @@ export function SettingsPage() {
         decision_stance: form.decision_stance,
         kline_adjust: form.kline_adjust,
         analysis_bar_count: form.analysis_bar_count,
-        last_data_source: form.last_data_source,
+        // Preserve existing desktop MT5 setting unless the user explicitly changed the Web source selector
+        ...(settings?.general.last_data_source === 'mt5' && !dataSourceTouched
+          ? {}
+          : { last_data_source: form.last_data_source }),
         last_symbol: form.last_symbol.trim(),
         last_timeframe: form.last_timeframe.trim(),
         last_tradingview_exchange: form.last_tradingview_exchange.trim(),
@@ -516,8 +537,10 @@ export function SettingsPage() {
       const updated = await updateSettings(payload);
       const nextForm = formFromSettings(updated);
       setSettings(updated);
+      applySettings(updated);
       setForm(nextForm);
       setBaseline(nextForm);
+      setDataSourceTouched(false);
       setSaveSuccess('设置已加密持久化至 config/settings.json 并立即热生效。');
     } catch (err) {
       setSaveError(describeError(err, '保存设置失败，请检查表单输入后重试。'));
@@ -1205,9 +1228,10 @@ export function SettingsPage() {
             <select
               id="default-data-source"
               value={form.last_data_source}
-              onChange={(e) =>
-                updateField('last_data_source', e.target.value as SettingsDataSourceKind)
-              }
+              onChange={(e) => {
+                setDataSourceTouched(true);
+                updateField('last_data_source', e.target.value as WebSettingsDataSourceKind);
+              }}
               className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
             >
               {DATA_SOURCE_OPTIONS.map((opt) => (
@@ -1216,6 +1240,11 @@ export function SettingsPage() {
                 </option>
               ))}
             </select>
+            {settings.general.last_data_source === 'mt5' && !dataSourceTouched && (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                检测到桌面端配置为 Windows 专属数据源；保存其他设置时将保留原配置，手动切换选项后立即改用 Web 数据源。
+              </p>
+            )}
           </div>
 
           <div className="space-y-1.5">

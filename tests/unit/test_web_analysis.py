@@ -949,6 +949,161 @@ def test_real_two_stage_orchestrator_end_to_end_with_adjudicator_and_live_usage(
     job_mgr.shutdown(wait=True)
 
 
+def test_long_only_two_stage_short_order_is_normalized_before_persistence_and_history_replay(
+    tmp_path: Path,
+) -> None:
+    """A long_only=True two-stage short plan is suppressed before disk save, SQLite index, and /history replay."""
+    from pa_agent.web.records_service import RecordsService
+    from pa_agent.web.store import WebStore
+
+    bars = _make_bars_newest_first(80)
+    market_svc = MarketService(
+        source_factory=lambda _k: _FakeDataSource(bars),
+        universe_loader=lambda: (["300725"], {"300725": "药石科技"}),
+    )
+    job_mgr = JobManager(max_workers=2)
+    store = WebStore(tmp_path / "web_index.db")
+    pending_dir = tmp_path / "pending"
+    settings = Settings()
+    settings.provider.api_key = "sk-long-only-test-key"
+
+    analysis_svc = AnalysisService(
+        job_manager=job_mgr,
+        market_service=market_svc,
+        store=store,
+        pending_dir=pending_dir,
+        settings_loader=lambda: settings.model_copy(deep=True),
+        orchestrator_factory=lambda **kw: _FakeTwoStageOrchestrator(
+            pending_writer=kw["pending_writer"],
+            settings=kw["run_settings"],
+            order_type="突破单",
+            order_direction="做空",
+        ),
+    )
+    records_svc = RecordsService(
+        store=store,
+        job_manager=job_mgr,
+        records_dir=pending_dir,
+        settings_loader=lambda: settings.model_copy(deep=True),
+    )
+
+    app = create_app(
+        auth_config=resolve_auth_config(host="127.0.0.1", password=""),
+        job_manager=job_mgr,
+        market_service=market_svc,
+        web_store=store,
+        records_dir=pending_dir,
+    )
+    app.state.analysis_service = analysis_svc
+    app.state.records_service = records_svc
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/analysis/runs",
+            json={
+                "source": "ashare",
+                "symbol": "300725",
+                "timeframe": "1d",
+                "bars": 40,
+                "mode": "two_stage",
+                "long_only": True,
+                "use_incremental": False,
+            },
+        )
+        assert created.status_code == 200
+        job_id = created.json()["job_id"]
+
+        # Drain SSE stream until completion
+        stream_resp = client.get(f"/api/analysis/runs/{job_id}/stream")
+        assert stream_resp.status_code == 200
+
+        # 1. Workbench snapshot reports non-actionable 不下单 with long_only_suppressed
+        snap = client.get(f"/api/analysis/runs/{job_id}").json()
+        assert snap["status"] == "completed"
+        record_id = snap["record_id"]
+        assert record_id
+        assert snap["result"]["decision"]["actionable"] is False
+        assert snap["result"]["decision"]["order_type"] == "不下单"
+        assert snap["result"]["decision"]["long_only_suppressed"] is True
+        assert snap["result"]["chart_overlays"]["price_lines"] == []
+
+        # 2. Disk JSON persisted as normalized 不下单 with no_order_reason
+        saved_path = pending_dir / f"{record_id}.json"
+        assert saved_path.is_file()
+        persisted = json.loads(saved_path.read_text(encoding="utf-8"))
+        dec_disk = persisted["stage2_decision"]["decision"]
+        assert dec_disk["order_type"] == "不下单"
+        assert "long_only" in dec_disk.get("no_order_reason", "")
+
+        # 3. SQLite index & GET /api/records show is_actionable=False, order_type=不下单
+        listed = client.get("/api/records").json()
+        assert listed["total"] == 1
+        item = listed["items"][0]
+        assert item["record_id"] == record_id
+        assert item["is_actionable"] is False
+        assert item["order_type"] == "不下单"
+
+        order_only = client.get("/api/records", params={"order_only": "true"}).json()
+        assert order_only["total"] == 0
+
+        # 4. GET /api/records/{record_id} replays consistently as 不下单 (not actionable short)
+        detail = client.get(f"/api/records/{record_id}").json()
+        assert detail["analysis"]["decision"]["actionable"] is False
+        assert detail["analysis"]["decision"]["order_type"] == "不下单"
+        assert detail["analysis"]["decision"]["long_only_suppressed"] is True
+        assert detail["analysis"]["chart_overlays"]["price_lines"] == []
+
+    job_mgr.shutdown(wait=True)
+
+
+def test_notify_masks_feishu_webhook_url_on_exception(tmp_path: Path) -> None:
+    """Feishu notification errors redact webhook_url in addition to signing secret."""
+    bars = _make_bars_newest_first(80)
+    market_svc = MarketService(
+        source_factory=lambda _k: _FakeDataSource(bars),
+        universe_loader=lambda: (["300725"], {"300725": "药石科技"}),
+    )
+    job_mgr = JobManager(max_workers=2)
+    settings = Settings()
+    settings.provider.api_key = "sk-notify-key"
+    settings.feishu.enabled = True
+    webhook = "https://open.feishu.cn/open-apis/bot/v2/hook/notify-secret-hook-9012"
+    settings.feishu.webhook_url = webhook
+
+    def _boom_feishu(**_kwargs: Any) -> bool:
+        raise RuntimeError(f"POST {webhook} timed out")
+
+    analysis_svc = AnalysisService(
+        job_manager=job_mgr,
+        market_service=market_svc,
+        pending_dir=tmp_path,
+        settings_loader=lambda: settings.model_copy(deep=True),
+        orchestrator_factory=lambda **kw: _FakeTwoStageOrchestrator(
+            pending_writer=kw["pending_writer"],
+            settings=kw["run_settings"],
+        ),
+        feishu_sender=_boom_feishu,
+    )
+    app = create_app(
+        auth_config=resolve_auth_config(host="127.0.0.1", password=""),
+        job_manager=job_mgr,
+        market_service=market_svc,
+    )
+    app.state.analysis_service = analysis_svc
+
+    with TestClient(app) as client:
+        job_id = client.post(
+            "/api/analysis/runs",
+            json={"source": "ashare", "symbol": "300725", "timeframe": "1d", "bars": 40, "mode": "two_stage"},
+        ).json()["job_id"]
+        client.get(f"/api/analysis/runs/{job_id}/stream")
+        notify_resp = client.post(f"/api/analysis/runs/{job_id}/notify", json={"channels": ["feishu"]})
+        assert notify_resp.status_code == 200
+        assert webhook not in notify_resp.text
+        assert "notify-secret-hook" not in notify_resp.text
+    job_mgr.shutdown(wait=True)
+
+
 def test_t3_web_analysis_modules_import_without_pyqt6_or_pyqtgraph() -> None:
     """Subprocess import blocker proves T3 modules introduce zero transitive Qt imports."""
     repo_root = Path(__file__).resolve().parents[2]

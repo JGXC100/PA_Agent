@@ -1010,13 +1010,13 @@ def test_scanner_reconciles_interrupted_jobs_on_restart_and_runs_prefilter_witho
             assert reconciled.json()["summary"]["interrupted"] is True
             assert reconciled.json()["summary"]["can_resume"] is True
 
-            # AI mode without API key fails fast with 400 api_key_not_configured
+            # AI mode without API key fails fast with 400 api_key_missing
             no_key = client.post(
                 "/api/scanner/jobs",
                 json={"target_type": "symbol", "symbols": ["600519"], "mode": "fast"},
             )
             assert no_key.status_code == 400
-            assert no_key.json()["error"]["code"] == "api_key_not_configured"
+            assert no_key.json()["error"]["code"] == "api_key_missing"
 
             # Zero-token prefilter mode succeeds with zero API key configured
             pre_resp = client.post(

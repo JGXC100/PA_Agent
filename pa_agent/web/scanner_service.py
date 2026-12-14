@@ -23,7 +23,13 @@ from pa_agent.config.paths import (
     SCANNER_LOGS_DIR,
     SETTINGS_JSON_PATH,
 )
-from pa_agent.config.settings import Settings, load_settings, provider_api_key_configured
+from pa_agent.config.settings import (
+    DecisionStance,
+    Settings,
+    collect_settings_secrets,
+    load_settings,
+    provider_api_key_configured,
+)
 from pa_agent.data.base import KlineFrame
 from pa_agent.data.factory import DataSourceKind
 from pa_agent.orchestrator import TwoStageOrchestrator
@@ -68,8 +74,13 @@ from pa_agent.web.store import StoredJobRecord, WebStore
 logger = logging.getLogger(__name__)
 
 TargetType = Literal["symbol", "symbols", "ashare_universe"]
-DecisionStance = Literal["conservative", "balanced", "aggressive", "extreme_aggressive"]
 ScannerExportFormat = Literal["csv", "md", "json"]
+ScannerStage = Literal[
+    "queued", "fetch", "prefilter", "fast", "deep", "completed", "cancelled", "failed"
+]
+_SCANNER_STAGES: frozenset[str] = frozenset(
+    {"queued", "fetch", "prefilter", "fast", "deep", "completed", "cancelled", "failed"}
+)
 ScannerSortField = Literal[
     "rank",
     "score",
@@ -183,7 +194,7 @@ class _LiveRunState:
     timeframe: str
     checkpoint_path: Path
     total_symbols: int = 0
-    stage: str = "queued"
+    stage: ScannerStage = "queued"
     done: int = 0
     stage_total: int = 0
     current_symbol: str = ""
@@ -728,23 +739,32 @@ class ScannerService:
         self._live_lock = threading.Lock()
         self._reconcile_orphaned_jobs()
 
+    def _mark_job_cancelled_in_store(
+        self,
+        row: StoredJobRecord,
+        *,
+        interrupted: bool = False,
+    ) -> None:
+        ckpt = self._resolve_checkpoint_path_for_record(row)
+        updated_summary = dict(row.summary)
+        if interrupted:
+            updated_summary["interrupted"] = True
+        updated_summary["checkpoint_path"] = str(ckpt)
+        updated_summary["can_resume"] = ckpt.is_file()
+        self._store.upsert_job(
+            job_id=row.job_id,
+            kind="scanner",
+            status="cancelled",
+            summary=updated_summary,
+        )
+
     def _reconcile_orphaned_jobs(self) -> None:
         """Mark interrupted pre-restart running/queued scanner jobs as cancelled."""
         for stored in self._store.list_jobs(kind="scanner", limit=200):
             if stored.status in ("queued", "running") and self._job_manager.get_job(
                 stored.job_id
             ) is None:
-                ckpt = self._resolve_checkpoint_path_for_record(stored)
-                updated_summary = dict(stored.summary)
-                updated_summary["interrupted"] = True
-                updated_summary["checkpoint_path"] = str(ckpt)
-                updated_summary["can_resume"] = ckpt.is_file()
-                self._store.upsert_job(
-                    job_id=stored.job_id,
-                    kind="scanner",
-                    status="cancelled",
-                    summary=updated_summary,
-                )
+                self._mark_job_cancelled_in_store(stored, interrupted=True)
 
     def _resolve_checkpoint_path_for_record(self, stored: StoredJobRecord) -> Path:
         raw_ckpt = stored.summary.get("checkpoint_path") or stored.params.get("checkpoint_path")
@@ -897,7 +917,7 @@ class ScannerService:
         if (needs_default_fast or needs_default_deep) and not provider_api_key_configured(settings):
             raise WebAPIError(
                 400,
-                "api_key_not_configured",
+                "api_key_missing",
                 "尚未配置 AI API Key, 请先在「系统设置」中配置后再发起 AI 扫描 (零 Token 预筛模式无需 Key)。",
             )
 
@@ -991,8 +1011,7 @@ class ScannerService:
         params_dict: dict[str, Any],
         base_settings: Settings,
     ) -> dict[str, Any]:
-        api_secret = base_settings.provider.api_key or ""
-        secrets = (api_secret,) if api_secret else ()
+        secrets = collect_settings_secrets(base_settings)
         tmp_dir_ctx: tempfile.TemporaryDirectory[str] | None = None
         loader: FrameLoaderHandle | None = None
 
@@ -1259,8 +1278,11 @@ class ScannerService:
                                 "actionable_count": actionable,
                             }
 
+                normalized_stage: ScannerStage = (
+                    cast(ScannerStage, stage) if stage in _SCANNER_STAGES else state.stage
+                )
                 with state.lock:
-                    state.stage = stage
+                    state.stage = normalized_stage
                     state.done = done
                     state.stage_total = total
                     state.current_symbol = sym
@@ -1536,30 +1558,10 @@ class ScannerService:
 
         live_found = self._job_manager.cancel(safe_id)
         live_snap = self._job_manager.get_job(safe_id)
-        if live_found and live_snap is not None and live_snap.status == "cancelled":
-            ckpt = self._resolve_checkpoint_path_for_record(row)
-            summary = dict(row.summary)
-            summary["checkpoint_path"] = str(ckpt)
-            summary["can_resume"] = ckpt.is_file()
-            self._store.upsert_job(
-                job_id=safe_id,
-                kind="scanner",
-                status="cancelled",
-                summary=summary,
-            )
-            return {"job_id": safe_id, "status": "cancelled", "cancel_requested": True}
-
-        if not live_found and row.status in ("queued", "running"):
-            ckpt = self._resolve_checkpoint_path_for_record(row)
-            summary = dict(row.summary)
-            summary["checkpoint_path"] = str(ckpt)
-            summary["can_resume"] = ckpt.is_file()
-            self._store.upsert_job(
-                job_id=safe_id,
-                kind="scanner",
-                status="cancelled",
-                summary=summary,
-            )
+        if (live_found and live_snap is not None and live_snap.status == "cancelled") or (
+            not live_found and row.status in ("queued", "running")
+        ):
+            self._mark_job_cancelled_in_store(row)
             return {"job_id": safe_id, "status": "cancelled", "cancel_requested": True}
 
         current_status = live_snap.status if live_snap is not None else row.status

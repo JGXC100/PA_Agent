@@ -6,13 +6,16 @@ import contextlib
 import json
 import logging
 import threading
+import traceback
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from pa_agent.security.secrets import redact_secrets
+from pa_agent.util.logging import get_masked_secrets
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
 from pa_agent.web.schemas import JobKind, JobStatus
@@ -222,10 +225,12 @@ class JobManager:
         max_events_per_job: int = DEFAULT_MAX_EVENTS_PER_JOB,
         keepalive_interval_s: float = DEFAULT_KEEPALIVE_INTERVAL_S,
         subscriber_queue_size: int = 2048,
+        secret_provider: Callable[[], Iterable[str]] | None = None,
     ) -> None:
         self._max_events_per_job = max(1, int(max_events_per_job))
         self._keepalive_interval_s = max(0.05, float(keepalive_interval_s))
         self._subscriber_queue_size = max(16, int(subscriber_queue_size))
+        self._secret_provider = secret_provider
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="pa-web-job",
@@ -233,6 +238,20 @@ class JobManager:
         self._jobs: dict[str, _JobRecord] = {}
         self._jobs_lock = threading.Lock()
         self._shutdown = False
+
+    def set_secret_provider(self, provider: Callable[[], Iterable[str]] | None) -> None:
+        """Register a dynamic callback providing secret strings to redact from job failure logs."""
+        self._secret_provider = provider
+
+    def _collect_active_secrets(self) -> tuple[str, ...]:
+        collected: list[str] = list(get_masked_secrets())
+        if self._secret_provider is not None:
+            try:
+                provided = self._secret_provider()
+                collected.extend(s for s in provided if isinstance(s, str) and s.strip())
+            except Exception:
+                pass
+        return tuple(dict.fromkeys(s.strip() for s in collected if s.strip()))
 
     def submit(
         self,
@@ -296,11 +315,23 @@ class JobManager:
             if is_cancel:
                 self._finish(record, status="cancelled")
             else:
-                logger.exception("Web job %s (%s) failed: %s", record.job_id, record.kind, exc)
+                active_secrets = self._collect_active_secrets()
+                safe_msg = redact_secrets(str(exc), active_secrets)
+                raw_tb = "".join(
+                    traceback.format_exception(type(exc), exc, exc.__traceback__)
+                )
+                safe_tb = redact_secrets(raw_tb, active_secrets)
+                logger.error(
+                    "Web job %s (%s) failed: %s\n%s",
+                    record.job_id,
+                    record.kind,
+                    safe_msg,
+                    safe_tb,
+                )
                 self._finish(
                     record,
                     status="failed",
-                    error={"code": "job_failed", "message": str(exc)},
+                    error={"code": "job_failed", "message": safe_msg},
                 )
             return
 

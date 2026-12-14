@@ -38,7 +38,10 @@ async def auth_login(
     if not svc.auth_required:
         return LoginResponse(authenticated=True)
 
-    client_key = client_ip_from_request(request)
+    client_key = client_ip_from_request(
+        request,
+        trust_proxy_headers=svc.config.trust_proxy_headers,
+    )
     retry_after = svc.check_rate_limit(client_key)
     if retry_after is not None:
         raise WebAPIError(

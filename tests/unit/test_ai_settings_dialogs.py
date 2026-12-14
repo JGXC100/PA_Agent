@@ -87,6 +87,16 @@ def test_validate_provider_fields_shared_helper():
     assert "PackyAPI" in invalid
     assert "MiMo" in invalid
 
+    empty_model = validate_provider_fields("   ", "https://api.deepseek.com")
+    assert empty_model is not None and "model" in empty_model.lower()
+
+    from pa_agent.config.settings import validate_feishu_webhook_url
+
+    assert validate_feishu_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/abc") is None
+    assert validate_feishu_webhook_url("", allow_empty=True) is None
+    assert validate_feishu_webhook_url("", allow_empty=False) is not None
+    assert validate_feishu_webhook_url("ftp://bad.example.com/hook", allow_empty=True) is not None
+
 
 def test_ai_model_settings_dialog_rejects_invalid_base_url_with_shared_hint(
     qapp, monkeypatch, tmp_path

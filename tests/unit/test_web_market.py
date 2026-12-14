@@ -5,6 +5,7 @@ import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 from pa_agent.data.base import DataSource, DataSourceTransientError, KlineBar
@@ -207,7 +208,10 @@ def test_market_symbols_fuzzy_search_for_ashare_and_tradingview() -> None:
         assert r_bad.json()["error"]["code"] == "invalid_source"
 
 
-def test_market_klines_returns_closed_ascending_bars_indicators_limits_and_features() -> None:
+def test_market_klines_returns_closed_ascending_bars_indicators_limits_and_features(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("pa_agent.data.akshare_source._ashare_session_open", lambda: True)
     # 120 bars total; offsets 80 (limit up), 85 (one-word limit up), 90 (limit down)
     bars_raw = _make_daily_bars_newest_first(
         120,

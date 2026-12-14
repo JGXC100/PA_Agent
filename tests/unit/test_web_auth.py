@@ -226,6 +226,114 @@ def test_login_rate_limiting_blocks_after_repeated_failures_and_recovers(
         assert ok.json() == {"authenticated": True}
 
 
+def test_spoofed_x_forwarded_for_cannot_bypass_lockout_by_default(
+    tmp_path: Path,
+) -> None:
+    clock = _ManualClock()
+    cfg = resolve_auth_config(
+        host="127.0.0.1",
+        password="secret",
+        session_secret="xff-default-secret",
+        secret_path=tmp_path / ".web_secret",
+        max_login_failures=5,
+        lockout_base_s=30,
+    )
+    assert cfg.trust_proxy_headers is False
+    auth_service = AuthService(cfg, time_fn=clock, monotonic_fn=clock)
+    app = create_app(auth_service=auth_service)
+
+    with TestClient(app) as client:
+        for idx in range(5):
+            r = client.post(
+                "/api/auth/login",
+                json={"password": "wrong"},
+                headers={"X-Forwarded-For": f"198.51.100.{idx + 1}"},
+            )
+            assert r.status_code == 401
+
+        # 6th attempt with yet another spoofed X-Forwarded-For MUST still be rate limited
+        limited = client.post(
+            "/api/auth/login",
+            json={"password": "secret"},
+            headers={"X-Forwarded-For": "203.0.113.99"},
+        )
+        assert limited.status_code == 429
+        assert limited.json()["error"]["code"] == "rate_limited"
+
+
+def test_trust_proxy_headers_respects_rightmost_non_trusted_hop_and_env_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _ManualClock()
+    monkeypatch.setenv("PA_WEB_TRUST_PROXY", "1")
+    cfg = resolve_auth_config(
+        host="0.0.0.0",
+        password="secret",
+        session_secret="xff-trusted-secret",
+        secret_path=tmp_path / ".web_secret",
+        max_login_failures=5,
+        lockout_base_s=30,
+    )
+    assert cfg.trust_proxy_headers is True
+    auth_service = AuthService(cfg, time_fn=clock, monotonic_fn=clock)
+    app = create_app(auth_service=auth_service)
+
+    with TestClient(app) as client:
+        # Attacker rotates the leftmost spoofed hop, while proxy appends real IP 203.0.113.10
+        for idx in range(5):
+            r = client.post(
+                "/api/auth/login",
+                json={"password": "wrong"},
+                headers={"X-Forwarded-For": f"10.0.0.{idx}, 203.0.113.10"},
+            )
+            assert r.status_code == 401
+
+        # Same real client IP is locked out even with a new spoofed leftmost hop
+        blocked = client.post(
+            "/api/auth/login",
+            json={"password": "secret"},
+            headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.10"},
+        )
+        assert blocked.status_code == 429
+
+        # A distinct real client IP behind the proxy is not blocked
+        other_client = client.post(
+            "/api/auth/login",
+            json={"password": "secret"},
+            headers={"X-Forwarded-For": "203.0.113.20"},
+        )
+        assert other_client.status_code == 200
+        assert other_client.json() == {"authenticated": True}
+
+
+def test_rate_limiter_prunes_expired_buckets_and_caps_tracked_keys(tmp_path: Path) -> None:
+    clock = _ManualClock()
+    cfg = resolve_auth_config(
+        host="127.0.0.1",
+        password="secret",
+        session_secret="bounded-secret",
+        secret_path=tmp_path / ".web_secret",
+        max_login_failures=3,
+        lockout_base_s=30,
+        lockout_max_s=60,
+        max_rate_limit_keys=10,
+        rate_limit_ttl_s=120,
+    )
+    svc = AuthService(cfg, time_fn=clock, monotonic_fn=clock)
+
+    # Rotating IPs cannot grow memory unboundedly beyond max_rate_limit_keys
+    for i in range(50):
+        svc.record_login_failure(f"203.0.113.{i}")
+    assert svc.tracked_rate_limit_count <= 10
+
+    # Advancing past TTL prunes expired buckets cleanly
+    clock.advance(121)
+    svc.record_login_failure("198.51.100.1")
+    assert svc.tracked_rate_limit_count == 1
+    assert svc.check_rate_limit("203.0.113.49") is None
+
+
 def test_cli_refuses_unsafe_lan_bind_without_password(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

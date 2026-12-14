@@ -12,16 +12,16 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
 from pa_agent.ai.cycle_enums import format_cycle_with_direction, format_trend_label
+from pa_agent.ai.decision_stance import normalize_stance
 from pa_agent.ai.market_features import build_program_features_dict
 from pa_agent.ai.prompt_assembler import PromptAssembler
 from pa_agent.ai.provider import AIReply, AIUsage, CancelledError, LLMClient
@@ -29,11 +29,12 @@ from pa_agent.ai.provider_errors import classify_call_error
 from pa_agent.config.paths import PROMPT_DIR, RECORDS_PENDING_DIR, SETTINGS_JSON_PATH
 from pa_agent.config.settings import (
     AIProviderSettings,
+    DecisionStance,
     Settings,
+    collect_settings_secrets,
     load_settings,
     provider_api_key_configured,
 )
-from pa_agent.data.ashare_limits import limit_labels_for_frame
 from pa_agent.data.base import KlineBar, KlineFrame
 from pa_agent.data.datetime_ts import ts_open_to_ms
 from pa_agent.data.snapshot import compute_indicators
@@ -43,10 +44,14 @@ from pa_agent.records.pending_writer import PendingWriter
 from pa_agent.records.schema import AnalysisRecord, FollowupTurn
 from pa_agent.util.timefmt import now_local_ms
 from pa_agent.web.errors import WebAPIError, sanitize_error_text
+from pa_agent.web.formatting import (
+    clean_float,
+    frame_to_market_kline_bars,
+    sanitize_json_value,
+)
 from pa_agent.web.jobs import JobCancelledError, JobContext, JobManager, JobSnapshot
-from pa_agent.web.market import VALID_LIMIT_LABELS
 from pa_agent.web.presenters import project_analysis_record
-from pa_agent.web.schemas import JobStatus, LimitLabel, MarketKlineBar, WebSourceKind
+from pa_agent.web.schemas import JobStatus, MarketKlineBar, WebSourceKind
 from pa_agent.web.store import RecordSyncStats, StoredAnalysisRecordMeta, WebStore
 
 logger = logging.getLogger(__name__)
@@ -77,26 +82,6 @@ def validate_record_id(record_id: str) -> str:
             f"Invalid record_id: {record_id!r}.",
         )
     return cleaned
-
-
-def _clean_float(val: Any) -> float | None:
-    if val is None or val == "" or isinstance(val, bool):
-        return None
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
-
-
-def _sanitize_json(value: Any) -> Any:
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json(v) for v in value]
-    return value
 
 
 def load_record_with_partial_reason(path: Path) -> tuple[AnalysisRecord, str | None]:
@@ -167,10 +152,10 @@ def build_replay_klines_from_record(
         if not isinstance(row, dict):
             continue
         ts_raw = row.get("ts_open")
-        o = _clean_float(row.get("open"))
-        h = _clean_float(row.get("high"))
-        lo = _clean_float(row.get("low"))
-        c = _clean_float(row.get("close"))
+        o = clean_float(row.get("open"))
+        h = clean_float(row.get("high"))
+        lo = clean_float(row.get("low"))
+        c = clean_float(row.get("close"))
         if ts_raw is None or o is None or h is None or lo is None or c is None:
             continue
         try:
@@ -192,9 +177,9 @@ def build_replay_klines_from_record(
         ts_ms_int = round(ts_ms)
         seq_raw = row.get("seq")
         seq = int(seq_raw) if isinstance(seq_raw, int) and seq_raw > 0 else idx
-        vol = _clean_float(row.get("volume")) or 0.0
-        amount = _clean_float(row.get("amount")) or 0.0
-        pct_chg = _clean_float(row.get("pct_chg"))
+        vol = clean_float(row.get("volume")) or 0.0
+        amount = clean_float(row.get("amount")) or 0.0
+        pct_chg = clean_float(row.get("pct_chg"))
         bars_newest_first.append(
             KlineBar(
                 seq=seq,
@@ -222,57 +207,16 @@ def build_replay_klines_from_record(
         snapshot_ts_local_ms=int(record.meta.timestamp_local_ms),
     )
 
-    if is_ashare_symbol(symbol):
-        limit_labels = limit_labels_for_frame(frame.bars, symbol)
-    else:
-        limit_labels = [""] * len(frame.bars)
-
-    asc_bars: list[MarketKlineBar] = []
-    seen_times: set[int] = set()
-    prev_close: float | None = None
-    n_bars = len(frame.bars)
-
-    for idx in range(n_bars - 1, -1, -1):
-        bar = frame.bars[idx]
-        ts_ms_int = int(bar.ts_open)
-        ts_sec = ts_ms_int // 1000
-        if ts_sec in seen_times:
-            continue
-        seen_times.add(ts_sec)
-
-        amount, raw_pct = raw_meta_by_ts.get(ts_ms_int, (0.0, None))
-        pct_chg = raw_pct
-        if pct_chg is None and prev_close is not None and prev_close > 0:
-            pct_chg = round((bar.close - prev_close) / prev_close * 100.0, 4)
-        prev_close = bar.close
-
-        raw_label = limit_labels[idx] if idx < len(limit_labels) else ""
-        safe_label: LimitLabel = (
-            cast(LimitLabel, raw_label) if raw_label in VALID_LIMIT_LABELS else ""
-        )
-
-        asc_bars.append(
-            MarketKlineBar(
-                seq=bar.seq,
-                time=ts_sec,
-                ts_open_ms=ts_ms_int,
-                open=bar.open,
-                high=bar.high,
-                low=bar.low,
-                close=bar.close,
-                volume=bar.volume,
-                amount=amount,
-                pct_chg=pct_chg,
-                ema20=_clean_float(frame.indicators.ema20[idx]),
-                atr14=_clean_float(frame.indicators.atr14[idx]),
-                limit_label=safe_label,
-            )
-        )
+    asc_bars = frame_to_market_kline_bars(
+        frame,
+        include_limit_labels=is_ashare_symbol(symbol),
+        raw_meta_by_ts=raw_meta_by_ts,
+    )
 
     program_features: dict[str, Any] = {}
     if len(frame.bars) >= 2:
         try:
-            program_features = _sanitize_json(build_program_features_dict(frame))
+            program_features = sanitize_json_value(build_program_features_dict(frame))
         except Exception as exc:
             logger.debug("Skipping program_features on record replay (%s): %s", symbol, exc)
 
@@ -335,7 +279,7 @@ class RecordDetailResponse(BaseModel):
     timestamp_local_iso: str
     timestamp_ms: int
     bar_count: int
-    decision_stance: str
+    decision_stance: DecisionStance
     suggested_source: WebSourceKind
     is_partial: bool
     partial_reason: str | None = None
@@ -530,8 +474,7 @@ class RecordsService:
             ) from exc
 
         settings = self._settings_loader()
-        api_key = settings.provider.api_key or ""
-        secrets = (api_key,) if api_key else ()
+        secrets = collect_settings_secrets(settings)
 
         frame, asc_bars, program_features = build_replay_klines_from_record(record)
         projected = project_analysis_record(
@@ -567,7 +510,7 @@ class RecordsService:
             timestamp_local_iso=str(record.meta.timestamp_local_iso or ""),
             timestamp_ms=int(record.meta.timestamp_local_ms),
             bar_count=len(asc_bars) or int(record.meta.bar_count or 0),
-            decision_stance=str(record.meta.decision_stance or "balanced"),
+            decision_stance=normalize_stance(record.meta.decision_stance),
             suggested_source=suggested_source,
             is_partial=is_partial,
             partial_reason=partial_reason,
@@ -712,7 +655,7 @@ class RecordsService:
     ) -> dict[str, Any]:
         settings = self._settings_loader()
         api_key = settings.provider.api_key or ""
-        secrets = (api_key,) if api_key else ()
+        secrets = collect_settings_secrets(settings)
 
         record_lock = self._lock_for_record(record_id)
         with record_lock:

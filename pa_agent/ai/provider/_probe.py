@@ -175,17 +175,6 @@ def probe_provider_connection(
     profile = resolve_provider_profile(settings)
     secrets_to_mask = (api_key,) if api_key else ()
 
-    if not model:
-        return ProviderProbeResult(
-            ok=False,
-            provider_id=profile.provider_id,
-            display_name=profile.display_name,
-            model=model,
-            latency_ms=0,
-            error_type="invalid_config",
-            message="请先填写模型名称（model）。",
-        )
-
     field_err = validate_provider_fields(model, base_url)
     if field_err:
         return ProviderProbeResult(

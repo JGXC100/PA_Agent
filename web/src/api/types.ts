@@ -1,4 +1,16 @@
 export type AuthMode = 'local_open' | 'password' | 'lan_unauthenticated';
+export type DecisionStance =
+  | 'conservative'
+  | 'balanced'
+  | 'aggressive'
+  | 'extreme_aggressive';
+export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+export type NotifyChannel = 'feishu' | 'pushplus';
+export type PricingPreset =
+  | 'deepseek_flash_offpeak'
+  | 'deepseek_flash_std'
+  | 'deepseek_pro_offpeak'
+  | 'deepseek_pro_std';
 export type WebSourceKind =
   | 'ashare'
   | 'tradingview'

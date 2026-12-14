@@ -39,6 +39,7 @@ from pa_agent.config.paths import (
 from pa_agent.config.settings import (
     AIProviderSettings,
     Settings,
+    collect_settings_secrets,
     load_settings,
     provider_api_key_configured,
 )
@@ -60,12 +61,14 @@ from pa_agent.web.errors import WebAPIError, sanitize_error_text
 from pa_agent.web.jobs import JobCancelledError, JobContext, JobManager, JobSnapshot
 from pa_agent.web.market import ASHARE_FAMILY_SOURCES, MarketService, validate_web_source
 from pa_agent.web.presenters import (
+    LONG_ONLY_SUPPRESSION_NOTE,
     AnalysisMode,
+    is_short_order_decision,
     project_analysis_record,
     project_fast_scan_result,
 )
 from pa_agent.web.schemas import JobStatus, MarketKlinesResponse, WebSourceKind
-from pa_agent.web.store import WebStore
+from pa_agent.web.store import WebStore, parse_record_file_for_index
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +198,61 @@ class _CompletedRunArtifact:
     stage2_full: dict[str, Any]
     stage1_diagnosis: dict[str, Any] | None
     projected: dict[str, Any]
+
+
+def normalize_long_only_record(record: AnalysisRecord) -> tuple[AnalysisRecord, bool]:
+    """Suppress an actionable short decision on *record* to ``不下单`` when ``long_only=True``.
+
+    Returns ``(normalized_record, was_suppressed)`` without mutating the input record.
+    """
+    if record.exception is not None or not isinstance(record.stage2_decision, dict):
+        return record, False
+
+    raw_dec = record.stage2_decision.get("decision")
+    if not isinstance(raw_dec, dict):
+        return record, False
+
+    raw_order_type = str(raw_dec.get("order_type") or "").strip()
+    raw_order_dir = str(raw_dec.get("order_direction") or "").strip()
+    if not is_short_order_decision(raw_order_type, raw_order_dir):
+        return record, False
+
+    normalized = record.model_copy(deep=True)
+    s2 = normalized.stage2_decision
+    assert isinstance(s2, dict)
+    dec = s2.get("decision")
+    assert isinstance(dec, dict)
+
+    dec["order_type"] = "不下单"
+    dec["no_order_reason"] = LONG_ONLY_SUPPRESSION_NOTE
+    dec["long_only_suppressed"] = True
+    dec["long_only_note"] = LONG_ONLY_SUPPRESSION_NOTE
+    dec["suppressed_order_type"] = raw_order_type
+    dec["suppressed_order_direction"] = raw_order_dir or "做空"
+
+    existing_reasoning = str(dec.get("reasoning") or "").strip()
+    if LONG_ONLY_SUPPRESSION_NOTE not in existing_reasoning:
+        dec["reasoning"] = (
+            f"{LONG_ONLY_SUPPRESSION_NOTE}\n\n{existing_reasoning}"
+            if existing_reasoning
+            else LONG_ONLY_SUPPRESSION_NOTE
+        )
+
+    s2["long_only_suppressed"] = True
+    s2["long_only_note"] = LONG_ONLY_SUPPRESSION_NOTE
+    adjustments = s2.get("decision_adjustments")
+    adjustment_entry = {
+        "rule": "long_only",
+        "from_order_type": raw_order_type,
+        "to_order_type": "不下单",
+        "reason": LONG_ONLY_SUPPRESSION_NOTE,
+    }
+    if isinstance(adjustments, list):
+        adjustments.append(adjustment_entry)
+    else:
+        s2["decision_adjustments"] = [adjustment_entry]
+
+    return normalized, True
 
 
 def frame_from_market_klines(resp: MarketKlinesResponse) -> KlineFrame:
@@ -631,7 +689,7 @@ class AnalysisService:
                     )
                 except Exception as exc:
                     msg = sanitize_error_text(
-                        str(exc), secrets=(feishu_cfg.secret, feishu_cfg.app_secret)
+                        str(exc), secrets=collect_settings_secrets(settings)
                     )
                     channel_results["feishu"] = ChannelPushResult(
                         attempted=True,
@@ -663,7 +721,9 @@ class AnalysisService:
                         detail="推送成功" if ok else "PushPlus 接口返回失败, 请检查 Token",
                     )
                 except Exception as exc:
-                    msg = sanitize_error_text(str(exc), secrets=(settings.pushplus.token,))
+                    msg = sanitize_error_text(
+                        str(exc), secrets=collect_settings_secrets(settings)
+                    )
                     channel_results["pushplus"] = ChannelPushResult(
                         attempted=True,
                         sent=False,
@@ -734,8 +794,7 @@ class AnalysisService:
         settings = self._settings_loader()
         run_settings = settings.model_copy(deep=True)
         run_settings.general.decision_stance = decision_stance
-        api_key = run_settings.provider.api_key or ""
-        secrets = (api_key,) if api_key else ()
+        secrets = collect_settings_secrets(run_settings)
 
         if ctx.is_cancelled():
             self._emit_stage(ctx, "cancelled", mode=mode, message="任务已取消")
@@ -993,6 +1052,18 @@ class AnalysisService:
             ctx.emit("error", err_obj, sticky=True)
             self._emit_stage(ctx, "failed", mode="two_stage", message=clean_msg)
             raise RuntimeError(clean_msg) from exc
+
+        if long_only and not (stage_state["cancelled"] or ctx.is_cancelled()):
+            record, was_suppressed = normalize_long_only_record(record)
+            if was_suppressed:
+                saved_path = pending_writer.save_full(record)
+                if self._store is not None and saved_path.is_file():
+                    try:
+                        self._store.upsert_record_meta(parse_record_file_for_index(saved_path))
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to upsert normalized long_only record meta: %s", exc
+                        )
 
         ctx.update_metadata(record_id=record.record_id)
         self._sync_records_index()

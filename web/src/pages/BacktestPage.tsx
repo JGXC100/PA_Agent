@@ -16,6 +16,7 @@ import {
   type BacktestJobListItem,
   type BacktestProgressSummary,
   type BacktestSignalItem,
+  type BacktestStage,
   type BacktestTradeItem,
 } from '../api/backtest';
 import { ApiError } from '../api/client';
@@ -44,6 +45,23 @@ import { useAuth } from '../stores/auth';
 import { usePreferences } from '../stores/preferences';
 
 const ACTIVE_JOB_STORAGE_KEY = 'pa_web_active_backtest_job';
+const MAX_SSE_RETRIES = 4;
+const SSE_RETRY_BASE_MS = 800;
+const FALLBACK_POLL_INTERVAL_MS = 3000;
+
+const VALID_BACKTEST_STAGES = new Set<BacktestStage>([
+  'queued',
+  'fetch',
+  'simulate',
+  'completed',
+  'cancelled',
+  'failed',
+]);
+
+function normalizeBacktestStage(raw: unknown, fallback: BacktestStage = 'simulate'): BacktestStage {
+  const s = String(raw ?? '').trim() as BacktestStage;
+  return VALID_BACKTEST_STAGES.has(s) ? s : fallback;
+}
 
 function hexToRgba(hex: string, alpha: number): string {
   const cleaned = hex.replace('#', '');
@@ -119,6 +137,19 @@ export function BacktestPage() {
 
   const sseAbortRef = useRef<AbortController | null>(null);
   const lastEventIdRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const fallbackPollTimerRef = useRef<number | null>(null);
+
+  const clearStreamTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (fallbackPollTimerRef.current !== null) {
+      window.clearInterval(fallbackPollTimerRef.current);
+      fallbackPollTimerRef.current = null;
+    }
+  }, []);
 
   // Persist active job ID in sessionStorage for seamless refresh recovery
   useEffect(() => {
@@ -180,80 +211,137 @@ export function BacktestPage() {
 
   const attachJobStream = useCallback(
     (jobId: string) => {
+      clearStreamTimers();
       sseAbortRef.current?.abort();
       const ctrl = new AbortController();
       sseAbortRef.current = ctrl;
       lastEventIdRef.current = 0;
 
-      void backtestApi
-        .streamJob(jobId, {
-          afterId: 0,
-          signal: ctrl.signal,
-          onEvent: (frame: SSEEventFrame) => {
-            if (frame.id > lastEventIdRef.current) {
-              lastEventIdRef.current = frame.id;
-            }
-            const d = frame.data;
-            if (frame.event === 'progress') {
-              setLiveProgress({
-                stage: String(d.stage ?? 'simulate'),
-                done: Number(d.done ?? 0),
-                total: Number(d.total ?? 0),
-                current_symbol: String(d.current_symbol ?? ''),
-                current_bar_ts_ms:
-                  typeof d.current_bar_ts_ms === 'number' ? d.current_bar_ts_ms : null,
-                cost_cny: Number(d.cost_cny ?? 0),
-                actionable_count: Number(d.actionable_count ?? 0),
-                filled_count: Number(d.filled_count ?? 0),
-                cache_hits: Number(d.cache_hits ?? 0),
-              });
-            } else if (frame.event === 'item_completed') {
-              setLiveProgress((prev) => ({
-                stage: prev?.stage ?? 'simulate',
-                done: Number(d.done ?? prev?.done ?? 0),
-                total: Number(d.total ?? prev?.total ?? 0),
-                current_symbol: prev?.current_symbol ?? '',
-                current_bar_ts_ms: prev?.current_bar_ts_ms ?? null,
-                cost_cny: Number(d.cost_cny ?? prev?.cost_cny ?? 0),
-                actionable_count: Number(d.actionable_count ?? prev?.actionable_count ?? 0),
-                filled_count: Number(d.filled_count ?? prev?.filled_count ?? 0),
-                cache_hits: Number(d.cache_hits ?? prev?.cache_hits ?? 0),
-              }));
-            } else if (
-              frame.event === 'completed' ||
-              frame.event === 'cancelled' ||
-              frame.event === 'failed'
-            ) {
-              if (frame.event === 'failed' && d.error && typeof d.error === 'object') {
-                const msg = (d.error as { message?: string }).message;
-                if (msg) setPageError(msg);
-              }
-              void loadJobDetail(jobId);
+      let retryAttempt = 0;
+      let sawTerminal = false;
+
+      const startFallbackPolling = () => {
+        if (ctrl.signal.aborted || sawTerminal || fallbackPollTimerRef.current !== null) return;
+        fallbackPollTimerRef.current = window.setInterval(() => {
+          if (ctrl.signal.aborted || sawTerminal) {
+            clearStreamTimers();
+            return;
+          }
+          void loadJobDetail(jobId, ctrl.signal).then((snap) => {
+            if (!snap || ctrl.signal.aborted) return;
+            if (snap.status !== 'queued' && snap.status !== 'running') {
+              sawTerminal = true;
+              clearStreamTimers();
               void refreshJobList();
             }
-          },
-          onDone: () => {
-            void loadJobDetail(jobId);
+          });
+        }, FALLBACK_POLL_INTERVAL_MS);
+      };
+
+      const scheduleReconnectOrFallback = () => {
+        if (ctrl.signal.aborted || sawTerminal) return;
+        void loadJobDetail(jobId, ctrl.signal).then((snap) => {
+          if (ctrl.signal.aborted || sawTerminal) return;
+          if (snap && snap.status !== 'queued' && snap.status !== 'running') {
+            sawTerminal = true;
+            clearStreamTimers();
             void refreshJobList();
-          },
-          onError: () => {
-            // Fall back to snapshot fetch if SSE drops
-            void loadJobDetail(jobId);
-          },
-        })
-        .catch(() => {
-          // Handled in onError / abort
+            return;
+          }
+          if (retryAttempt < MAX_SSE_RETRIES) {
+            const delayMs = SSE_RETRY_BASE_MS * 2 ** retryAttempt;
+            retryAttempt += 1;
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (!ctrl.signal.aborted && !sawTerminal) {
+                connect();
+              }
+            }, delayMs);
+          } else {
+            startFallbackPolling();
+          }
         });
+      };
+
+      const connect = () => {
+        if (ctrl.signal.aborted || sawTerminal) return;
+        void backtestApi
+          .streamJob(jobId, {
+            afterId: lastEventIdRef.current,
+            signal: ctrl.signal,
+            onEvent: (frame: SSEEventFrame) => {
+              if (ctrl.signal.aborted) return;
+              if (frame.id > lastEventIdRef.current) {
+                lastEventIdRef.current = frame.id;
+              }
+              retryAttempt = 0;
+              const d = frame.data;
+              if (frame.event === 'progress') {
+                setLiveProgress({
+                  stage: normalizeBacktestStage(d.stage, 'simulate'),
+                  done: Number(d.done ?? 0),
+                  total: Number(d.total ?? 0),
+                  current_symbol: String(d.current_symbol ?? ''),
+                  current_bar_ts_ms:
+                    typeof d.current_bar_ts_ms === 'number' ? d.current_bar_ts_ms : null,
+                  cost_cny: Number(d.cost_cny ?? 0),
+                  actionable_count: Number(d.actionable_count ?? 0),
+                  filled_count: Number(d.filled_count ?? 0),
+                  cache_hits: Number(d.cache_hits ?? 0),
+                });
+              } else if (frame.event === 'item_completed') {
+                setLiveProgress((prev) => ({
+                  stage: prev?.stage ?? 'simulate',
+                  done: Number(d.done ?? prev?.done ?? 0),
+                  total: Number(d.total ?? prev?.total ?? 0),
+                  current_symbol: prev?.current_symbol ?? '',
+                  current_bar_ts_ms: prev?.current_bar_ts_ms ?? null,
+                  cost_cny: Number(d.cost_cny ?? prev?.cost_cny ?? 0),
+                  actionable_count: Number(d.actionable_count ?? prev?.actionable_count ?? 0),
+                  filled_count: Number(d.filled_count ?? prev?.filled_count ?? 0),
+                  cache_hits: Number(d.cache_hits ?? prev?.cache_hits ?? 0),
+                }));
+              } else if (
+                frame.event === 'completed' ||
+                frame.event === 'cancelled' ||
+                frame.event === 'failed'
+              ) {
+                sawTerminal = true;
+                clearStreamTimers();
+                if (frame.event === 'failed' && d.error && typeof d.error === 'object') {
+                  const msg = (d.error as { message?: string }).message;
+                  if (msg) setPageError(msg);
+                }
+                void loadJobDetail(jobId);
+                void refreshJobList();
+              }
+            },
+            onDone: () => {
+              if (ctrl.signal.aborted || sawTerminal) return;
+              scheduleReconnectOrFallback();
+            },
+            onError: () => {
+              if (ctrl.signal.aborted || sawTerminal) return;
+              scheduleReconnectOrFallback();
+            },
+          })
+          .catch(() => {
+            // Handled in onError / abort
+          });
+      };
+
+      connect();
     },
-    [loadJobDetail, refreshJobList],
+    [clearStreamTimers, loadJobDetail, refreshJobList],
   );
 
-  // Cleanup SSE stream on unmount
+  // Cleanup SSE stream & timers on unmount
   useEffect(() => {
     return () => {
+      clearStreamTimers();
       sseAbortRef.current?.abort();
     };
-  }, []);
+  }, [clearStreamTimers]);
 
   // Initial history load & active job restoration
   useEffect(() => {
@@ -277,6 +365,7 @@ export function BacktestPage() {
 
   const handleSelectHistoryJob = (jobId: string) => {
     if (jobId === activeJobId && detail?.job_id === jobId) return;
+    clearStreamTimers();
     sseAbortRef.current?.abort();
     setActiveJobId(jobId);
     setSelectedTradeId(null);

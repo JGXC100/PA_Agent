@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import math
 import re
 import tempfile
 import threading
@@ -51,10 +50,10 @@ from pa_agent.config.paths import BACKTEST_LOGS_DIR, PROMPT_DIR, SETTINGS_JSON_P
 from pa_agent.config.settings import (
     AIProviderSettings,
     DecisionStance,
+    collect_settings_secrets,
     load_settings,
 )
 from pa_agent.data.ashare_common import normalize_ashare_symbol
-from pa_agent.data.ashare_limits import limit_labels_for_frame
 from pa_agent.data.bar_close_wait import has_forming_bar_at_head
 from pa_agent.data.base import (
     DataSource,
@@ -73,6 +72,11 @@ from pa_agent.scanner import PrefilterConfig, PricingPreset, SingleStageScanner
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
 from pa_agent.web.errors import WebAPIError, sanitize_error_text
+from pa_agent.web.formatting import (
+    clean_float,
+    frame_to_market_kline_bars,
+    sanitize_json_value,
+)
 from pa_agent.web.jobs import (
     JobCancelledError,
     JobContext,
@@ -83,16 +87,16 @@ from pa_agent.web.jobs import (
 )
 from pa_agent.web.market import (
     ASHARE_FAMILY_SOURCES,
-    VALID_LIMIT_LABELS,
     MarketService,
     validate_web_source,
 )
-from pa_agent.web.schemas import JobStatus, LimitLabel, WebSourceKind
-from pa_agent.web.store import WebStore
+from pa_agent.web.schemas import JobStatus, WebSourceKind
+from pa_agent.web.store import StoredJobRecord, WebStore
 
 logger = logging.getLogger(__name__)
 
 BacktestExportFormat = Literal["csv", "md", "json"]
+BacktestStage = Literal["queued", "fetch", "simulate", "completed", "cancelled", "failed"]
 SignalStatus = Literal["filled", "expired", "unfilled"]
 BacktestEngineFactory = Callable[["BacktestRunParams", str], BacktestDecisionEngine]
 LLMClientFactory = Callable[[AIProviderSettings], LLMClient]
@@ -109,25 +113,6 @@ _VALID_EXIT_REASONS: frozenset[str] = frozenset(
 def _safe_filename_token(raw: str) -> str:
     cleaned = _SAFE_TOKEN_RE.sub("_", (raw or "").strip()).strip("._")
     return cleaned or "unknown"
-
-
-def _clean_float(val: float | None) -> float | None:
-    if val is None:
-        return None
-    f = float(val)
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
-
-
-def _sanitize_json_value(value: Any) -> Any:
-    if isinstance(value, float):
-        return None if (math.isnan(value) or math.isinf(value)) else value
-    if isinstance(value, dict):
-        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v) for v in value]
-    return value
 
 
 @dataclass(frozen=True)
@@ -240,48 +225,19 @@ def _build_display_bars(
         )
 
     indicators = compute_indicators(newest_first)
-    if source in ASHARE_FAMILY_SOURCES:
-        limit_labels = limit_labels_for_frame(
-            newest_first,
-            series.symbol,
-            stock_name=display_name,
-        )
-    else:
-        limit_labels = [""] * n_bars
-
-    out: list[dict[str, Any]] = []
-    prev_close: float | None = None
-    for nf_idx in range(n_bars - 1, -1, -1):
-        bar = newest_first[nf_idx]
-        ts_ms = int(bar.ts_open)
-        ts_sec = ts_ms // 1000
-        pct_chg = _clean_float(bar.pct_chg)
-        if pct_chg is None and prev_close is not None and prev_close > 0.0:
-            pct_chg = round((bar.close - prev_close) / prev_close * 100.0, 4)
-        prev_close = bar.close
-
-        raw_label = limit_labels[nf_idx] if nf_idx < len(limit_labels) else ""
-        safe_label: LimitLabel = (
-            cast(LimitLabel, raw_label) if raw_label in VALID_LIMIT_LABELS else ""
-        )
-        out.append(
-            {
-                "seq": bar.seq,
-                "time": ts_sec,
-                "ts_open_ms": ts_ms,
-                "open": bar.open,
-                "high": bar.high,
-                "low": bar.low,
-                "close": bar.close,
-                "volume": bar.volume,
-                "amount": float(bar.amount or 0.0),
-                "pct_chg": pct_chg,
-                "ema20": _clean_float(indicators.ema20[nf_idx]),
-                "atr14": _clean_float(indicators.atr14[nf_idx]),
-                "limit_label": safe_label,
-            }
-        )
-    return out
+    frame = KlineFrame(
+        symbol=series.symbol,
+        timeframe=series.timeframe,
+        bars=tuple(newest_first),
+        indicators=indicators,
+        snapshot_ts_local_ms=int(newest_first[0].ts_open),
+    )
+    market_bars = frame_to_market_kline_bars(
+        frame,
+        include_limit_labels=(source in ASHARE_FAMILY_SOURCES),
+        stock_name=display_name,
+    )
+    return [bar.model_dump() for bar in market_bars]
 
 
 def _trade_to_payload(
@@ -325,10 +281,10 @@ def _signal_to_payload(
         "decision_time": intent.decision_bar_ts_ms // 1000,
         "order_type": intent.order_type,
         "order_direction": intent.order_direction,
-        "entry_price": _clean_float(intent.entry_price),
-        "stop_loss_price": _clean_float(intent.stop_loss_price),
-        "take_profit_price": _clean_float(intent.take_profit_price),
-        "take_profit_price_2": _clean_float(intent.take_profit_price_2),
+        "entry_price": clean_float(intent.entry_price),
+        "stop_loss_price": clean_float(intent.stop_loss_price),
+        "take_profit_price": clean_float(intent.take_profit_price),
+        "take_profit_price_2": clean_float(intent.take_profit_price_2),
         "cycle_position": intent.cycle_position,
         "setup_type": intent.setup_type,
         "estimated_win_rate": intent.estimated_win_rate,
@@ -495,6 +451,32 @@ class BacktestService:
         self._locks_guard = threading.Lock()
         self._source_locks: dict[str, threading.Lock] = {}
         self._cache_locks: dict[str, threading.Lock] = {}
+        self._reconcile_orphaned_jobs()
+
+    def _reconcile_stored_job(self, stored: StoredJobRecord) -> StoredJobRecord:
+        """Transition a stale pre-restart running/queued backtest row to cancelled."""
+        if stored.status in ("queued", "running") and self._job_manager.get_job(stored.job_id) is None:
+            updated_summary = dict(stored.summary)
+            updated_summary["interrupted"] = True
+            updated_summary["interrupted_reason"] = (
+                "服务重启导致回测任务中断, 已自动标记为已取消 (已完成决策已保留在缓存中)。"
+            )
+            return self._store.upsert_job(
+                job_id=stored.job_id,
+                kind="backtest",
+                status="cancelled",
+                params=stored.params,
+                summary=updated_summary,
+                artifact_path=stored.artifact_path,
+                created_at_ms=stored.created_at_ms,
+            )
+        return stored
+
+    def _reconcile_orphaned_jobs(self) -> None:
+        """Mark interrupted pre-restart running/queued backtest jobs as cancelled."""
+        for stored in self._store.list_jobs(kind="backtest", limit=500):
+            if stored.status in ("queued", "running") and self._job_manager.get_job(stored.job_id) is None:
+                self._reconcile_stored_job(stored)
 
     def _lock_for_source(self, source: WebSourceKind) -> threading.Lock:
         with self._locks_guard:
@@ -632,6 +614,8 @@ class BacktestService:
         items: list[dict[str, Any]] = []
         for row in rows:
             live = self._job_manager.get_job(row.job_id)
+            if live is None and row.status in ("queued", "running"):
+                row = self._reconcile_stored_job(row)
             status: JobStatus = live.status if live is not None else row.status
             progress = (
                 dict(live.metadata.get("progress", {}))
@@ -657,6 +641,8 @@ class BacktestService:
         stored = self._store.get_job(job_id)
         if live is None and stored is None:
             raise WebAPIError(404, "job_not_found", f"Backtest job {job_id!r} not found.")
+        if live is None and stored is not None and stored.status in ("queued", "running"):
+            stored = self._reconcile_stored_job(stored)
 
         status: JobStatus = live.status if live is not None else (stored.status if stored else "failed")
         created_at_ms = (
@@ -759,6 +745,13 @@ class BacktestService:
             }
 
         assert stored is not None
+        if stored.status in ("queued", "running"):
+            stored = self._reconcile_stored_job(stored)
+            return {
+                "job_id": job_id,
+                "status": stored.status,
+                "cancelled": True,
+            }
         return {
             "job_id": job_id,
             "status": stored.status,
@@ -787,6 +780,8 @@ class BacktestService:
         stored = self._store.get_job(job_id)
         if stored is None:
             raise WebAPIError(404, "job_not_found", f"Backtest job {job_id!r} not found.")
+        if stored.status in ("queued", "running"):
+            stored = self._reconcile_stored_job(stored)
 
         if after_id < 1:
             event_name = stored.status if stored.status in ("completed", "cancelled", "failed") else "progress"
@@ -825,7 +820,7 @@ class BacktestService:
         base_name = f"backtest_{safe_sym}_{safe_tf}_{job_id[:8]}"
 
         if fmt == "json":
-            export_obj = _sanitize_json_value(
+            export_obj = sanitize_json_value(
                 {
                     "job_id": job_id,
                     "params": detail["params"],
@@ -945,8 +940,7 @@ class BacktestService:
 
         settings = load_settings(self._settings_path).model_copy(deep=True)
         settings.general.decision_stance = params.decision_stance
-        if settings.provider.api_key:
-            secrets_out.append(settings.provider.api_key)
+        secrets_out.extend(collect_settings_secrets(settings))
         client = (
             self._llm_client_factory(settings.provider)
             if self._llm_client_factory is not None
@@ -1030,7 +1024,7 @@ class BacktestService:
     def _save_artifact(self, job_id: str, payload: dict[str, Any]) -> Path:
         path = self._artifact_path_for(job_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        clean = _sanitize_json_value(payload)
+        clean = sanitize_json_value(payload)
         path.write_text(
             json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
             encoding="utf-8",
@@ -1054,6 +1048,9 @@ class BacktestService:
     ) -> dict[str, Any]:
         params_dict = params.to_dict()
         secrets_to_mask: list[str] = []
+        if self._settings_path.is_file():
+            with contextlib.suppress(Exception):
+                secrets_to_mask.extend(collect_settings_secrets(load_settings(self._settings_path)))
         tmp_dir_ctx: tempfile.TemporaryDirectory[str] | None = None
 
         progress_state: dict[str, Any] = {
@@ -1068,7 +1065,7 @@ class BacktestService:
             "cache_hits": 0,
         }
 
-        def _sync_progress(stage: str, **updates: Any) -> None:
+        def _sync_progress(stage: BacktestStage, **updates: Any) -> None:
             progress_state["stage"] = stage
             progress_state.update(updates)
             ctx.update_metadata(progress=dict(progress_state))
@@ -1304,8 +1301,8 @@ class BacktestService:
                 job_id=ctx.job_id,
                 kind="backtest",
                 status="completed",
-                params=_sanitize_json_value(params_dict),
-                summary=_sanitize_json_value(
+                params=sanitize_json_value(params_dict),
+                summary=sanitize_json_value(
                     {
                         **report_summary,
                         "cache_hits": running_cache_hits,

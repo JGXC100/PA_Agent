@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any
 
 from pa_agent.ai.market_features import build_program_features_dict
 from pa_agent.data.ashare_common import is_index_symbol, normalize_ashare_symbol
-from pa_agent.data.ashare_limits import limit_labels_for_frame
 from pa_agent.data.bar_close_wait import has_forming_bar_at_head
 from pa_agent.data.base import (
     DataSource,
@@ -24,9 +22,12 @@ from pa_agent.data.snapshot import INDICATOR_WARMUP_BARS, build_analysis_frame
 from pa_agent.data.tradingview import TV_EXCHANGE_PRESETS
 from pa_agent.data.tv_symbol_lookup import lookup_tv_symbol_by_name
 from pa_agent.web.errors import WebAPIError
+from pa_agent.web.formatting import (
+    VALID_LIMIT_LABELS,
+    frame_to_market_kline_bars,
+    sanitize_json_value,
+)
 from pa_agent.web.schemas import (
-    LimitLabel,
-    MarketKlineBar,
     MarketKlinesResponse,
     MarketSourceInfo,
     MarketSymbolItem,
@@ -65,7 +66,13 @@ ALLOWED_WEB_SOURCES: frozenset[WebSourceKind] = frozenset(
     }
 )
 ASHARE_FAMILY_SOURCES: frozenset[WebSourceKind] = frozenset({"ashare", "akshare", "tushare"})
-VALID_LIMIT_LABELS: frozenset[str] = frozenset({"", "涨停", "一字涨停", "跌停", "一字跌停"})
+__all__ = [
+    "ALLOWED_WEB_SOURCES",
+    "ASHARE_FAMILY_SOURCES",
+    "VALID_LIMIT_LABELS",
+    "MarketService",
+    "validate_web_source",
+]
 
 ASHARE_BUILTIN_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("000001", "平安银行"),
@@ -121,25 +128,6 @@ def validate_web_source(source: str) -> WebSourceKind:
         f"Unsupported web data source: {source!r}. Supported: {sorted(ALLOWED_WEB_SOURCES)}.",
         detail={"source": source, "allowed": sorted(ALLOWED_WEB_SOURCES)},
     )
-
-
-def _clean_float(val: float | None) -> float | None:
-    if val is None:
-        return None
-    f = float(val)
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
-
-
-def _sanitize_json_value(value: Any) -> Any:
-    if isinstance(value, float):
-        return None if (math.isnan(value) or math.isinf(value)) else value
-    if isinstance(value, dict):
-        return {k: _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v) for v in value]
-    return value
 
 
 def _default_universe_loader() -> tuple[list[str], dict[str, str]]:
@@ -481,60 +469,13 @@ class MarketService:
             for b in bars_raw
         }
 
-        limit_labels: list[str]
-        if kind in ASHARE_FAMILY_SOURCES:
-            limit_labels = limit_labels_for_frame(
-                frame.bars,
-                norm_symbol,
-                stock_name=display_name,
-            )
-        else:
-            limit_labels = [""] * len(frame.bars)
-
-        # Convert newest-first frame.bars -> strictly ascending oldest-first list
-        asc_rows: list[MarketKlineBar] = []
-        seen_times: set[int] = set()
-        prev_close: float | None = None
-
-        n_bars = len(frame.bars)
-        for idx in range(n_bars - 1, -1, -1):
-            bar = frame.bars[idx]
-            ts_ms = int(bar.ts_open)
-            ts_sec = ts_ms // 1000
-            if ts_sec in seen_times:
-                continue
-            seen_times.add(ts_sec)
-
-            amount, raw_pct = raw_meta_by_ts.get(ts_ms, (0.0, None))
-            pct_chg: float | None = _clean_float(raw_pct)
-            if pct_chg is None and prev_close is not None and prev_close > 0:
-                pct_chg = round((bar.close - prev_close) / prev_close * 100.0, 4)
-            prev_close = bar.close
-
-            raw_label = limit_labels[idx] if idx < len(limit_labels) else ""
-            safe_label: LimitLabel = (
-                cast(LimitLabel, raw_label) if raw_label in VALID_LIMIT_LABELS else ""
-            )
-
-            asc_rows.append(
-                MarketKlineBar(
-                    seq=bar.seq,
-                    time=ts_sec,
-                    ts_open_ms=ts_ms,
-                    open=bar.open,
-                    high=bar.high,
-                    low=bar.low,
-                    close=bar.close,
-                    volume=bar.volume,
-                    amount=amount,
-                    pct_chg=pct_chg,
-                    ema20=_clean_float(frame.indicators.ema20[idx]),
-                    atr14=_clean_float(frame.indicators.atr14[idx]),
-                    limit_label=safe_label,
-                )
-            )
-
-        program_features = _sanitize_json_value(build_program_features_dict(frame))
+        asc_rows = frame_to_market_kline_bars(
+            frame,
+            include_limit_labels=(kind in ASHARE_FAMILY_SOURCES),
+            stock_name=display_name,
+            raw_meta_by_ts=raw_meta_by_ts,
+        )
+        program_features = sanitize_json_value(build_program_features_dict(frame))
 
         return MarketKlinesResponse(
             source=kind,

@@ -33,6 +33,7 @@ import threading
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+from pa_agent.config.settings import validate_feishu_webhook_url
 from pa_agent.notify.types import HttpPostFn, NotifyTestResult
 from pa_agent.security.secrets import redact_secrets
 
@@ -438,13 +439,14 @@ def send_test_message(
     ).strip()
     secrets_to_mask = tuple(s for s in (resolved_url, resolved_secret) if s)
 
-    if not resolved_url or not resolved_url.startswith(("http://", "https://")):
+    webhook_err = validate_feishu_webhook_url(resolved_url, allow_empty=False)
+    if webhook_err:
         return NotifyTestResult(
             ok=False,
             channel="feishu",
             latency_ms=0,
             error_code="missing_config",
-            message="请先配置有效的飞书 Webhook URL（以 http:// 或 https:// 开头）。",
+            message=webhook_err,
         )
 
     payload: dict[str, Any] = {
