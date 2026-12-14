@@ -16,7 +16,7 @@ import pytest
 from pa_agent.ai.provider import CancelledError
 from pa_agent.config.settings import AIProviderSettings, Settings
 from pa_agent.orchestrator.free_chat import FreeChatSession
-from pa_agent.records.schema import AnalysisRecord, RecordMeta
+from pa_agent.records.schema import AnalysisRecord, FollowupTurn, RecordMeta
 from pa_agent.util.threading import CancelToken
 
 _REQUEST = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
@@ -224,5 +224,65 @@ def test_multi_turn_preserves_reasoning_for_mimo_and_bai_only(
         assert turn1_assistant.get("reasoning_content") == "turn-1 chain of thought"
     else:
         assert "reasoning_content" not in turn1_assistant
+
+
+def test_load_existing_turns_hydrates_context_advances_turn_and_honors_record_id_override():
+    client = MagicMock()
+    reply = _reply("第3轮延续回答")
+    reply.reasoning_content = "第3轮推理"
+    client.stream_chat.return_value = reply
+
+    pending_writer = MagicMock()
+    session = FreeChatSession(
+        base_record=_base_record(),
+        client=client,
+        assembler=MagicMock(),
+        pending_writer=pending_writer,
+        ledger=MagicMock(),
+        settings=_legacy_settings(),
+        record_id="2026-12-08_18-00-00_XAUUSD_15m",
+    )
+
+    prior_turns = [
+        FollowupTurn(
+            turn=1,
+            ts_ms=1_796_700_100_000,
+            user="第一问: 支撑在哪?",
+            ai_content="第一答: 看 2640 支撑。",
+            ai_reasoning="第一轮思考",
+            usage={"prompt_tokens": 50, "cached_prompt_tokens": 0, "completion_tokens": 20, "total_tokens": 70},
+            cancelled=False,
+        ),
+        FollowupTurn(
+            turn=2,
+            ts_ms=1_796_700_200_000,
+            user="被取消的一问",
+            ai_content="",
+            ai_reasoning=None,
+            usage={"prompt_tokens": 0, "cached_prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            cancelled=True,
+        ),
+    ]
+    session.load_existing_turns(prior_turns)
+
+    assert session.record_id == "2026-12-08_18-00-00_XAUUSD_15m"
+    assert session.turn_count == 2
+    assert len(session.history_full) == 2
+
+    session.send("那跌破 2640 怎么办?", CancelToken())
+
+    sent_messages = client.stream_chat.call_args.args[0]
+    assert any(m["role"] == "user" and m["content"] == "第一问: 支撑在哪?" for m in sent_messages)
+    assert any(m["role"] == "assistant" and m["content"] == "第一答: 看 2640 支撑。" for m in sent_messages)
+    assert not any(m.get("content") == "被取消的一问" for m in sent_messages)
+    assert sent_messages[-1] == {"role": "user", "content": "那跌破 2640 怎么办?"}
+
+    (written_record_id, written_turn), _ = pending_writer.append_followup.call_args
+    assert written_record_id == "2026-12-08_18-00-00_XAUUSD_15m"
+    assert written_turn.turn == 3
+    assert written_turn.ai_content == "第3轮延续回答"
+    assert written_turn.ai_reasoning == "第3轮推理"
+    assert session.last_persisted_turn == written_turn
+
 
 

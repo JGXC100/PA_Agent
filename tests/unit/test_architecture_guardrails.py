@@ -706,11 +706,15 @@ import pa_agent.notify.feishu_notifier
 import pa_agent.notify.pushplus_notifier
 import pa_agent.gui.analysis_presenter
 import pa_agent.demo.record_loader
+import pa_agent.orchestrator.free_chat
 import pa_agent.web
 import pa_agent.web.app
 import pa_agent.web.auth
 import pa_agent.web.jobs
+import pa_agent.web.records_service
+import pa_agent.web.store
 import pa_agent.web.routes.market
+import pa_agent.web.routes.records
 import pa_agent.web.routes.settings
 
 loaded_qt = [

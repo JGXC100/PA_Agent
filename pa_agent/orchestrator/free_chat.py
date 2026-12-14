@@ -7,14 +7,14 @@ Design reference: design.md §B.17
 """
 from __future__ import annotations
 
-import logging
 import json
-from typing import TYPE_CHECKING, Callable, Optional
+import logging
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from pa_agent.ai.prompt_assembler import PromptAssembler
-    from pa_agent.ai.provider import LLMClient
-    from pa_agent.ai.session_ledger import SessionTokenLedger
+    from pa_agent.ai.provider import AIUsage, LLMClient
     from pa_agent.config.settings import Settings
     from pa_agent.records.pending_writer import PendingWriter
 
@@ -24,6 +24,10 @@ from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
 
 logger = logging.getLogger(__name__)
+
+
+class _TokenLedgerProtocol(Protocol):
+    def add(self, usage: AIUsage) -> object: ...
 
 
 class FreeChatSession:
@@ -58,12 +62,13 @@ class FreeChatSession:
     def __init__(
         self,
         base_record: AnalysisRecord,
-        client: "LLMClient",
-        assembler: "PromptAssembler",
-        pending_writer: "PendingWriter",
-        ledger: "SessionTokenLedger",
-        settings: Optional["Settings"] = None,
-        kline_snapshot_fn: Optional[Callable[[], str]] = None,
+        client: LLMClient,
+        assembler: PromptAssembler,
+        pending_writer: PendingWriter,
+        ledger: _TokenLedgerProtocol,
+        settings: Settings | None = None,
+        kline_snapshot_fn: Callable[[], str] | None = None,
+        record_id: str | None = None,
     ) -> None:
         self._base_record = base_record
         self._client = client
@@ -75,6 +80,7 @@ class FreeChatSession:
 
         # Turn counter — incremented before each send so the first turn is 1.
         self._turn: int = 0
+        self._last_persisted_turn: FollowupTurn | None = None
 
         # Full history including reasoning_content (for UI display and
         # persistence).  Each entry is a plain dict with at least
@@ -83,7 +89,8 @@ class FreeChatSession:
         self._history_full: list[dict] = []
 
         # Canonical Record ID used for the JSONL sidecar file.
-        self._record_id: str = base_record.record_id
+        resolved_record_id = (record_id or "").strip()
+        self._record_id: str = resolved_record_id or base_record.record_id
 
         # ── Pre-build stable prefix (cached for all turns in this session) ────
         # These three messages are byte-for-byte identical across every turn of
@@ -102,6 +109,38 @@ class FreeChatSession:
     def record_id(self) -> str:
         """The canonical Record ID used to correlate the JSONL sidecar file."""
         return self._record_id
+
+    @property
+    def turn_count(self) -> int:
+        """Highest turn number observed or persisted in this session."""
+        return self._turn
+
+    @property
+    def last_persisted_turn(self) -> FollowupTurn | None:
+        """Most recent FollowupTurn persisted by :meth:`send`, if any."""
+        return self._last_persisted_turn
+
+    def load_existing_turns(self, turns: Sequence[FollowupTurn]) -> None:
+        """Hydrate prior persisted turns from ``{Record ID}.followups.jsonl``.
+
+        Advances the turn counter past every loaded turn (including cancelled ones)
+        while replaying only completed user/assistant exchanges into LLM context.
+        """
+        for item in turns:
+            if item.turn > self._turn:
+                self._turn = int(item.turn)
+            if item.cancelled:
+                continue
+            if not item.user and not item.ai_content:
+                continue
+            self._history_full.append({"role": "user", "content": item.user})
+            self._history_full.append(
+                {
+                    "role": "assistant",
+                    "content": item.ai_content,
+                    "reasoning_content": item.ai_reasoning,
+                }
+            )
 
     @staticmethod
     def _build_prefix(base_record: AnalysisRecord) -> list[dict]:
@@ -326,6 +365,7 @@ class FreeChatSession:
                 },
                 cancelled=True,
             )
+            self._last_persisted_turn = cancelled_turn
             self._pending_writer.append_followup(self._record_id, cancelled_turn)
             raise CancelledError("FreeChatSession.send cancelled before API call")
 
@@ -356,6 +396,7 @@ class FreeChatSession:
                 },
                 cancelled=True,
             )
+            self._last_persisted_turn = cancelled_turn
             self._pending_writer.append_followup(self._record_id, cancelled_turn)
             raise
 
@@ -386,6 +427,7 @@ class FreeChatSession:
             usage=usage_dict,
             cancelled=False,
         )
+        self._last_persisted_turn = followup_turn
         self._pending_writer.append_followup(self._record_id, followup_turn)
 
         logger.debug(

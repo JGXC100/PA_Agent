@@ -17,6 +17,7 @@ from pa_agent.web.analysis_service import (
     AnalysisService,
 )
 from pa_agent.web.jobs import JobManager, parse_after_id
+from pa_agent.web.store import WebStore
 
 router = APIRouter(prefix="/api/analysis", tags=["analysis"])
 
@@ -24,9 +25,14 @@ router = APIRouter(prefix="/api/analysis", tags=["analysis"])
 def _get_analysis_service(request: Request) -> AnalysisService:
     svc: AnalysisService | None = getattr(request.app.state, "analysis_service", None)
     if svc is None:
+        store = getattr(request.app.state, "web_store", None)
+        if not isinstance(store, WebStore):
+            store = WebStore()
+            request.app.state.web_store = store
         svc = AnalysisService(
             job_manager=request.app.state.job_manager,
             market_service=request.app.state.market_service,
+            store=store,
         )
         request.app.state.analysis_service = svc
     return svc
