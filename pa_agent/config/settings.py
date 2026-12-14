@@ -201,7 +201,77 @@ import logging
 import os
 from pathlib import Path
 
+from pa_agent.security.secrets import (
+    SecretDecryptionError,
+    decrypt_secret,
+    encrypt_secret,
+    is_encrypted_secret,
+)
+
 logger = logging.getLogger(__name__)
+
+_ENCRYPTED_SECRET_FIELDS: tuple[tuple[str, str], ...] = (
+    ("provider", "api_key"),
+    ("feishu", "secret"),
+    ("feishu", "app_secret"),
+    ("pushplus", "token"),
+    ("tushare", "token"),
+)
+
+_DECRYPT_ONLY_COMPAT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("feishu", "webhook_url"),
+)
+
+
+def _secret_key_path_for(settings_path: Path) -> Path:
+    return settings_path.parent / "secret.key"
+
+
+def _decrypt_persisted_secrets(raw: dict, settings_path: Path) -> None:
+    key_path = _secret_key_path_for(settings_path)
+    for section_name, field_name in (*_ENCRYPTED_SECRET_FIELDS, *_DECRYPT_ONLY_COMPAT_FIELDS):
+        section = raw.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        val = section.get(field_name)
+        if not isinstance(val, str) or not is_encrypted_secret(val):
+            continue
+        try:
+            section[field_name] = decrypt_secret(val, key_path=key_path)
+        except SecretDecryptionError:
+            logger.warning(
+                "Unable to decrypt settings.%s.%s (missing or mismatched %s); resetting to blank.",
+                section_name,
+                field_name,
+                key_path.name,
+            )
+            section[field_name] = ""
+
+
+def _encrypt_persisted_secrets(data: dict, settings_path: Path) -> None:
+    key_path = _secret_key_path_for(settings_path)
+    for section_name, field_name in _ENCRYPTED_SECRET_FIELDS:
+        section = data.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        val = section.get(field_name)
+        if isinstance(val, str) and val:
+            section[field_name] = encrypt_secret(val, key_path=key_path)
+
+
+def collect_settings_secrets(settings: Settings | None) -> tuple[str, ...]:
+    """Return non-empty sensitive credential strings from *settings* for log/error redaction."""
+    if settings is None:
+        return ()
+    candidates = (
+        settings.provider.api_key,
+        settings.feishu.webhook_url,
+        settings.feishu.secret,
+        settings.feishu.app_secret,
+        settings.pushplus.token,
+        settings.tushare.token,
+    )
+    return tuple(v.strip() for v in candidates if isinstance(v, str) and v.strip())
 
 
 def _migrate_legacy_feishu_json(raw: dict, settings_path: Path) -> bool:
@@ -239,6 +309,8 @@ def load_settings(path: Path | None = None) -> "Settings":
     """Load settings from *path* (default: SETTINGS_JSON_PATH).
 
     Returns default Settings and writes them to disk if the file is absent.
+    Transparently decrypts ``enc:v1:`` Fernet values while preserving full
+    backward compatibility with existing plaintext ``settings.json`` files.
     """
     from pa_agent.config.paths import SETTINGS_JSON_PATH
 
@@ -275,6 +347,7 @@ def load_settings(path: Path | None = None) -> "Settings":
     raw.setdefault("provider", {}).setdefault("api_key", "")
 
     migrated_feishu = _migrate_legacy_feishu_json(raw, path)
+    _decrypt_persisted_secrets(raw, path)
     settings = Settings.model_validate(raw)
     dirty = migrated_feishu
     if settings.pushplus.enabled and not settings.pushplus.token.strip():
@@ -291,12 +364,13 @@ def load_settings(path: Path | None = None) -> "Settings":
 
 
 def save_settings(settings: "Settings", path: Path | None = None) -> None:
-    """Persist settings to *path* (default: SETTINGS_JSON_PATH)."""
+    """Persist settings to *path* (default: SETTINGS_JSON_PATH) with encrypted secrets."""
     from pa_agent.config.paths import SETTINGS_JSON_PATH
 
     path = path or SETTINGS_JSON_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
 
     data = settings.model_dump()
+    _encrypt_persisted_secrets(data, path)
 
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
