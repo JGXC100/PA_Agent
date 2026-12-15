@@ -1,4 +1,9 @@
-export { DecisionCard, type DecisionCardProps } from './DecisionCard';
+export {
+  DecisionCard,
+  KronosAlignmentBadge,
+  type DecisionCardProps,
+  type KronosAlignmentBadgeProps,
+} from './DecisionCard';
 export {
   DecisionTraceTimeline,
   type DecisionTraceTimelineProps,

@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertTriangle,
   Brain,
   ChevronDown,
@@ -33,6 +34,7 @@ import {
   buildChartOverlays,
 } from '../components/decision';
 import { FollowupChatDrawer, RecordListPanel } from '../components/history';
+import { KronosSummaryCard } from '../components/kronos';
 import { useAuth } from '../stores/auth';
 import { usePreferences } from '../stores/preferences';
 
@@ -97,6 +99,7 @@ export function HistoryPage() {
   const [showLimitLabels, setShowLimitLabels] = useState<boolean>(true);
   const [showBarSeqMarkers, setShowBarSeqMarkers] = useState<boolean>(true);
   const [showOverlays, setShowOverlays] = useState<boolean>(true);
+  const [showKronosOverlay, setShowKronosOverlay] = useState<boolean>(true);
 
   // Debounce symbol search
   useEffect(() => {
@@ -292,6 +295,13 @@ export function HistoryPage() {
     [items, selectedRecordId],
   );
 
+  const savedKronosForecast = detail
+    ? detail.analysis.kronos_forecast ?? detail.kronos_forecast ?? null
+    : null;
+  const savedKronosAlignment = detail
+    ? detail.analysis.kronos_alignment ?? detail.kronos_alignment ?? null
+    : null;
+
   const workbenchHref = detail
     ? `/?source=${encodeURIComponent(detail.suggested_source)}&symbol=${encodeURIComponent(
         detail.symbol,
@@ -435,6 +445,14 @@ export function HistoryPage() {
                     <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] tabular-nums">
                       {detail.bars.length} 根 K 线快照
                     </span>
+                    {savedKronosForecast && (
+                      <span className="inline-flex items-center gap-1 rounded border border-violet-500/35 bg-violet-500/12 px-2 py-0.5 text-[10px] font-medium text-violet-700 tabular-nums dark:text-violet-300">
+                        <Activity className="h-3 w-3" />
+                        <span>
+                          Kronos-{savedKronosForecast.model_size} · +{savedKronosForecast.pred_len} 步
+                        </span>
+                      </span>
+                    )}
                     {detail.is_partial && (
                       <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-500 dark:text-amber-400">
                         <AlertTriangle className="h-3 w-3" />
@@ -523,6 +541,15 @@ export function HistoryPage() {
                             active: showOverlays,
                             toggle: () => setShowOverlays((v) => !v),
                           },
+                          ...(savedKronosForecast
+                            ? [
+                                {
+                                  label: 'Kronos 预测叠加',
+                                  active: showKronosOverlay,
+                                  toggle: () => setShowKronosOverlay((v) => !v),
+                                },
+                              ]
+                            : []),
                         ].map((chip) => (
                           <button
                             key={chip.label}
@@ -551,6 +578,8 @@ export function HistoryPage() {
                         showVolume={showVolume}
                         showLimitLabels={showLimitLabels}
                         showBarSeqMarkers={showBarSeqMarkers}
+                        kronosForecast={savedKronosForecast}
+                        showKronosOverlay={showKronosOverlay}
                         priceLines={chartOverlays.priceLines}
                         zones={chartOverlays.zones}
                         height={430}
@@ -562,6 +591,9 @@ export function HistoryPage() {
                       </div>
                     )}
                   </div>
+
+                  {/* Saved Kronos probabilistic summary card (replayed verbatim from Record ID snapshot) */}
+                  {savedKronosForecast && <KronosSummaryCard forecast={savedKronosForecast} />}
 
                   {/* Tabbed Replay Inspection Panel */}
                   <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]">
@@ -612,6 +644,7 @@ export function HistoryPage() {
                           decision={detail.analysis.decision}
                           recordId={detail.record_id}
                           exception={detail.analysis.exception}
+                          kronosAlignment={savedKronosAlignment}
                         />
                       )}
 

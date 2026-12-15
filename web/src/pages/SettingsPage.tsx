@@ -27,6 +27,8 @@ import {
   updateSettings,
   type DecisionStance,
   type KlineAdjustMode,
+  type KronosDevice,
+  type KronosModelSize,
   type NormalizationMode,
   type ProviderPreset,
   type ReasoningEffort,
@@ -36,6 +38,7 @@ import {
   type TestNotifyResponse,
   type WebSettingsDataSourceKind,
 } from '../api/settings';
+import { KronosSettingsSection, type KronosSettingsDraft } from '../components/kronos';
 import { useAuth } from '../stores/auth';
 import { useSettings } from '../stores/settings';
 
@@ -87,6 +90,18 @@ interface SettingsFormState {
   pushplus_enabled: boolean;
   pushplus_token_input: string;
   clear_pushplus_token: boolean;
+
+  // Kronos
+  kronos_model_size: KronosModelSize;
+  kronos_device: KronosDevice;
+  kronos_lookback: number;
+  kronos_pred_len: number;
+  kronos_sample_count: number;
+  kronos_temperature: number;
+  kronos_top_p: number;
+  kronos_inject_into_analysis: boolean;
+  kronos_hf_endpoint: string;
+  kronos_local_model_dir: string;
 }
 
 const REASONING_EFFORTS: readonly { value: ReasoningEffort; label: string }[] = [
@@ -179,6 +194,17 @@ function formFromSettings(data: SettingsResponse): SettingsFormState {
     pushplus_enabled: data.pushplus.enabled,
     pushplus_token_input: '',
     clear_pushplus_token: false,
+
+    kronos_model_size: data.kronos.model_size,
+    kronos_device: data.kronos.device,
+    kronos_lookback: data.kronos.lookback,
+    kronos_pred_len: data.kronos.pred_len,
+    kronos_sample_count: data.kronos.sample_count,
+    kronos_temperature: data.kronos.temperature,
+    kronos_top_p: data.kronos.top_p,
+    kronos_inject_into_analysis: data.kronos.inject_into_analysis,
+    kronos_hf_endpoint: data.kronos.hf_endpoint,
+    kronos_local_model_dir: data.kronos.local_model_dir,
   };
 }
 
@@ -381,6 +407,7 @@ export function SettingsPage() {
   const [pushPlusProbeError, setPushPlusProbeError] = useState<string | null>(null);
 
   const [showFeishuAppFields, setShowFeishuAppFields] = useState<boolean>(false);
+  const [kronosRefreshNonce, setKronosRefreshNonce] = useState<number>(0);
 
   const fetchSettings = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -531,6 +558,18 @@ export function SettingsPage() {
         token: form.tushare_token_input.trim() || undefined,
         clear_token: form.clear_tushare_token,
       },
+      kronos: {
+        model_size: form.kronos_model_size,
+        device: form.kronos_device,
+        lookback: form.kronos_lookback,
+        pred_len: form.kronos_pred_len,
+        sample_count: form.kronos_sample_count,
+        temperature: form.kronos_temperature,
+        top_p: form.kronos_top_p,
+        inject_into_analysis: form.kronos_inject_into_analysis,
+        hf_endpoint: form.kronos_hf_endpoint.trim(),
+        local_model_dir: form.kronos_local_model_dir.trim(),
+      },
     };
 
     try {
@@ -542,6 +581,7 @@ export function SettingsPage() {
       setBaseline(nextForm);
       setDataSourceTouched(false);
       setSaveSuccess('设置已加密持久化至 config/settings.json 并立即热生效。');
+      setKronosRefreshNonce((n) => n + 1);
     } catch (err) {
       setSaveError(describeError(err, '保存设置失败，请检查表单输入后重试。'));
     } finally {
@@ -608,6 +648,15 @@ export function SettingsPage() {
     } finally {
       setTestingPushPlus(false);
     }
+  };
+
+  const handleKronosDraftChange = <K extends keyof KronosSettingsDraft>(
+    key: K,
+    val: KronosSettingsDraft[K],
+  ) => {
+    setSaveError(null);
+    setSaveSuccess(null);
+    setForm((prev) => (prev ? { ...prev, [`kronos_${key}`]: val } : prev));
   };
 
   if (loading && !form) {
@@ -1340,7 +1389,26 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Section 3: Notification Channels & Live Test Push */}
+      {/* Section 3: Kronos K-Line Forecasting & Environment Readiness */}
+      <KronosSettingsSection
+        canLoad={canLoad}
+        refreshNonce={kronosRefreshNonce}
+        value={{
+          model_size: form.kronos_model_size,
+          device: form.kronos_device,
+          lookback: form.kronos_lookback,
+          pred_len: form.kronos_pred_len,
+          sample_count: form.kronos_sample_count,
+          temperature: form.kronos_temperature,
+          top_p: form.kronos_top_p,
+          inject_into_analysis: form.kronos_inject_into_analysis,
+          hf_endpoint: form.kronos_hf_endpoint,
+          local_model_dir: form.kronos_local_model_dir,
+        }}
+        onChange={handleKronosDraftChange}
+      />
+
+      {/* Section 4: Notification Channels & Live Test Push */}
       <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-5">
         <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-500">

@@ -39,10 +39,17 @@ def _get_records_service(request: Request) -> RecordsService:
             request.app.state.web_store = store
         job_manager: JobManager = request.app.state.job_manager
         records_dir = getattr(request.app.state, "records_dir", RECORDS_PENDING_DIR)
+        settings_svc = getattr(request.app.state, "settings_service", None)
+        settings_loader = (
+            settings_svc.load_current_settings
+            if settings_svc is not None and hasattr(settings_svc, "load_current_settings")
+            else None
+        )
         svc = RecordsService(
             store=store,
             job_manager=job_manager,
             records_dir=records_dir,
+            settings_loader=settings_loader,
         )
         request.app.state.records_service = svc
         return svc

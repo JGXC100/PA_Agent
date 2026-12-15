@@ -31,6 +31,8 @@ export type ThinkingProtocol =
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'max';
 export type KlineAdjustMode = 'qfq' | 'hfq' | 'none';
 export type NormalizationMode = 'strict' | 'lenient';
+export type KronosModelSize = 'mini' | 'small' | 'base';
+export type KronosDevice = 'auto' | 'cuda' | 'mps' | 'cpu';
 export type SettingsDataSourceKind =
   | 'mt5'
   | 'tradingview'
@@ -141,6 +143,19 @@ export interface TushareSettings {
   token_masked: string;
 }
 
+export interface KronosSettings {
+  model_size: KronosModelSize;
+  device: KronosDevice;
+  lookback: number;
+  pred_len: number;
+  sample_count: number;
+  temperature: number;
+  top_p: number;
+  inject_into_analysis: boolean;
+  hf_endpoint: string;
+  local_model_dir: string;
+}
+
 export interface SettingsResponse {
   provider: ProviderSettings;
   provider_profile: ProviderProfile;
@@ -151,6 +166,7 @@ export interface SettingsResponse {
   feishu: FeishuSettings;
   pushplus: PushPlusSettings;
   tushare: TushareSettings;
+  kronos: KronosSettings;
 }
 
 export interface SettingsUpdateRequest {
@@ -213,6 +229,18 @@ export interface SettingsUpdateRequest {
   tushare?: {
     token?: string;
     clear_token?: boolean;
+  };
+  kronos?: {
+    model_size?: KronosModelSize;
+    device?: KronosDevice;
+    lookback?: number;
+    pred_len?: number;
+    sample_count?: number;
+    temperature?: number;
+    top_p?: number;
+    inject_into_analysis?: boolean;
+    hf_endpoint?: string;
+    local_model_dir?: string;
   };
 }
 

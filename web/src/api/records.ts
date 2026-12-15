@@ -1,5 +1,6 @@
 import type { ProjectedAnalysisResult } from './analysis';
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
+import type { KronosAlignment, KronosForecastResult } from './kronos';
 import type {
   DecisionStance,
   JobStatus,
@@ -70,6 +71,8 @@ export interface RecordDetailResponse {
   bars: MarketKlineBar[];
   program_features: MarketProgramFeatures;
   analysis: ProjectedAnalysisResult;
+  kronos_forecast?: KronosForecastResult | null;
+  kronos_alignment?: KronosAlignment | null;
   followups: FollowupTurnItem[];
 }
 

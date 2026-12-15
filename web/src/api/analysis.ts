@@ -1,7 +1,8 @@
 import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
+import type { KronosAlignment, KronosForecastResult } from './kronos';
 import type { DecisionStance, JobStatus, NotifyChannel, WebSourceKind } from './types';
 
-export type { DecisionStance, JobStatus, NotifyChannel };
+export type { DecisionStance, JobStatus, KronosAlignment, KronosForecastResult, NotifyChannel };
 
 export type AnalysisMode = 'two_stage' | 'fast';
 
@@ -24,6 +25,14 @@ export type OverlayLevelKind = 'entry' | 'stop_loss' | 'tp1' | 'tp2';
 export type TraceNodeSource = 'program' | 'ai' | 'ai_override' | 'program_override';
 export type TerminalOutcome = 'trade' | 'wait' | 'reject' | 'proceed' | 'unknown';
 
+export interface AnalysisKronosNotice {
+  level: 'warning' | 'info';
+  code: string;
+  message: string;
+  install_hint?: string;
+  missing_packages?: string[];
+}
+
 export interface AnalysisRunRequest {
   source: WebSourceKind;
   symbol: string;
@@ -34,6 +43,9 @@ export interface AnalysisRunRequest {
   decision_stance?: DecisionStance;
   long_only?: boolean;
   use_incremental?: boolean;
+  include_kronos?: boolean;
+  kronos_pred_len?: number;
+  kronos_sample_count?: number;
 }
 
 export interface AnalysisRunCreatedResponse {
@@ -48,6 +60,7 @@ export interface AnalysisRunCreatedResponse {
   decision_stance: DecisionStance;
   long_only: boolean;
   use_incremental: boolean;
+  include_kronos?: boolean;
 }
 
 export interface ProjectedPriceLine {
@@ -244,6 +257,8 @@ export interface ProjectedAnalysisResult {
   prompt_files: ProjectedPromptFiles;
   stream_stages: ProjectedStreamStage[];
   exception: ProjectedException | null;
+  kronos_forecast?: KronosForecastResult | null;
+  kronos_alignment?: KronosAlignment | null;
 }
 
 export interface AnalysisRunStatusResponse {
@@ -259,6 +274,11 @@ export interface AnalysisRunStatusResponse {
   decision_stance: DecisionStance;
   long_only: boolean;
   use_incremental: boolean;
+  include_kronos?: boolean;
+  kronos_cached?: boolean;
+  kronos_notice?: AnalysisKronosNotice | null;
+  kronos_forecast?: KronosForecastResult | null;
+  kronos_alignment?: KronosAlignment | null;
   current_stage: AnalysisStageStatus;
   created_at_ms: number;
   started_at_ms: number | null;

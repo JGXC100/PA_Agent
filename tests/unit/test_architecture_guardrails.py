@@ -24,6 +24,7 @@ BASELINE_DESELECTS = TESTS_DIR / "baseline_deselects.txt"
 DEEPENED_PACKAGES: tuple[str, ...] = (
     "pa_agent.ai.adjudicator",
     "pa_agent.ai.provider",
+    "pa_agent.kronos",
     "pa_agent.orchestrator",
     "pa_agent.web",
 )
@@ -656,19 +657,19 @@ def _find_web_qt_import_violations(source: str, rel_path: str) -> list[str]:
 
 
 def test_web_package_has_no_direct_qt_imports_in_ast() -> None:
-    """AST guardrail: pa_agent/web must never directly import PyQt6 or pyqtgraph."""
-    web_dir = PA_AGENT_DIR / "web"
-    assert web_dir.is_dir(), "Expected pa_agent/web package directory to exist"
-    py_files = _iter_python_files(web_dir)
-    assert py_files, "Expected Python modules under pa_agent/web"
-
+    """AST guardrail: pa_agent/web and pa_agent/kronos must never directly import PyQt6 or pyqtgraph."""
+    qt_free_dirs = (PA_AGENT_DIR / "web", PA_AGENT_DIR / "kronos")
     violations: list[str] = []
-    for py_file in py_files:
-        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
-        source = py_file.read_text(encoding="utf-8-sig")
-        violations.extend(_find_web_qt_import_violations(source, rel_path))
+    for pkg_dir in qt_free_dirs:
+        assert pkg_dir.is_dir(), f"Expected Qt-free package directory to exist: {pkg_dir}"
+        py_files = _iter_python_files(pkg_dir)
+        assert py_files, f"Expected Python modules under {pkg_dir}"
+        for py_file in py_files:
+            rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+            source = py_file.read_text(encoding="utf-8-sig")
+            violations.extend(_find_web_qt_import_violations(source, rel_path))
 
-    assert not violations, "Direct Qt imports detected in pa_agent/web:\n" + "\n".join(violations)
+    assert not violations, "Direct Qt imports detected in Qt-free packages:\n" + "\n".join(violations)
 
     for forbidden in (
         "import PyQt6\n",
@@ -682,7 +683,7 @@ def test_web_package_has_no_direct_qt_imports_in_ast() -> None:
 
 
 def test_web_backend_and_qt_free_submodules_import_without_pyqt6_installed() -> None:
-    """Subprocess import-blocker proves zero transitive PyQt6/pyqtgraph imports across all of pa_agent/web."""
+    """Subprocess import-blocker proves zero PyQt6/pyqtgraph and zero eager torch imports across web & kronos."""
     import subprocess
     import sys
 
@@ -690,20 +691,27 @@ def test_web_backend_and_qt_free_submodules_import_without_pyqt6_installed() -> 
         _module_name_for_path(py_file)
         for py_file in _iter_python_files(PA_AGENT_DIR / "web")
     )
+    kronos_modules = sorted(
+        _module_name_for_path(py_file)
+        for py_file in _iter_python_files(PA_AGENT_DIR / "kronos")
+    )
     assert len(web_modules) >= 15, f"Expected full pa_agent/web module tree, got {web_modules}"
+    assert kronos_modules, "Expected pa_agent/kronos module tree to exist"
 
     probe = f"""
 import importlib
 import sys
 
-class _BlockQtFinder:
+class _BlockQtAndOptionalMLFinder:
     def find_spec(self, fullname, path=None, target=None):
         top = fullname.split(".", 1)[0]
         if top in {{"PyQt6", "pyqtgraph"}}:
             raise ModuleNotFoundError(f"Blocked Qt dependency in headless web test: {{fullname}}")
+        if top in {{"torch", "huggingface_hub", "einops", "safetensors"}}:
+            raise ModuleNotFoundError(f"Blocked optional Kronos ML dependency on import: {{fullname}}")
         return None
 
-sys.meta_path.insert(0, _BlockQtFinder())
+sys.meta_path.insert(0, _BlockQtAndOptionalMLFinder())
 
 import pa_agent.util.threading
 import pa_agent.util.mask_secret
@@ -715,8 +723,8 @@ import pa_agent.gui.analysis_presenter
 import pa_agent.demo.record_loader
 import pa_agent.orchestrator.free_chat
 
-web_modules = {web_modules!r}
-for mod_name in web_modules:
+all_modules = {[*kronos_modules, *web_modules]!r}
+for mod_name in all_modules:
     importlib.import_module(mod_name)
 
 from pa_agent.web import create_app
@@ -728,7 +736,12 @@ loaded_qt = [
     if name == "PyQt6" or name.startswith("PyQt6.") or name == "pyqtgraph" or name.startswith("pyqtgraph.")
 ]
 assert not loaded_qt, f"Qt modules leaked into sys.modules: {{loaded_qt}}"
-print(f"QT_FREE_OK:{{len(web_modules)}}")
+loaded_ml = [
+    name for name in sys.modules
+    if name.split(".", 1)[0] in {{"torch", "huggingface_hub", "einops", "safetensors"}}
+]
+assert not loaded_ml, f"Optional ML modules eagerly imported into sys.modules: {{loaded_ml}}"
+print(f"QT_FREE_OK:{{len(all_modules)}}")
 """
     proc = subprocess.run(
         [sys.executable, "-c", probe],
@@ -741,11 +754,11 @@ print(f"QT_FREE_OK:{{len(web_modules)}}")
         f"Qt-free import probe failed (rc={proc.returncode}):\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
-    assert f"QT_FREE_OK:{len(web_modules)}" in proc.stdout
+    assert f"QT_FREE_OK:{len(kronos_modules) + len(web_modules)}" in proc.stdout
 
 
 def test_pyproject_decouples_desktop_qt_from_core_and_exposes_web_extra() -> None:
-    """pyproject.toml moves PyQt6/pyqtgraph to desktop extra and defines web extra + CLI."""
+    """pyproject.toml isolates Qt to desktop extra, exposes web and optional kronos extras, and registers mypy scope."""
     import tomllib
 
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -760,12 +773,13 @@ def test_pyproject_decouples_desktop_qt_from_core_and_exposes_web_extra() -> Non
             token = req.split(";", 1)[0].strip()
             for sep in ("[", ">=", "<=", "==", "~=", "!=", ">", "<"):
                 token = token.split(sep, 1)[0]
-            names.add(token.strip().lower())
+            names.add(token.strip().lower().replace("-", "_"))
         return names
 
     core_names = _pkg_names(core_deps)
     assert "pyqt6" not in core_names, f"PyQt6 must not be a core dependency: {core_deps}"
     assert "pyqtgraph" not in core_names, f"pyqtgraph must not be a core dependency: {core_deps}"
+    assert "torch" not in core_names, f"torch must not be a core dependency: {core_deps}"
 
     desktop_names = _pkg_names(extras.get("desktop", []))
     assert {"pyqt6", "pyqtgraph"}.issubset(desktop_names), f"desktop extra incomplete: {extras.get('desktop')}"
@@ -773,9 +787,17 @@ def test_pyproject_decouples_desktop_qt_from_core_and_exposes_web_extra() -> Non
     web_names = _pkg_names(extras.get("web", []))
     assert {"fastapi", "uvicorn"}.issubset(web_names), f"web extra incomplete: {extras.get('web')}"
     assert "pyqt6" not in web_names and "pyqtgraph" not in web_names
+    assert "torch" not in web_names
+
+    kronos_names = _pkg_names(extras.get("kronos", []))
+    assert {"torch", "huggingface_hub", "einops", "safetensors"}.issubset(kronos_names), (
+        f"kronos extra incomplete: {extras.get('kronos')}"
+    )
+    assert "pyqt6" not in kronos_names and "pyqtgraph" not in kronos_names
 
     assert scripts.get("pa-agent-web") == "pa_agent.web.__main__:main"
     assert "pa_agent/web" in data["tool"]["mypy"]["files"]
+    assert "pa_agent/kronos" in data["tool"]["mypy"]["files"]
 
 
 def test_lazy_package_inits_preserve_public_exports_and_dir() -> None:

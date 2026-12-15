@@ -40,6 +40,13 @@ web = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
 ]
+# Kronos K 线时间序列基础模型推理依赖（可选；缺失时主程序与 Web 平台优雅降级）
+kronos = [
+    "torch>=2.0.0",
+    "huggingface_hub>=0.24",
+    "einops>=0.8",
+    "safetensors>=0.4",
+]
 # 交易记录 K 线图（缺失时静默跳过出图，不影响分析流程）
 charts = [
     "matplotlib>=3.8",
@@ -122,5 +129,6 @@ files = [
     "pa_agent/records/trade_logger.py",
     "pa_agent/scanner",
     "pa_agent/backtest",
+    "pa_agent/kronos",
     "pa_agent/web",
 ]

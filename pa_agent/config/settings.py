@@ -10,6 +10,8 @@ DataSourceKind = Literal[
 ]
 NormalizationMode = Literal["strict", "lenient"]
 ReasoningEffort = Literal["low", "medium", "high", "max"]
+KronosModelSize = Literal["mini", "small", "base"]
+KronosDevice = Literal["auto", "cuda", "mps", "cpu"]
 
 
 class AIProviderSettings(BaseModel):
@@ -153,6 +155,22 @@ class PushPlusSettings(BaseModel):
     token: str = ""
 
 
+class KronosSettings(BaseModel):
+    """Kronos K-line foundation model forecasting settings (persisted in settings.json)."""
+    model_config = ConfigDict(extra="ignore")
+
+    model_size: KronosModelSize = "small"
+    device: KronosDevice = "auto"
+    lookback: int = Field(default=400, ge=10, le=2048)
+    pred_len: int = Field(default=20, ge=1, le=120)
+    sample_count: int = Field(default=10, ge=1, le=30)
+    temperature: float = Field(default=1.0, gt=0.0, le=5.0)
+    top_p: float = Field(default=0.9, gt=0.0, le=1.0)
+    inject_into_analysis: bool = False
+    hf_endpoint: str = ""
+    local_model_dir: str = ""
+
+
 class Settings(BaseModel):
     """Root settings object persisted to config/settings.json."""
     model_config = ConfigDict(extra="ignore")
@@ -164,6 +182,7 @@ class Settings(BaseModel):
     feishu: FeishuSettings = Field(default_factory=FeishuSettings)
     pushplus: PushPlusSettings = Field(default_factory=PushPlusSettings)
     tushare: TushareSettings = Field(default_factory=TushareSettings)
+    kronos: KronosSettings = Field(default_factory=KronosSettings)
 
 
 def provider_api_key_configured(settings: Settings | None) -> bool:
@@ -209,6 +228,34 @@ def validate_feishu_webhook_url(url: str, *, allow_empty: bool = False) -> str |
     if cleaned.startswith(("http://", "https://")):
         return None
     return "飞书 Webhook URL 必须以 http:// 或 https:// 开头。"
+
+
+def _contains_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def validate_kronos_hf_endpoint(url: str) -> str | None:
+    """Return user-facing error text when a Kronos Hugging Face endpoint URL is invalid."""
+    raw = url or ""
+    if _contains_control_chars(raw):
+        return "Hugging Face 镜像地址不能包含控制字符。"
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not cleaned.startswith(("http://", "https://")):
+        return "Hugging Face 镜像地址必须以 http:// 或 https:// 开头 (例如 https://hf-mirror.com)。"
+    rest = cleaned.split("://", 1)[1].strip()
+    if not rest or rest.startswith("/"):
+        return "Hugging Face 镜像地址缺少有效主机名 (例如 https://hf-mirror.com)。"
+    return None
+
+
+def validate_kronos_local_model_dir(path: str) -> str | None:
+    """Return user-facing error text when a Kronos offline model directory path is invalid."""
+    raw = path or ""
+    if _contains_control_chars(raw):
+        return "本地离线模型目录路径不能包含控制字符。"
+    return None
 
 
 # ── Persistence ───────────────────────────────────────────────────────────────

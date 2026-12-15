@@ -52,6 +52,7 @@ logs/*
 records/*
 experience/*
 trade_records/*
+cache/
 *.log
 
 # Dev, tests, docs & editor artifacts not needed in runtime image
