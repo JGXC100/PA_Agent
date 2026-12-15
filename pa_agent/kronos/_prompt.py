@@ -40,7 +40,7 @@ def format_kronos_prompt_summary(result: KronosForecastResult) -> str:
         f"路径高/低区间 {hi_p90}/{lo_p10}, 离散度 {s.dispersion_pct:.2f}%\n"
         f"- 下根 T+1 分布: 看涨 {s.next_bar_bullish_pct:.0f}% / 看跌 {s.next_bar_bearish_pct:.0f}% / 持平 {s.next_bar_neutral_pct:.0f}%\n"
         "软参考约束: 仅供校准胜率、止盈目标、风险评估与观察要点, 严禁推翻 Stage 1 (Market Diagnosis) 结论、"
-        "跳过信号K/入场条件或违反 Stage Adjudicator 规则。"
+        "跳过信号K/入场条件或违反 Stage Adjudicator / Retry Cheat 规则。"
     )
 
 

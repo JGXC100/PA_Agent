@@ -29,10 +29,20 @@ def _get_analysis_service(request: Request) -> AnalysisService:
         if not isinstance(store, WebStore):
             store = WebStore()
             request.app.state.web_store = store
+        settings_svc = getattr(request.app.state, "settings_service", None)
+        settings_loader = (
+            settings_svc.load_current_settings
+            if settings_svc is not None and hasattr(settings_svc, "load_current_settings")
+            else None
+        )
+        pending_dir = getattr(request.app.state, "records_dir", None)
         svc = AnalysisService(
             job_manager=request.app.state.job_manager,
             market_service=request.app.state.market_service,
             store=store,
+            pending_dir=pending_dir,
+            settings_loader=settings_loader,
+            kronos_service=getattr(request.app.state, "kronos_service", None),
         )
         request.app.state.analysis_service = svc
     return svc

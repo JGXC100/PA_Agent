@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   Brain,
   GitBranch,
   Loader2,
@@ -10,6 +11,7 @@ import {
   Sparkles,
   Square,
   Target,
+  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -27,6 +29,7 @@ import {
   notifyAnalysisRun,
   startAnalysisRun,
   streamAnalysisRun,
+  type AnalysisKronosNotice,
   type AnalysisMode,
   type AnalysisRunStatusResponse,
   type AnalysisStageStatus,
@@ -263,10 +266,14 @@ export function WorkbenchPage() {
   const [decisionStance, setDecisionStance] = useState<DecisionStance>(initialStance);
   const [longOnly, setLongOnly] = useState<boolean>(initialSource === 'ashare');
   const [useIncremental, setUseIncremental] = useState<boolean>(true);
+  const [includeKronos, setIncludeKronos] = useState<boolean>(() =>
+    Boolean(settings?.kronos.inject_into_analysis),
+  );
 
   const userModifiedSourceRef = useRef<boolean>(false);
   const userModifiedBarsRef = useRef<boolean>(false);
   const userModifiedStanceRef = useRef<boolean>(false);
+  const userModifiedIncludeKronosRef = useRef<boolean>(false);
   const userModifiedKronosPredLenRef = useRef<boolean>(false);
   const userModifiedKronosSamplesRef = useRef<boolean>(false);
   const restoredJobAppliedRef = useRef<boolean>(false);
@@ -331,6 +338,9 @@ export function WorkbenchPage() {
   const [liveUsage, setLiveUsage] = useState<ProjectedUsage | null>(null);
   const [analysisResult, setAnalysisResult] = useState<ProjectedAnalysisResult | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisKronosNotice, setAnalysisKronosNotice] = useState<AnalysisKronosNotice | null>(
+    null,
+  );
   const [runRecordId, setRunRecordId] = useState<string | null>(null);
 
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -364,6 +374,9 @@ export function WorkbenchPage() {
       const nextSamples = clampKronosSampleCount(settings.kronos.sample_count);
       setKronosSampleCount(nextSamples);
       setKronosSampleInput(String(nextSamples));
+    }
+    if (!userModifiedIncludeKronosRef.current && !restoredJobAppliedRef.current) {
+      setIncludeKronos(Boolean(settings.kronos.inject_into_analysis));
     }
     if (restoredJobAppliedRef.current) return;
 
@@ -510,6 +523,7 @@ export function WorkbenchPage() {
   useEffect(() => {
     if (!canFetchMarket) return;
     setKronosError(null);
+    setAnalysisKronosNotice(null);
     const ctrl = new AbortController();
     void fetchKlines(source, symbol, timeframe, barsCount, exchange, ctrl.signal);
     return () => ctrl.abort();
@@ -522,12 +536,23 @@ export function WorkbenchPage() {
     setDecisionStance(snap.decision_stance);
     setLongOnly(snap.long_only);
     setUseIncremental(snap.use_incremental);
+    if (typeof snap.include_kronos === 'boolean') {
+      setIncludeKronos(snap.include_kronos);
+    }
+    setAnalysisKronosNotice(snap.kronos_notice ?? null);
     setAnalysisStage(snap.current_stage);
     setStage1Files(snap.stage1_files ?? []);
     setStage2Files(snap.stage2_files ?? []);
     setRunRecordId(snap.record_id ?? null);
     if (snap.usage) {
       setLiveUsage(snap.usage);
+    }
+    const snapKronos = snap.result?.kronos_forecast ?? snap.kronos_forecast ?? null;
+    if (snapKronos) {
+      setKronosForecast(snapKronos);
+      setKronosCached(Boolean(snap.kronos_cached));
+      setKronosError(null);
+      setShowKronosOverlay(true);
     }
     if (snap.result) {
       setAnalysisResult(snap.result);
@@ -636,12 +661,41 @@ export function WorkbenchPage() {
             if (parsedUsage) setLiveUsage(parsedUsage);
             break;
           }
+          case 'kronos_forecast': {
+            const fc = data.forecast as KronosForecastResult | undefined;
+            if (fc && typeof fc === 'object') {
+              setKronosForecast(fc);
+              setKronosCached(Boolean(data.cached));
+              setKronosError(null);
+              setShowKronosOverlay(true);
+            }
+            break;
+          }
+          case 'kronos_notice': {
+            const msg =
+              typeof data.message === 'string' && data.message
+                ? data.message
+                : 'Kronos 参考预测不可用，已自动回退纯价格行为分析';
+            setAnalysisKronosNotice({
+              level: data.level === 'info' ? 'info' : 'warning',
+              code: typeof data.code === 'string' ? data.code : 'kronos_preflight_failed',
+              message: msg,
+              install_hint: typeof data.install_hint === 'string' ? data.install_hint : undefined,
+              missing_packages: asStringArray(data.missing_packages),
+            });
+            break;
+          }
           case 'result': {
             const proj = data.result as ProjectedAnalysisResult | undefined;
             if (proj && typeof proj === 'object') {
               setAnalysisResult(proj);
               setRunRecordId(proj.record_id ?? null);
               if (proj.usage) setLiveUsage(proj.usage);
+              if (proj.kronos_forecast) {
+                setKronosForecast(proj.kronos_forecast);
+                setKronosError(null);
+                setShowKronosOverlay(true);
+              }
               setActivePanelTab('decision');
             }
             break;
@@ -749,6 +803,7 @@ export function WorkbenchPage() {
     sseAbortRef.current?.abort();
     lastEventIdRef.current = 0;
     setAnalysisError(null);
+    setAnalysisKronosNotice(null);
     setAnalysisResult(null);
     setRunRecordId(null);
     setStage1Reasoning('');
@@ -765,6 +820,7 @@ export function WorkbenchPage() {
     setActivePanelTab('stream');
 
     try {
+      const clampedSamples = clampKronosSampleCount(kronosSampleCount);
       const created = await startAnalysisRun({
         source,
         symbol: targetSymbol,
@@ -775,6 +831,13 @@ export function WorkbenchPage() {
         decision_stance: decisionStance,
         long_only: longOnly,
         use_incremental: analysisMode === 'two_stage' ? useIncremental : false,
+        include_kronos: includeKronos,
+        ...(includeKronos
+          ? {
+              kronos_pred_len: kronosPredLen,
+              kronos_sample_count: clampedSamples,
+            }
+          : {}),
       });
       setActiveJobId(created.job_id);
       writeStoredJob({
@@ -1326,6 +1389,27 @@ export function WorkbenchPage() {
                 {useIncremental ? '增量复用 · 开' : '全量重析'}
               </button>
             )}
+
+            {/* Kronos soft-reference injection toggle (synced with Settings default, overridable per run) */}
+            <button
+              type="button"
+              disabled={isAnalyzing}
+              onClick={() => {
+                userModifiedIncludeKronosRef.current = true;
+                setIncludeKronos((v) => !v);
+              }}
+              aria-pressed={includeKronos}
+              title="开启后，开始分析时会在预检阶段优先复用缓存或自动运行 Kronos，并仅向 Stage 2（及极速模式）注入软参考；Stage 1 保持纯价格行为"
+              className={[
+                'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-60',
+                includeKronos
+                  ? 'border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>{includeKronos ? '注入 Kronos 参考 · 开' : '注入 Kronos 参考'}</span>
+            </button>
           </div>
 
           {/* Kronos on-demand controls + Analysis Start/Stop CTA */}
@@ -1691,6 +1775,33 @@ export function WorkbenchPage() {
             </div>
           </div>
 
+          {analysisKronosNotice && (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+              <div className="flex min-w-0 items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 space-y-1">
+                  <div className="break-words leading-relaxed">{analysisKronosNotice.message}</div>
+                  {analysisKronosNotice.install_hint && (
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      安装命令：
+                      <code className="rounded border border-amber-500/30 bg-[var(--bg-panel)] px-1.5 py-0.5 font-mono text-[var(--text-primary)]">
+                        {analysisKronosNotice.install_hint}
+                      </code>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭 Kronos 提示"
+                onClick={() => setAnalysisKronosNotice(null)}
+                className="shrink-0 rounded p-0.5 text-amber-700/80 transition hover:bg-amber-500/15 hover:text-amber-900 dark:text-amber-300"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {analysisError && (
             <div className="flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-400">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1704,6 +1815,7 @@ export function WorkbenchPage() {
                 decision={analysisResult?.decision ?? null}
                 recordId={runRecordId ?? analysisResult?.record_id ?? null}
                 exception={analysisResult?.exception ?? null}
+                kronosAlignment={analysisResult?.kronos_alignment ?? null}
                 onNotify={activeJobId ? handleNotify : undefined}
               />
             )}

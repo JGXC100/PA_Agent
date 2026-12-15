@@ -29,6 +29,11 @@ from pa_agent.ai.decision_tree import (
 from pa_agent.data.datetime_ts import ts_open_to_ms
 from pa_agent.gui.analysis_presenter import AnalysisResultProjection, project_analysis_result
 from pa_agent.gui.support_resistance import chart_levels_from_stage1_diagnosis
+from pa_agent.kronos import (
+    KronosBias,
+    KronosForecastResult,
+    compute_kronos_alignment,
+)
 from pa_agent.scanner.models import FastScanResult
 from pa_agent.util.trade_metrics import (
     compute_risk_reward,
@@ -481,6 +486,41 @@ def _build_usage_payload(
     }
 
 
+def _resolve_kronos_projection(
+    kronos_forecast: KronosForecastResult | Mapping[str, Any] | None,
+    *,
+    actionable: bool,
+    order_direction: str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Serialize optional Kronos forecast and compute deterministic PA-vs-Kronos alignment."""
+    if kronos_forecast is None:
+        return None, None
+    if isinstance(kronos_forecast, KronosForecastResult):
+        forecast_dict: dict[str, Any] = kronos_forecast.model_dump(mode="json")
+    elif isinstance(kronos_forecast, Mapping):
+        forecast_dict = dict(kronos_forecast)
+    else:
+        return None, None
+
+    summary = forecast_dict.get("summary")
+    raw_bias = (
+        str(summary.get("bias") or "").strip().lower()
+        if isinstance(summary, Mapping)
+        else ""
+    )
+    kronos_bias: KronosBias
+    if raw_bias == "bullish":
+        kronos_bias = "bullish"
+    elif raw_bias == "bearish":
+        kronos_bias = "bearish"
+    else:
+        kronos_bias = "neutral"
+
+    pa_dir_input = order_direction if actionable else None
+    alignment = compute_kronos_alignment(pa_dir_input, kronos_bias)
+    return forecast_dict, alignment.model_dump(mode="json")
+
+
 def project_analysis_record(
     record: Any,
     *,
@@ -490,6 +530,7 @@ def project_analysis_record(
     long_only: bool = False,
     secrets: tuple[str, ...] = (),
     projection: AnalysisResultProjection | None = None,
+    kronos_forecast: KronosForecastResult | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project a two-stage ``AnalysisRecord`` into a JSON-serializable Web payload."""
     resolved_projection = projection or project_analysis_result(
@@ -771,6 +812,17 @@ def project_analysis_record(
     meta = getattr(record, "meta", None)
     record_id = getattr(record, "record_id", None)
 
+    effective_kronos = (
+        kronos_forecast
+        if kronos_forecast is not None
+        else getattr(record, "kronos_forecast", None)
+    )
+    kronos_forecast_dict, kronos_alignment_dict = _resolve_kronos_projection(
+        effective_kronos,
+        actionable=actionable,
+        order_direction=order_direction,
+    )
+
     return sanitize_json_value(
         {
             "mode": "two_stage",
@@ -793,6 +845,8 @@ def project_analysis_record(
             "prompt_files": prompt_files,
             "stream_stages": stream_stages,
             "exception": exception_view,
+            "kronos_forecast": kronos_forecast_dict,
+            "kronos_alignment": kronos_alignment_dict,
         }
     )
 
@@ -806,6 +860,7 @@ def project_fast_scan_result(
     reasoning: str = "",
     raw_content: str = "",
     secrets: tuple[str, ...] = (),
+    kronos_forecast: KronosForecastResult | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project a single-stage ``FastScanResult`` into the unified Web analysis payload."""
     stance = normalize_stance(decision_stance)
@@ -962,6 +1017,12 @@ def project_fast_scan_result(
         }
     ]
 
+    kronos_forecast_dict, kronos_alignment_dict = _resolve_kronos_projection(
+        kronos_forecast,
+        actionable=actionable,
+        order_direction=order_dir,
+    )
+
     bar_count = len(getattr(frame, "bars", ()) or ())
     return sanitize_json_value(
         {
@@ -1016,5 +1077,7 @@ def project_fast_scan_result(
             },
             "stream_stages": stream_stages,
             "exception": exception_view,
+            "kronos_forecast": kronos_forecast_dict,
+            "kronos_alignment": kronos_alignment_dict,
         }
     )

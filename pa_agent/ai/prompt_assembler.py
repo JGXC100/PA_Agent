@@ -994,6 +994,7 @@ class PromptAssembler:
         experience_entries: list[Any],
         *,
         decision_stance: str = "conservative",
+        kronos_summary_text: str | None = None,
     ) -> list[dict]:
         """Build a standalone Stage 2 request (kept for tests/tools)."""
         system_content = self._build_stage2_system_prompt()
@@ -1004,6 +1005,7 @@ class PromptAssembler:
             experience_entries=experience_entries,
             decision_stance=decision_stance,
             enable_next_bar_prediction=False,
+            kronos_summary_text=kronos_summary_text,
         )
         return [
             {"role": "system", "content": system_content},
@@ -1072,6 +1074,7 @@ class PromptAssembler:
         provider_settings: Any | None = None,
         use_prefix_chain: bool | None = None,
         structure_flip_cooldown_bars: int = 3,
+        kronos_summary_text: str | None = None,
     ) -> list[dict]:
         """Build Stage 2 messages, optionally chaining after Stage 1 for KV cache.
 
@@ -1100,6 +1103,7 @@ class PromptAssembler:
             enable_next_bar_prediction=enable_next_bar_prediction,
             omit_kline_block=chain_after_s1,
             structure_flip_cooldown_bars=structure_flip_cooldown_bars,
+            kronos_summary_text=kronos_summary_text,
         )
 
         if chain_after_s1:
@@ -1149,6 +1153,7 @@ class PromptAssembler:
         enable_next_bar_prediction: bool = False,
         omit_kline_block: bool = False,
         structure_flip_cooldown_bars: int = 3,
+        kronos_summary_text: str | None = None,
     ) -> str:
         """Build the Stage 2 task turn for standalone or prefix-chain mode."""
         from pa_agent.ai.decision_continuity import (
@@ -1266,6 +1271,13 @@ class PromptAssembler:
             if omit_kline_block
             else "本消息下方附有完整 K 线表与几何特征。\n\n"
         )
+        kronos_block = ""
+        if kronos_summary_text and kronos_summary_text.strip():
+            kronos_block = (
+                "## Kronos 量化统计软参考 (仅辅助参考, 不得覆盖阶段一结论)\n\n"
+                f"{kronos_summary_text.strip()}\n\n"
+            )
+
         return (
             f"{_STAGE2_API_TASK_RULE}\n\n"
             "## 阶段二任务\n\n"
@@ -1276,6 +1288,7 @@ class PromptAssembler:
             f"{s1_section}"
             f"{kline_block}"
             f"{prev_pred_block + chr(10) if prev_pred_block else ''}"
+            f"{kronos_block}"
             f"{_STAGE2_TAIL_REMINDER}"
         )
 

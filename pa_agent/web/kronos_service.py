@@ -397,6 +397,14 @@ class KronosWebService:
         if cancel_token is not None and cancel_token.is_set():
             raise KronosCancelledError("Kronos 预测已取消。")
 
+        # Fail fast before fetching independent lookback bars when optional [kronos] deps are absent
+        readiness = self._core.get_status(effective)
+        if not readiness.available:
+            raise KronosDependencyError(
+                tuple(readiness.missing_packages),
+                install_hint=readiness.install_hint,
+            )
+
         # 2. Fetch independent closed-bar lookback window (without chart 500-bar cap)
         if on_stage is not None:
             on_stage(
