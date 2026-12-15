@@ -38,17 +38,7 @@ import {
   type ProjectedUsage,
 } from '../api/analysis';
 import { ApiError, webApi } from '../api/client';
-import {
-  cancelKronosForecast,
-  getKronosForecastJob,
-  getKronosStatus,
-  startKronosForecast,
-  streamKronosForecast,
-  type KronosForecastJobResponse,
-  type KronosForecastResult,
-  type KronosForecastStage,
-  type KronosStatusSnapshot,
-} from '../api/kronos';
+import type { KronosForecastResult } from '../api/kronos';
 import type {
   MarketKlinesResponse,
   MarketSourceInfo,
@@ -63,14 +53,18 @@ import {
   StreamingPanel,
   buildChartOverlays,
 } from '../components/decision';
-import { KronosSummaryCard } from '../components/kronos';
+import {
+  KronosSummaryCard,
+  clampKronosSampleCount,
+  resolveWorkbenchExchange,
+  useKronosForecast,
+} from '../components/kronos';
 import { useAuth } from '../stores/auth';
 import { usePreferences } from '../stores/preferences';
 import { useSettings } from '../stores/settings';
 
 const QUICK_TIMEFRAMES = ['15m', '1h', '4h', '1d', '1w'] as const;
 const BAR_COUNT_OPTIONS = [60, 100, 120, 200, 300] as const;
-const KRONOS_HORIZON_OPTIONS = [5, 10, 20, 30, 60] as const;
 
 const STANCE_OPTIONS: readonly { value: DecisionStance; label: string }[] = [
   { value: 'conservative', label: '保守' },
@@ -199,16 +193,6 @@ function clampWorkbenchBars(raw: number | undefined): number {
   return Math.max(10, Math.min(500, Math.round(raw)));
 }
 
-function clampKronosPredLen(raw: number | undefined): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 20;
-  return Math.max(1, Math.min(120, Math.round(raw)));
-}
-
-function clampKronosSampleCount(raw: number | undefined): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 10;
-  return Math.max(1, Math.min(30, Math.round(raw)));
-}
-
 function isV1WebSource(raw: string | null | undefined): raw is 'ashare' | 'tradingview' {
   return raw === 'ashare' || raw === 'tradingview';
 }
@@ -274,8 +258,6 @@ export function WorkbenchPage() {
   const userModifiedBarsRef = useRef<boolean>(false);
   const userModifiedStanceRef = useRef<boolean>(false);
   const userModifiedIncludeKronosRef = useRef<boolean>(false);
-  const userModifiedKronosPredLenRef = useRef<boolean>(false);
-  const userModifiedKronosSamplesRef = useRef<boolean>(false);
   const restoredJobAppliedRef = useRef<boolean>(false);
 
   const canFetchMarket =
@@ -287,29 +269,6 @@ export function WorkbenchPage() {
   const [showLimitLabels, setShowLimitLabels] = useState<boolean>(true);
   const [showBarSeqMarkers, setShowBarSeqMarkers] = useState<boolean>(true);
   const [showAnalysisOverlays, setShowAnalysisOverlays] = useState<boolean>(true);
-  const [showKronosOverlay, setShowKronosOverlay] = useState<boolean>(true);
-
-  // On-demand Kronos forecasting state (never auto-triggered on symbol/timeframe switch)
-  const [kronosStatus, setKronosStatus] = useState<KronosStatusSnapshot | null>(null);
-  const [kronosPredLen, setKronosPredLen] = useState<number>(() =>
-    clampKronosPredLen(settings?.kronos.pred_len),
-  );
-  const [kronosSampleCount, setKronosSampleCount] = useState<number>(() =>
-    clampKronosSampleCount(settings?.kronos.sample_count),
-  );
-  const [kronosSampleInput, setKronosSampleInput] = useState<string>(() =>
-    String(clampKronosSampleCount(settings?.kronos.sample_count)),
-  );
-  const [kronosJobId, setKronosJobId] = useState<string | null>(null);
-  const [isKronosRunning, setIsKronosRunning] = useState<boolean>(false);
-  const [isKronosCancelling, setIsKronosCancelling] = useState<boolean>(false);
-  const [kronosStage, setKronosStage] = useState<KronosForecastStage | null>(null);
-  const [kronosStageMessage, setKronosStageMessage] = useState<string>('');
-  const [kronosForecast, setKronosForecast] = useState<KronosForecastResult | null>(null);
-  const [kronosCached, setKronosCached] = useState<boolean>(false);
-  const [kronosError, setKronosError] = useState<string | null>(null);
-  const kronosSseAbortRef = useRef<AbortController | null>(null);
-  const kronosLastEventIdRef = useRef<number>(0);
 
   // Symbol dropdown search state
   const [suggestions, setSuggestions] = useState<MarketSymbolItem[]>([]);
@@ -321,6 +280,19 @@ export function WorkbenchPage() {
   const [klineData, setKlineData] = useState<MarketKlinesResponse | null>(null);
   const [loadingKlines, setLoadingKlines] = useState<boolean>(false);
   const [klineError, setKlineError] = useState<string | null>(null);
+
+  // On-demand Kronos forecasting state (never auto-triggered on symbol/timeframe switch)
+  const kronos = useKronosForecast({
+    canFetchMarket,
+    settings,
+    source,
+    symbol,
+    exchange,
+    timeframe,
+    barsCount,
+    klineData,
+  });
+  const applyExternalKronosForecast = kronos.applyExternalForecast;
 
   // Live streaming analysis state
   const [activePanelTab, setActivePanelTab] = useState<PanelTab>('decision');
@@ -358,23 +330,9 @@ export function WorkbenchPage() {
     return Array.from(opts).sort((a, b) => a - b);
   }, [barsCount]);
 
-  const kronosHorizonOptions = useMemo(() => {
-    const opts = new Set<number>(KRONOS_HORIZON_OPTIONS);
-    opts.add(kronosPredLen);
-    return Array.from(opts).sort((a, b) => a - b);
-  }, [kronosPredLen]);
-
   // Honor saved defaults from global settings store when not overridden by URL params or user edits
   useEffect(() => {
     if (!settings) return;
-    if (!userModifiedKronosPredLenRef.current) {
-      setKronosPredLen(clampKronosPredLen(settings.kronos.pred_len));
-    }
-    if (!userModifiedKronosSamplesRef.current) {
-      const nextSamples = clampKronosSampleCount(settings.kronos.sample_count);
-      setKronosSampleCount(nextSamples);
-      setKronosSampleInput(String(nextSamples));
-    }
     if (!userModifiedIncludeKronosRef.current && !restoredJobAppliedRef.current) {
       setIncludeKronos(Boolean(settings.kronos.inject_into_analysis));
     }
@@ -411,25 +369,12 @@ export function WorkbenchPage() {
     hasExplicitSymbolParam,
   ]);
 
-  // Clean up active SSE connections on unmount
+  // Clean up active analysis SSE connection on unmount
   useEffect(() => {
     return () => {
       sseAbortRef.current?.abort();
-      kronosSseAbortRef.current?.abort();
     };
   }, []);
-
-  // Probe read-only Kronos environment readiness once authenticated (never triggers inference)
-  useEffect(() => {
-    if (!canFetchMarket) return;
-    const ctrl = new AbortController();
-    getKronosStatus(ctrl.signal)
-      .then((snap) => setKronosStatus(snap))
-      .catch(() => {
-        // Non-fatal: pure PA workbench remains unaffected if status probe fails
-      });
-    return () => ctrl.abort();
-  }, [canFetchMarket]);
 
   // Load enabled sources from backend once authenticated
   useEffect(() => {
@@ -522,7 +467,6 @@ export function WorkbenchPage() {
 
   useEffect(() => {
     if (!canFetchMarket) return;
-    setKronosError(null);
     setAnalysisKronosNotice(null);
     const ctrl = new AbortController();
     void fetchKlines(source, symbol, timeframe, barsCount, exchange, ctrl.signal);
@@ -530,65 +474,65 @@ export function WorkbenchPage() {
   }, [canFetchMarket, source, symbol, timeframe, barsCount, exchange, fetchKlines]);
 
   // Hydrate full snapshot from GET /api/analysis/runs/{job_id}
-  const hydrateSnapshot = useCallback((snap: AnalysisRunStatusResponse) => {
-    setActiveJobId(snap.job_id);
-    setAnalysisMode(snap.mode);
-    setDecisionStance(snap.decision_stance);
-    setLongOnly(snap.long_only);
-    setUseIncremental(snap.use_incremental);
-    if (typeof snap.include_kronos === 'boolean') {
-      setIncludeKronos(snap.include_kronos);
-    }
-    setAnalysisKronosNotice(snap.kronos_notice ?? null);
-    setAnalysisStage(snap.current_stage);
-    setStage1Files(snap.stage1_files ?? []);
-    setStage2Files(snap.stage2_files ?? []);
-    setRunRecordId(snap.record_id ?? null);
-    if (snap.usage) {
-      setLiveUsage(snap.usage);
-    }
-    const snapKronos = snap.result?.kronos_forecast ?? snap.kronos_forecast ?? null;
-    if (snapKronos) {
-      setKronosForecast(snapKronos);
-      setKronosCached(Boolean(snap.kronos_cached));
-      setKronosError(null);
-      setShowKronosOverlay(true);
-    }
-    if (snap.result) {
-      setAnalysisResult(snap.result);
-      const s1Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage1');
-      const s2Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage2');
-      if (s1Stage) {
-        setStage1Reasoning((prev) => prev || s1Stage.reasoning || '');
-        setStage1Content((prev) => prev || s1Stage.content_json || '');
+  const hydrateSnapshot = useCallback(
+    (snap: AnalysisRunStatusResponse) => {
+      setActiveJobId(snap.job_id);
+      setAnalysisMode(snap.mode);
+      setDecisionStance(snap.decision_stance);
+      setLongOnly(snap.long_only);
+      setUseIncremental(snap.use_incremental);
+      if (typeof snap.include_kronos === 'boolean') {
+        setIncludeKronos(snap.include_kronos);
       }
-      if (s2Stage) {
-        setStage2Reasoning((prev) => prev || s2Stage.reasoning || '');
-        setStage2Content((prev) => prev || s2Stage.content_json || '');
+      setAnalysisKronosNotice(snap.kronos_notice ?? null);
+      setAnalysisStage(snap.current_stage);
+      setStage1Files(snap.stage1_files ?? []);
+      setStage2Files(snap.stage2_files ?? []);
+      setRunRecordId(snap.record_id ?? null);
+      if (snap.usage) {
+        setLiveUsage(snap.usage);
       }
-      if (snap.result.usage) {
-        setLiveUsage(snap.result.usage);
+      const snapKronos = snap.result?.kronos_forecast ?? snap.kronos_forecast ?? null;
+      if (snapKronos) {
+        applyExternalKronosForecast(snapKronos, Boolean(snap.kronos_cached));
       }
-    }
-    if (snap.status === 'completed') {
-      setIsAnalyzing(false);
-      setIsCancelling(false);
-      setAnalysisError(null);
-      setActivePanelTab('decision');
-    } else if (snap.status === 'cancelled') {
-      setIsAnalyzing(false);
-      setIsCancelling(false);
-      setStageMessage('分析已取消');
-    } else if (snap.status === 'failed') {
-      setIsAnalyzing(false);
-      setIsCancelling(false);
-      const msg =
-        (snap.error && typeof snap.error.message === 'string' && snap.error.message) ||
-        snap.result?.exception?.detail ||
-        '分析执行失败';
-      setAnalysisError(msg);
-    }
-  }, []);
+      if (snap.result) {
+        setAnalysisResult(snap.result);
+        const s1Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage1');
+        const s2Stage = snap.result.stream_stages?.find((s) => s.stage === 'stage2');
+        if (s1Stage) {
+          setStage1Reasoning((prev) => prev || s1Stage.reasoning || '');
+          setStage1Content((prev) => prev || s1Stage.content_json || '');
+        }
+        if (s2Stage) {
+          setStage2Reasoning((prev) => prev || s2Stage.reasoning || '');
+          setStage2Content((prev) => prev || s2Stage.content_json || '');
+        }
+        if (snap.result.usage) {
+          setLiveUsage(snap.result.usage);
+        }
+      }
+      if (snap.status === 'completed') {
+        setIsAnalyzing(false);
+        setIsCancelling(false);
+        setAnalysisError(null);
+        setActivePanelTab('decision');
+      } else if (snap.status === 'cancelled') {
+        setIsAnalyzing(false);
+        setIsCancelling(false);
+        setStageMessage('分析已取消');
+      } else if (snap.status === 'failed') {
+        setIsAnalyzing(false);
+        setIsCancelling(false);
+        const msg =
+          (snap.error && typeof snap.error.message === 'string' && snap.error.message) ||
+          snap.result?.exception?.detail ||
+          '分析执行失败';
+        setAnalysisError(msg);
+      }
+    },
+    [applyExternalKronosForecast],
+  );
 
   // Attach SSE listener with reload-safe replay & terminal snapshot fallback
   const attachSSE = useCallback(
@@ -664,10 +608,7 @@ export function WorkbenchPage() {
           case 'kronos_forecast': {
             const fc = data.forecast as KronosForecastResult | undefined;
             if (fc && typeof fc === 'object') {
-              setKronosForecast(fc);
-              setKronosCached(Boolean(data.cached));
-              setKronosError(null);
-              setShowKronosOverlay(true);
+              applyExternalKronosForecast(fc, Boolean(data.cached));
             }
             break;
           }
@@ -692,9 +633,7 @@ export function WorkbenchPage() {
               setRunRecordId(proj.record_id ?? null);
               if (proj.usage) setLiveUsage(proj.usage);
               if (proj.kronos_forecast) {
-                setKronosForecast(proj.kronos_forecast);
-                setKronosError(null);
-                setShowKronosOverlay(true);
+                applyExternalKronosForecast(proj.kronos_forecast);
               }
               setActivePanelTab('decision');
             }
@@ -748,7 +687,7 @@ export function WorkbenchPage() {
         // Handled via onError callback
       });
     },
-    [hydrateSnapshot],
+    [hydrateSnapshot, applyExternalKronosForecast],
   );
 
   // Restore active or recently finished job from sessionStorage on page reload
@@ -820,13 +759,14 @@ export function WorkbenchPage() {
     setActivePanelTab('stream');
 
     try {
-      const clampedSamples = clampKronosSampleCount(kronosSampleCount);
+      const clampedSamples = clampKronosSampleCount(kronos.sampleCount);
+      const targetExchange = resolveWorkbenchExchange(source, exchange, klineData?.exchange);
       const created = await startAnalysisRun({
         source,
         symbol: targetSymbol,
-        timeframe,
+        timeframe: klineData?.timeframe ?? timeframe,
         bars: barsCount,
-        exchange: source === 'tradingview' ? exchange : '',
+        exchange: targetExchange,
         mode: analysisMode,
         decision_stance: decisionStance,
         long_only: longOnly,
@@ -834,7 +774,7 @@ export function WorkbenchPage() {
         include_kronos: includeKronos,
         ...(includeKronos
           ? {
-              kronos_pred_len: kronosPredLen,
+              kronos_pred_len: kronos.predLen,
               kronos_sample_count: clampedSamples,
             }
           : {}),
@@ -878,203 +818,6 @@ export function WorkbenchPage() {
     }
     return notifyAnalysisRun(activeJobId);
   }, [activeJobId]);
-
-  // Hydrate completed/failed/cancelled Kronos forecast snapshot
-  const hydrateKronosJob = useCallback((snap: KronosForecastJobResponse) => {
-    setKronosJobId(snap.job_id);
-    setKronosStage(snap.current_stage);
-    if (snap.status === 'completed' && snap.result) {
-      setKronosForecast(snap.result);
-      setKronosCached(Boolean(snap.cached));
-      setKronosError(null);
-      setIsKronosRunning(false);
-      setIsKronosCancelling(false);
-      setShowKronosOverlay(true);
-    } else if (snap.status === 'cancelled') {
-      setIsKronosRunning(false);
-      setIsKronosCancelling(false);
-      setKronosStageMessage('Kronos 预测已取消');
-    } else if (snap.status === 'failed') {
-      setIsKronosRunning(false);
-      setIsKronosCancelling(false);
-      const msg =
-        (snap.error && typeof snap.error.message === 'string' && snap.error.message) ||
-        'Kronos 预测执行失败';
-      setKronosError(msg);
-    }
-  }, []);
-
-  const attachKronosSSE = useCallback(
-    (jobId: string, afterId: number, retryAllowed = true) => {
-      kronosSseAbortRef.current?.abort();
-      const ctrl = new AbortController();
-      kronosSseAbortRef.current = ctrl;
-
-      let sawTerminal = false;
-
-      const handleFrame = (frame: SSEEventFrame) => {
-        if (frame.id > kronosLastEventIdRef.current) {
-          kronosLastEventIdRef.current = frame.id;
-        }
-        const data = frame.data ?? {};
-        const ev = frame.event as KronosForecastStage;
-        if (typeof data.message === 'string' && data.message) {
-          setKronosStageMessage(data.message);
-        }
-        switch (ev) {
-          case 'queued':
-          case 'fetching_bars':
-          case 'loading_model':
-          case 'predicting': {
-            setKronosStage(ev);
-            break;
-          }
-          case 'completed': {
-            sawTerminal = true;
-            setKronosStage('completed');
-            setIsKronosRunning(false);
-            setIsKronosCancelling(false);
-            setKronosError(null);
-            const result = data.result as KronosForecastResult | undefined;
-            if (result && typeof result === 'object') {
-              setKronosForecast(result);
-              setKronosCached(Boolean(data.cached));
-              setShowKronosOverlay(true);
-            }
-            break;
-          }
-          case 'cancelled': {
-            sawTerminal = true;
-            setKronosStage('cancelled');
-            setIsKronosRunning(false);
-            setIsKronosCancelling(false);
-            break;
-          }
-          case 'failed': {
-            sawTerminal = true;
-            setKronosStage('failed');
-            setIsKronosRunning(false);
-            setIsKronosCancelling(false);
-            const errObj = data.error as Record<string, unknown> | undefined;
-            const msg =
-              (errObj && typeof errObj.message === 'string' && errObj.message) ||
-              (typeof data.message === 'string' && data.message) ||
-              'Kronos 预测执行失败';
-            setKronosError(msg);
-            break;
-          }
-          default:
-            break;
-        }
-      };
-
-      void streamKronosForecast(jobId, {
-        afterId,
-        signal: ctrl.signal,
-        onEvent: handleFrame,
-        onDone: () => {
-          if (!sawTerminal) {
-            void getKronosForecastJob(jobId)
-              .then((snap) => hydrateKronosJob(snap))
-              .catch(() => setIsKronosRunning(false));
-          }
-        },
-        onError: () => {
-          if (ctrl.signal.aborted) return;
-          void getKronosForecastJob(jobId)
-            .then((snap) => {
-              if (
-                snap.status === 'completed' ||
-                snap.status === 'cancelled' ||
-                snap.status === 'failed'
-              ) {
-                hydrateKronosJob(snap);
-              } else if (retryAllowed) {
-                attachKronosSSE(jobId, kronosLastEventIdRef.current, false);
-              } else {
-                setIsKronosRunning(false);
-                setKronosError('Kronos 实时进度流中断，请重新发起预测');
-              }
-            })
-            .catch(() => setIsKronosRunning(false));
-        },
-      }).catch(() => {
-        // Handled via onError callback
-      });
-    },
-    [hydrateKronosJob],
-  );
-
-  const handleStartKronosForecast = async (forceRefresh = false) => {
-    const targetSymbol = (klineData?.symbol ?? symbol).trim();
-    if (!targetSymbol || isKronosRunning) return;
-
-    const targetExchange =
-      source === 'tradingview' ? (klineData?.exchange ?? exchange).trim().toUpperCase() : '';
-    const clampedSamples = clampKronosSampleCount(kronosSampleCount);
-    setKronosSampleCount(clampedSamples);
-
-    kronosSseAbortRef.current?.abort();
-    kronosLastEventIdRef.current = 0;
-    setKronosError(null);
-    setKronosStage('queued');
-    setKronosStageMessage('正在提交 Kronos 预测任务…');
-    setIsKronosRunning(true);
-    setIsKronosCancelling(false);
-
-    const chartLatest =
-      klineData && klineData.bars.length > 0
-        ? klineData.bars[klineData.bars.length - 1] ?? null
-        : null;
-
-    try {
-      const created = await startKronosForecast({
-        source,
-        symbol: targetSymbol,
-        exchange: targetExchange,
-        timeframe: klineData?.timeframe ?? timeframe,
-        pred_len: kronosPredLen,
-        sample_count: clampedSamples,
-        force_refresh: forceRefresh,
-        k1_ts_open_ms: !forceRefresh && chartLatest ? chartLatest.ts_open_ms : undefined,
-      });
-      setKronosJobId(created.job_id);
-      if (created.cached && created.result) {
-        setKronosForecast(created.result);
-        setKronosCached(true);
-        setKronosStage('completed');
-        setKronosStageMessage('命中 Kronos 缓存，直接复用预测结果');
-        setIsKronosRunning(false);
-        setShowKronosOverlay(true);
-        return;
-      }
-      attachKronosSSE(created.job_id, 0);
-    } catch (err) {
-      setIsKronosRunning(false);
-      setKronosStage('failed');
-      if (err instanceof ApiError) {
-        setKronosError(`${err.message} (${err.code})`);
-        if (err.code === 'kronos_dependencies_missing') {
-          void getKronosStatus()
-            .then((snap) => setKronosStatus(snap))
-            .catch(() => {});
-        }
-      } else {
-        setKronosError('提交 Kronos 预测任务失败，请检查后端服务状态');
-      }
-    }
-  };
-
-  const handleCancelKronosForecast = async () => {
-    if (!kronosJobId || isKronosCancelling) return;
-    setIsKronosCancelling(true);
-    setKronosStageMessage('正在取消 Kronos 预测…');
-    try {
-      await cancelKronosForecast(kronosJobId);
-    } catch {
-      setIsKronosCancelling(false);
-    }
-  };
 
   const handleSourceChange = (nextSource: WebSourceKind) => {
     userModifiedSourceRef.current = true;
@@ -1125,24 +868,10 @@ export function WorkbenchPage() {
   // Only overlay price lines / zones when the analysis result matches the active chart symbol & timeframe
   const activeSymbol = klineData?.symbol ?? symbol;
   const activeTimeframe = klineData?.timeframe ?? timeframe;
-  const activeExchange = (
-    klineData?.exchange ?? (source === 'tradingview' ? exchange : '')
-  ).toUpperCase();
   const overlaysMatchChart =
     Boolean(analysisResult) &&
     analysisResult?.symbol === activeSymbol &&
     analysisResult?.timeframe === activeTimeframe;
-
-  const kronosMatchesChart =
-    Boolean(kronosForecast) &&
-    kronosForecast?.source === source &&
-    kronosForecast?.symbol.toUpperCase() === activeSymbol.toUpperCase() &&
-    kronosForecast?.exchange.toUpperCase() === activeExchange &&
-    kronosForecast?.timeframe === activeTimeframe;
-
-  const kronosDepsMissing = kronosStatus !== null && !kronosStatus.available;
-  const showKronosCard =
-    isKronosRunning || Boolean(kronosError) || kronosMatchesChart || kronosDepsMissing;
 
   const { priceLines: chartPriceLines, zones: chartZones } = useMemo(
     () =>
@@ -1417,17 +1146,14 @@ export function WorkbenchPage() {
             {/* Compact Kronos horizon & sample-count quick selectors */}
             <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-500/25 bg-violet-500/5 px-2 py-1">
               <select
-                value={kronosPredLen}
-                disabled={isKronosRunning}
-                onChange={(e) => {
-                  userModifiedKronosPredLenRef.current = true;
-                  setKronosPredLen(clampKronosPredLen(Number(e.target.value)));
-                }}
+                value={kronos.predLen}
+                disabled={kronos.isRunning}
+                onChange={(e) => kronos.setPredLen(Number(e.target.value))}
                 aria-label="Kronos 预测步数"
                 title="Kronos 预测步数 (未来 K 线根数)"
                 className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] tabular-nums focus:border-violet-500 focus:outline-none disabled:opacity-60"
               >
-                {kronosHorizonOptions.map((step) => (
+                {kronos.horizonOptions.map((step) => (
                   <option key={step} value={step}>
                     预测 {step} 步
                   </option>
@@ -1440,41 +1166,26 @@ export function WorkbenchPage() {
                   type="number"
                   min={1}
                   max={30}
-                  value={kronosSampleInput}
-                  disabled={isKronosRunning}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setKronosSampleInput(raw);
-                    const parsed = Number.parseInt(raw, 10);
-                    if (!Number.isNaN(parsed)) {
-                      userModifiedKronosSamplesRef.current = true;
-                      setKronosSampleCount(clampKronosSampleCount(parsed));
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = Number.parseInt(kronosSampleInput, 10);
-                    const clamped = clampKronosSampleCount(
-                      Number.isNaN(parsed) ? kronosSampleCount : parsed,
-                    );
-                    setKronosSampleCount(clamped);
-                    setKronosSampleInput(String(clamped));
-                  }}
+                  value={kronos.sampleInput}
+                  disabled={kronos.isRunning}
+                  onChange={(e) => kronos.handleSampleInputChange(e.target.value)}
+                  onBlur={kronos.handleSampleInputBlur}
                   aria-label="Kronos 采样路径数"
                   title="蒙特卡洛采样路径数 (1–30)"
                   className="w-12 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-center font-mono text-[11px] text-[var(--text-primary)] tabular-nums focus:border-violet-500 focus:outline-none disabled:opacity-60"
                 />
               </label>
 
-              {!isKronosRunning ? (
+              {!kronos.isRunning ? (
                 <button
                   type="button"
-                  disabled={!canFetchMarket || loadingKlines || kronosDepsMissing}
+                  disabled={!canFetchMarket || loadingKlines || kronos.depsMissing}
                   title={
-                    kronosDepsMissing
-                      ? `缺少可选依赖，请执行: ${kronosStatus?.install_hint ?? 'pip install -e ".[kronos]"'}`
+                    kronos.depsMissing
+                      ? `缺少可选依赖，请执行: ${kronos.status?.install_hint ?? 'pip install -e ".[kronos]"'}`
                       : '按需运行 Kronos 概率 K 线预测（不会自动触发）'
                   }
-                  onClick={() => void handleStartKronosForecast(false)}
+                  onClick={() => void kronos.startForecast(false)}
                   className="inline-flex items-center gap-1 rounded-md bg-violet-600 px-2.5 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-violet-500 disabled:opacity-50"
                 >
                   <Activity className="h-3.5 w-3.5" />
@@ -1483,16 +1194,16 @@ export function WorkbenchPage() {
               ) : (
                 <button
                   type="button"
-                  disabled={isKronosCancelling}
-                  onClick={() => void handleCancelKronosForecast()}
+                  disabled={kronos.isCancelling}
+                  onClick={() => void kronos.cancelForecast()}
                   className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-500 disabled:opacity-60"
                 >
-                  {isKronosCancelling ? (
+                  {kronos.isCancelling ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Square className="h-3 w-3 fill-current" />
                   )}
-                  <span>{isKronosCancelling ? '取消中…' : '取消预测'}</span>
+                  <span>{kronos.isCancelling ? '取消中…' : '取消预测'}</span>
                 </button>
               )}
             </div>
@@ -1549,8 +1260,8 @@ export function WorkbenchPage() {
               },
               {
                 label: 'Kronos 预测叠加',
-                active: showKronosOverlay,
-                toggle: () => setShowKronosOverlay((v) => !v),
+                active: kronos.showOverlay,
+                toggle: kronos.toggleOverlay,
               },
             ].map((item) => (
               <button
@@ -1578,9 +1289,9 @@ export function WorkbenchPage() {
                   · 已叠加 {chartPriceLines.length} 条三价线
                 </span>
               )}
-              {kronosMatchesChart && showKronosOverlay && kronosForecast && (
+              {kronos.matchesChart && kronos.showOverlay && kronos.activeForecast && (
                 <span className="ml-2 text-violet-500 dark:text-violet-300">
-                  · Kronos +{kronosForecast.pred_len} 步
+                  · Kronos +{kronos.activeForecast.pred_len} 步
                 </span>
               )}
             </div>
@@ -1617,8 +1328,8 @@ export function WorkbenchPage() {
               showVolume={showVolume}
               showLimitLabels={showLimitLabels && source === 'ashare'}
               showBarSeqMarkers={showBarSeqMarkers}
-              kronosForecast={kronosMatchesChart ? kronosForecast : null}
-              showKronosOverlay={showKronosOverlay}
+              kronosForecast={kronos.activeForecast}
+              showKronosOverlay={kronos.showOverlay}
               priceLines={chartPriceLines}
               zones={chartZones}
               height={520}
@@ -1696,17 +1407,17 @@ export function WorkbenchPage() {
           </section>
 
           {/* On-demand Kronos probabilistic summary card / non-intrusive install guidance */}
-          {showKronosCard && (
+          {kronos.showCard && (
             <KronosSummaryCard
-              forecast={kronosMatchesChart ? kronosForecast : null}
-              status={kronosStatus}
-              cached={kronosMatchesChart ? kronosCached : false}
-              isRunning={isKronosRunning}
-              stage={kronosStage}
-              stageMessage={kronosStageMessage}
-              error={kronosError}
-              onForceRefresh={() => void handleStartKronosForecast(true)}
-              onRetry={() => void handleStartKronosForecast(false)}
+              forecast={kronos.activeForecast}
+              status={kronos.status}
+              cached={kronos.matchesChart ? kronos.cached : false}
+              isRunning={kronos.isRunning}
+              stage={kronos.stage}
+              stageMessage={kronos.stageMessage}
+              error={kronos.error}
+              onForceRefresh={() => void kronos.startForecast(true)}
+              onRetry={() => void kronos.startForecast(false)}
             />
           )}
         </div>

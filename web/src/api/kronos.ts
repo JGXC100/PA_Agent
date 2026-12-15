@@ -114,6 +114,7 @@ export interface KronosPreloadRequest {
   device?: KronosDevice;
   hf_endpoint?: string;
   local_model_dir?: string;
+  timeout_s?: number;
 }
 
 export interface KronosPreloadResult {
