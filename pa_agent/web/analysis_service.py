@@ -68,7 +68,7 @@ from pa_agent.scanner import FastScanConfig, FastScanResult, SingleStageScanner
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
 from pa_agent.web.errors import WebAPIError, sanitize_error_text
 from pa_agent.web.jobs import JobCancelledError, JobContext, JobManager, JobSnapshot
-from pa_agent.web.kronos_service import KronosWebService
+from pa_agent.web.kronos_service import KronosWebService, kronos_dependency_error_detail
 from pa_agent.web.market import ASHARE_FAMILY_SOURCES, MarketService, validate_web_source
 from pa_agent.web.presenters import (
     LONG_ONLY_SUPPRESSION_NOTE,
@@ -927,8 +927,7 @@ class AnalysisService:
                 "message": f"Kronos 参考预测不可用, 已自动回退纯价格行为分析: {clean_reason}",
             }
             if isinstance(exc, KronosDependencyError):
-                notice_obj["install_hint"] = exc.install_hint
-                notice_obj["missing_packages"] = list(exc.missing_packages)
+                notice_obj.update(kronos_dependency_error_detail(exc))
 
             logger.warning("Kronos preflight degraded to pure PA [%s]: %s", err_code, clean_reason)
             ctx.update_metadata(kronos_notice=notice_obj)

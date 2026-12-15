@@ -5,7 +5,8 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,6 +53,29 @@ KronosForecastStage = Literal[
 ]
 
 KronosStageCallback = Callable[[KronosForecastStage, str, dict[str, Any]], None]
+
+DEFAULT_KRONOS_PRELOAD_TIMEOUT_S = 300.0
+
+
+def kronos_dependency_error_detail(exc: KronosDependencyError) -> dict[str, Any]:
+    """Build canonical missing-dependency detail metadata for HTTP/SSE payloads."""
+    return {
+        "missing_packages": list(exc.missing_packages),
+        "install_hint": exc.install_hint,
+    }
+
+
+@dataclass(frozen=True)
+class _ResolvedForecastParams:
+    """Validated effective Kronos settings and sampling parameters for a forecast run."""
+
+    settings: KronosSettings
+    model_size: KronosModelSize
+    lookback: int
+    pred_len: int
+    sample_count: int
+    temperature: float
+    top_p: float
 
 
 class KronosForecastRequest(BaseModel):
@@ -138,6 +162,7 @@ class KronosWebService:
         market_service: MarketService | None = None,
         job_manager: JobManager | None = None,
         secrets_getter: Callable[[], tuple[str, ...]] | None = None,
+        preload_timeout_s: float = DEFAULT_KRONOS_PRELOAD_TIMEOUT_S,
     ) -> None:
         self._core = kronos_service or KronosService()
         self._settings_service = settings_service
@@ -145,11 +170,17 @@ class KronosWebService:
         self._market_service = market_service
         self._job_manager = job_manager
         self._secrets_getter = secrets_getter
+        self._preload_timeout_s = max(0.01, float(preload_timeout_s))
 
     @property
     def core(self) -> KronosService:
         """Underlying Qt-free KronosService facade (used by downstream T2/T3 services)."""
         return self._core
+
+    @property
+    def preload_timeout_s(self) -> float:
+        """Default timeout bound (seconds) applied to ``POST /api/kronos/preload``."""
+        return self._preload_timeout_s
 
     def _current_kronos_settings(self) -> KronosSettings:
         svc: SettingsService | None = None
@@ -191,6 +222,7 @@ class KronosWebService:
         device: KronosDevice | None = None,
         hf_endpoint: str | None = None,
         local_model_dir: str | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> KronosPreloadResult:
         """Download/load configured (or draft-overridden) Kronos weights into memory."""
         effective = self._current_kronos_settings().model_copy(deep=True)
@@ -210,16 +242,17 @@ class KronosWebService:
             effective.local_model_dir = local_model_dir.strip()
 
         try:
-            return self._core.preload(effective, model_size=effective.model_size)
+            return self._core.preload(
+                effective,
+                model_size=effective.model_size,
+                cancel_token=cancel_token,
+            )
         except KronosDependencyError as exc:
             raise WebAPIError(
                 503,
                 exc.code,
                 str(exc),
-                detail={
-                    "missing_packages": list(exc.missing_packages),
-                    "install_hint": exc.install_hint,
-                },
+                detail=kronos_dependency_error_detail(exc),
             ) from exc
         except KronosDeviceError as exc:
             raise WebAPIError(400, exc.code, str(exc)) from exc
@@ -227,6 +260,8 @@ class KronosWebService:
             raise WebAPIError(422, "invalid_kronos_config", str(exc)) from exc
         except KronosModelLoadError as exc:
             raise WebAPIError(502, exc.code, str(exc)) from exc
+        except KronosCancelledError as exc:
+            raise WebAPIError(499, exc.code, str(exc)) from exc
         except KronosError as exc:
             raise WebAPIError(500, exc.code, str(exc)) from exc
 
@@ -244,7 +279,7 @@ class KronosWebService:
         sample_count: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
-    ) -> tuple[KronosSettings, KronosModelSize, int, int, int, float, float]:
+    ) -> _ResolvedForecastParams:
         effective = (settings or self._current_kronos_settings()).model_copy(deep=True)
         resolved_model_size: KronosModelSize = model_size or effective.model_size
         if resolved_model_size not in KRONOS_MODEL_PRESETS:
@@ -260,20 +295,14 @@ class KronosWebService:
         if dir_err:
             raise WebAPIError(422, "invalid_kronos_config", dir_err)
 
-        resolved_lookback = effective.lookback if lookback is None else int(lookback)
-        resolved_pred_len = effective.pred_len if pred_len is None else int(pred_len)
-        resolved_samples = effective.sample_count if sample_count is None else int(sample_count)
-        resolved_temp = effective.temperature if temperature is None else float(temperature)
-        resolved_top_p = effective.top_p if top_p is None else float(top_p)
-
-        return (
-            effective,
-            resolved_model_size,
-            resolved_lookback,
-            resolved_pred_len,
-            resolved_samples,
-            resolved_temp,
-            resolved_top_p,
+        return _ResolvedForecastParams(
+            settings=effective,
+            model_size=resolved_model_size,
+            lookback=effective.lookback if lookback is None else int(lookback),
+            pred_len=effective.pred_len if pred_len is None else int(pred_len),
+            sample_count=effective.sample_count if sample_count is None else int(sample_count),
+            temperature=effective.temperature if temperature is None else float(temperature),
+            top_p=effective.top_p if top_p is None else float(top_p),
         )
 
     def _lookup_cached_forecast(
@@ -355,15 +384,7 @@ class KronosWebService:
         if not tf:
             raise WebAPIError(400, "invalid_timeframe", "Timeframe must not be empty.")
 
-        (
-            effective,
-            resolved_model_size,
-            resolved_lookback,
-            resolved_pred_len,
-            resolved_samples,
-            resolved_temp,
-            resolved_top_p,
-        ) = self._resolve_forecast_params(
+        params = self._resolve_forecast_params(
             settings=settings,
             model_size=model_size,
             lookback=lookback,
@@ -372,8 +393,8 @@ class KronosWebService:
             temperature=temperature,
             top_p=top_p,
         )
-        preset = KRONOS_MODEL_PRESETS[resolved_model_size]
-        clamped_lookback = min(resolved_lookback, preset.max_context)
+        preset = KRONOS_MODEL_PRESETS[params.model_size]
+        clamped_lookback = min(params.lookback, preset.max_context)
 
         # 1. Fast-path cache reuse when caller already knows latest closed K1 timestamp
         if not force_refresh and k1_ts_open_ms is not None:
@@ -383,12 +404,12 @@ class KronosWebService:
                 exchange=norm_exchange,
                 timeframe=tf,
                 k1_ts_open_ms=k1_ts_open_ms,
-                model_size=resolved_model_size,
-                pred_len=resolved_pred_len,
-                sample_count=resolved_samples,
-                lookback=resolved_lookback,
-                temperature=resolved_temp,
-                top_p=resolved_top_p,
+                model_size=params.model_size,
+                pred_len=params.pred_len,
+                sample_count=params.sample_count,
+                lookback=params.lookback,
+                temperature=params.temperature,
+                top_p=params.top_p,
                 reuse_analysis_cache=reuse_analysis_cache,
             )
             if early_hit is not None:
@@ -398,7 +419,7 @@ class KronosWebService:
             raise KronosCancelledError("Kronos 预测已取消。")
 
         # Fail fast before fetching independent lookback bars when optional [kronos] deps are absent
-        readiness = self._core.get_status(effective)
+        readiness = self._core.get_status(params.settings)
         if not readiness.available:
             raise KronosDependencyError(
                 tuple(readiness.missing_packages),
@@ -411,7 +432,7 @@ class KronosWebService:
                 "fetching_bars",
                 f"正在拉取 {norm_symbol} ({tf}) 已收盘历史 K 线 (目标 {clamped_lookback} 根)...",
                 {
-                    "lookback_requested": resolved_lookback,
+                    "lookback_requested": params.lookback,
                     "lookback_target": clamped_lookback,
                 },
             )
@@ -438,12 +459,12 @@ class KronosWebService:
                 exchange=closed_snap.exchange,
                 timeframe=closed_snap.timeframe,
                 k1_ts_open_ms=live_k1_ts_ms,
-                model_size=resolved_model_size,
-                pred_len=resolved_pred_len,
-                sample_count=resolved_samples,
+                model_size=params.model_size,
+                pred_len=params.pred_len,
+                sample_count=params.sample_count,
                 lookback=live_lookback_used,
-                temperature=resolved_temp,
-                top_p=resolved_top_p,
+                temperature=params.temperature,
+                top_p=params.top_p,
                 reuse_analysis_cache=reuse_analysis_cache,
             )
             if live_hit is not None:
@@ -456,16 +477,16 @@ class KronosWebService:
         if on_stage is not None:
             on_stage(
                 "loading_model",
-                f"正在准备 Kronos-{resolved_model_size} 模型权重…",
+                f"正在准备 Kronos-{params.model_size} 模型权重…",
                 {
-                    "model_size": resolved_model_size,
+                    "model_size": params.model_size,
                     "lookback_used": live_lookback_used,
                     "k1_ts_open_ms": live_k1_ts_ms,
                 },
             )
         preload_res = self._core.preload(
-            effective,
-            model_size=resolved_model_size,
+            params.settings,
+            model_size=params.model_size,
             cancel_token=cancel_token,
         )
 
@@ -476,13 +497,13 @@ class KronosWebService:
         if on_stage is not None:
             on_stage(
                 "predicting",
-                f"正在运行 {resolved_samples} 条路径 x {resolved_pred_len} 步蒙特卡洛预测...",
+                f"正在运行 {params.sample_count} 条路径 x {params.pred_len} 步蒙特卡洛预测...",
                 {
-                    "model_size": resolved_model_size,
+                    "model_size": params.model_size,
                     "device": preload_res.resolved_device,
                     "lookback_used": live_lookback_used,
-                    "pred_len": resolved_pred_len,
-                    "sample_count": resolved_samples,
+                    "pred_len": params.pred_len,
+                    "sample_count": params.sample_count,
                 },
             )
         result = self._core.forecast(
@@ -491,17 +512,34 @@ class KronosWebService:
             symbol=closed_snap.symbol,
             exchange=closed_snap.exchange,
             timeframe=closed_snap.timeframe,
-            settings=effective,
-            model_size=resolved_model_size,
-            lookback=resolved_lookback,
-            pred_len=resolved_pred_len,
-            sample_count=resolved_samples,
-            temperature=resolved_temp,
-            top_p=resolved_top_p,
+            settings=params.settings,
+            model_size=params.model_size,
+            lookback=params.lookback,
+            pred_len=params.pred_len,
+            sample_count=params.sample_count,
+            temperature=params.temperature,
+            top_p=params.top_p,
             force_refresh=force_refresh,
             cancel_token=cancel_token,
         )
         return result, False
+
+    def _emit_cancelled(
+        self,
+        ctx: JobContext,
+        reason: str = "Kronos forecast cancelled",
+        *,
+        cause: BaseException | None = None,
+    ) -> NoReturn:
+        ctx.update_metadata(current_stage="cancelled")
+        ctx.emit(
+            "cancelled",
+            {"stage": "cancelled", "message": "Kronos 预测已取消"},
+            sticky=True,
+        )
+        if cause is not None:
+            raise JobCancelledError(reason) from cause
+        raise JobCancelledError(reason)
 
     def submit_forecast(self, req: KronosForecastRequest) -> KronosForecastCreatedResponse:
         """Validate inputs, check readiness/exact cache, and submit a background Kronos job."""
@@ -517,15 +555,7 @@ class KronosWebService:
         if not tf:
             raise WebAPIError(400, "invalid_timeframe", "Timeframe must not be empty.")
 
-        (
-            effective,
-            resolved_model_size,
-            resolved_lookback,
-            resolved_pred_len,
-            resolved_samples,
-            resolved_temp,
-            resolved_top_p,
-        ) = self._resolve_forecast_params(
+        params = self._resolve_forecast_params(
             model_size=req.model_size,
             lookback=req.lookback,
             pred_len=req.pred_len,
@@ -535,7 +565,7 @@ class KronosWebService:
         )
 
         # Fail fast with structured 503 error envelope when optional [kronos] deps are missing
-        status = self._core.get_status(effective)
+        status = self._core.get_status(params.settings)
         if not status.available:
             missing = tuple(status.missing_packages)
             dep_err = KronosDependencyError(missing, install_hint=status.install_hint)
@@ -543,10 +573,7 @@ class KronosWebService:
                 503,
                 dep_err.code,
                 str(dep_err),
-                detail={
-                    "missing_packages": list(dep_err.missing_packages),
-                    "install_hint": dep_err.install_hint,
-                },
+                detail=kronos_dependency_error_detail(dep_err),
             )
 
         base_meta: dict[str, Any] = {
@@ -554,13 +581,13 @@ class KronosWebService:
             "symbol": norm_symbol,
             "exchange": norm_exchange,
             "timeframe": tf,
-            "model_size": resolved_model_size,
-            "lookback": resolved_lookback,
+            "model_size": params.model_size,
+            "lookback": params.lookback,
             "lookback_used": None,
-            "pred_len": resolved_pred_len,
-            "sample_count": resolved_samples,
-            "temperature": resolved_temp,
-            "top_p": resolved_top_p,
+            "pred_len": params.pred_len,
+            "sample_count": params.sample_count,
+            "temperature": params.temperature,
+            "top_p": params.top_p,
             "current_stage": "queued",
             "cached": False,
             "error_detail": None,
@@ -574,12 +601,12 @@ class KronosWebService:
                 exchange=norm_exchange,
                 timeframe=tf,
                 k1_ts_open_ms=req.k1_ts_open_ms,
-                model_size=resolved_model_size,
-                pred_len=resolved_pred_len,
-                sample_count=resolved_samples,
-                lookback=resolved_lookback,
-                temperature=resolved_temp,
-                top_p=resolved_top_p,
+                model_size=params.model_size,
+                pred_len=params.pred_len,
+                sample_count=params.sample_count,
+                lookback=params.lookback,
+                temperature=params.temperature,
+                top_p=params.top_p,
             )
             if cached_hit is not None:
                 result_dict = cached_hit.model_dump(mode="json")
@@ -632,24 +659,18 @@ class KronosWebService:
                     symbol=norm_symbol,
                     exchange=norm_exchange,
                     timeframe=tf,
-                    model_size=resolved_model_size,
-                    lookback=resolved_lookback,
-                    pred_len=resolved_pred_len,
-                    sample_count=resolved_samples,
-                    temperature=resolved_temp,
-                    top_p=resolved_top_p,
+                    model_size=params.model_size,
+                    lookback=params.lookback,
+                    pred_len=params.pred_len,
+                    sample_count=params.sample_count,
+                    temperature=params.temperature,
+                    top_p=params.top_p,
                     result=cached_hit,
                 )
 
         def _worker(ctx: JobContext) -> dict[str, Any]:
             if ctx.is_cancelled():
-                ctx.update_metadata(current_stage="cancelled")
-                ctx.emit(
-                    "cancelled",
-                    {"stage": "cancelled", "message": "Kronos 预测已取消"},
-                    sticky=True,
-                )
-                raise JobCancelledError("Kronos forecast cancelled before start")
+                self._emit_cancelled(ctx, "Kronos forecast cancelled before start")
 
             ctx.emit(
                 "queued",
@@ -679,35 +700,23 @@ class KronosWebService:
                     timeframe=tf,
                     exchange=norm_exchange,
                     k1_ts_open_ms=req.k1_ts_open_ms,
-                    settings=effective,
-                    model_size=resolved_model_size,
-                    lookback=resolved_lookback,
-                    pred_len=resolved_pred_len,
-                    sample_count=resolved_samples,
-                    temperature=resolved_temp,
-                    top_p=resolved_top_p,
+                    settings=params.settings,
+                    model_size=params.model_size,
+                    lookback=params.lookback,
+                    pred_len=params.pred_len,
+                    sample_count=params.sample_count,
+                    temperature=params.temperature,
+                    top_p=params.top_p,
                     force_refresh=req.force_refresh,
                     reuse_analysis_cache=False,
                     cancel_token=ctx.cancel_token,
                     on_stage=_on_stage,
                 )
             except (JobCancelledError, KronosCancelledError) as exc:
-                ctx.update_metadata(current_stage="cancelled")
-                ctx.emit(
-                    "cancelled",
-                    {"stage": "cancelled", "message": "Kronos 预测已取消"},
-                    sticky=True,
-                )
-                raise JobCancelledError(str(exc)) from exc
+                self._emit_cancelled(ctx, str(exc), cause=exc)
             except Exception as exc:
                 if ctx.is_cancelled():
-                    ctx.update_metadata(current_stage="cancelled")
-                    ctx.emit(
-                        "cancelled",
-                        {"stage": "cancelled", "message": "Kronos 预测已取消"},
-                        sticky=True,
-                    )
-                    raise JobCancelledError("Kronos forecast cancelled") from exc
+                    self._emit_cancelled(ctx, "Kronos forecast cancelled", cause=exc)
 
                 err_dict = self._build_job_error(exc)
                 ctx.update_metadata(current_stage="failed", error_detail=err_dict)
@@ -723,13 +732,7 @@ class KronosWebService:
                 raise RuntimeError(err_dict["message"]) from exc
 
             if ctx.is_cancelled():
-                ctx.update_metadata(current_stage="cancelled")
-                ctx.emit(
-                    "cancelled",
-                    {"stage": "cancelled", "message": "Kronos 预测已取消"},
-                    sticky=True,
-                )
-                raise JobCancelledError("Kronos forecast cancelled")
+                self._emit_cancelled(ctx, "Kronos forecast cancelled")
 
             result_dict = result.model_dump(mode="json")
             ctx.update_metadata(
@@ -762,12 +765,12 @@ class KronosWebService:
             symbol=norm_symbol,
             exchange=norm_exchange,
             timeframe=tf,
-            model_size=resolved_model_size,
-            lookback=resolved_lookback,
-            pred_len=resolved_pred_len,
-            sample_count=resolved_samples,
-            temperature=resolved_temp,
-            top_p=resolved_top_p,
+            model_size=params.model_size,
+            lookback=params.lookback,
+            pred_len=params.pred_len,
+            sample_count=params.sample_count,
+            temperature=params.temperature,
+            top_p=params.top_p,
             result=None,
         )
 
@@ -781,10 +784,7 @@ class KronosWebService:
             return {
                 "code": exc.code,
                 "message": safe_msg,
-                "detail": {
-                    "missing_packages": list(exc.missing_packages),
-                    "install_hint": exc.install_hint,
-                },
+                "detail": kronos_dependency_error_detail(exc),
             }
         if isinstance(exc, KronosError):
             safe_msg = sanitize_error_text(str(exc), secrets=secrets)

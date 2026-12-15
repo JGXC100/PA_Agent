@@ -5,7 +5,7 @@ import asyncio
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from pa_agent.config.settings import KronosDevice, KronosModelSize
 from pa_agent.kronos import (
@@ -14,7 +14,8 @@ from pa_agent.kronos import (
     KronosStatusSnapshot,
     KronosUnloadResult,
 )
-from pa_agent.web.errors import collect_app_secrets
+from pa_agent.util.threading import CancelToken
+from pa_agent.web.errors import WebAPIError, collect_app_secrets
 from pa_agent.web.jobs import JobManager, parse_after_id
 from pa_agent.web.kronos_service import (
     KronosForecastCancelResponse,
@@ -37,6 +38,7 @@ class KronosPreloadRequest(BaseModel):
     device: KronosDevice | None = None
     hf_endpoint: str | None = None
     local_model_dir: str | None = None
+    timeout_s: float | None = Field(default=None, gt=0.0, le=3600.0)
 
 
 def _get_kronos_web_service(request: Request) -> KronosWebService:
@@ -75,13 +77,28 @@ async def kronos_preload_endpoint(
 ) -> KronosPreloadResult:
     svc = _get_kronos_web_service(request)
     req = body or KronosPreloadRequest()
-    return await asyncio.to_thread(
-        svc.preload,
-        model_size=req.model_size,
-        device=req.device,
-        hf_endpoint=req.hf_endpoint,
-        local_model_dir=req.local_model_dir,
-    )
+    timeout_s = req.timeout_s if req.timeout_s is not None else svc.preload_timeout_s
+    cancel_token = CancelToken()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                svc.preload,
+                model_size=req.model_size,
+                device=req.device,
+                hf_endpoint=req.hf_endpoint,
+                local_model_dir=req.local_model_dir,
+                cancel_token=cancel_token,
+            ),
+            timeout=timeout_s,
+        )
+    except TimeoutError as exc:
+        cancel_token.set()
+        raise WebAPIError(
+            504,
+            "kronos_preload_timeout",
+            f"Kronos 模型预加载超时 ({timeout_s:g}s)。请检查网络/镜像配置或改用本地离线模型目录。",
+            detail={"timeout_s": timeout_s},
+        ) from exc
 
 
 @router.post("/unload", response_model=KronosUnloadResult)

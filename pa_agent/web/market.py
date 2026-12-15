@@ -450,17 +450,18 @@ class MarketService:
             )
         return kind, norm_symbol, resolved_exchange
 
-    def fetch_closed_frame(
+    def _fetch_closed_bars(
         self,
         *,
         source: str,
         symbol: str,
-        timeframe: str = "1d",
-        bars: int = 400,
-        exchange: str = "",
-        max_bars: int = 2048,
-    ) -> ClosedBarsSnapshot:
-        """Fetch an independent closed-bar lookback window (up to *max_bars*) without chart clamping."""
+        timeframe: str,
+        bars: int,
+        exchange: str,
+        max_bars: int,
+        warmup_bars: int = 0,
+    ) -> tuple[ClosedBarsSnapshot, list[KlineBar]]:
+        """Normalize target, validate timeframe, fetch serialized raw bars, and build a closed frame."""
         kind, norm_symbol, resolved_exchange = self.normalize_target(
             source=source,
             symbol=symbol,
@@ -479,7 +480,7 @@ class MarketService:
                 detail={"timeframe": timeframe, "supported": supported_tfs},
             )
 
-        fetch_n = requested_bars + 2
+        fetch_n = requested_bars + max(0, int(warmup_bars)) + 2
         lock = self._lock_for_source(kind)
         with lock:
             bars_raw = self._load_raw_bars(
@@ -496,7 +497,7 @@ class MarketService:
             symbol=norm_symbol,
             timeframe=timeframe,
         )
-        return ClosedBarsSnapshot(
+        snapshot = ClosedBarsSnapshot(
             source=kind,
             symbol=norm_symbol,
             exchange=resolved_exchange,
@@ -504,6 +505,29 @@ class MarketService:
             requested_bars=requested_bars,
             frame=frame,
         )
+        return snapshot, bars_raw
+
+    def fetch_closed_frame(
+        self,
+        *,
+        source: str,
+        symbol: str,
+        timeframe: str = "1d",
+        bars: int = 400,
+        exchange: str = "",
+        max_bars: int = 2048,
+    ) -> ClosedBarsSnapshot:
+        """Fetch an independent closed-bar lookback window (up to *max_bars*) without chart clamping."""
+        snapshot, _ = self._fetch_closed_bars(
+            source=source,
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=bars,
+            exchange=exchange,
+            max_bars=max_bars,
+            warmup_bars=0,
+        )
+        return snapshot
 
     def fetch_klines(
         self,
@@ -515,40 +539,20 @@ class MarketService:
         exchange: str = "",
     ) -> MarketKlinesResponse:
         """Fetch strictly closed OHLCV bars, indicators, limit flags, and program features."""
-        kind, norm_symbol, resolved_exchange = self.normalize_target(
+        snapshot, bars_raw = self._fetch_closed_bars(
             source=source,
             symbol=symbol,
-            exchange=exchange,
-        )
-        requested_bars = max(10, min(int(bars), 500))
-
-        ds = self._source_factory(kind)
-        supported_tfs = ds.supported_timeframes()
-        if timeframe not in supported_tfs:
-            raise WebAPIError(
-                400,
-                "invalid_timeframe",
-                f"Unsupported timeframe {timeframe!r} for source {kind!r}.",
-                detail={"timeframe": timeframe, "supported": supported_tfs},
-            )
-
-        fetch_n = requested_bars + INDICATOR_WARMUP_BARS + 2
-        lock = self._lock_for_source(kind)
-        with lock:
-            bars_raw = self._load_raw_bars(
-                ds,
-                symbol=norm_symbol,
-                timeframe=timeframe,
-                fetch_n=fetch_n,
-                exchange=resolved_exchange,
-            )
-
-        frame = self._build_closed_frame(
-            bars_raw,
-            requested_bars=requested_bars,
-            symbol=norm_symbol,
             timeframe=timeframe,
+            bars=bars,
+            exchange=exchange,
+            max_bars=500,
+            warmup_bars=INDICATOR_WARMUP_BARS,
         )
+        kind = snapshot.source
+        norm_symbol = snapshot.symbol
+        resolved_exchange = snapshot.exchange
+        requested_bars = snapshot.requested_bars
+        frame = snapshot.frame
 
         display_name = ""
         if kind in ASHARE_FAMILY_SOURCES:

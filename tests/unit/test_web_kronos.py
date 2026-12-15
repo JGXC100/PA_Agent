@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from pa_agent.kronos import (
 from pa_agent.util.threading import CancelToken
 from pa_agent.web.app import create_app
 from pa_agent.web.auth import resolve_auth_config
+from pa_agent.web.kronos_service import KronosWebService
 from pa_agent.web.routes.settings import SettingsService
 
 
@@ -433,3 +435,83 @@ def test_kronos_status_endpoint_responds_immediately_while_preload_downloads(
             download_release.set()
             bg.join(timeout=2.0)
     assert not preload_errors
+
+
+def test_kronos_preload_enforces_timeout_returns_504_and_signals_cancel(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    seen_tokens: list[CancelToken | None] = []
+
+    class _HangingPreloadBackend(_FakeWebKronosBackend):
+        def preload(
+            self,
+            settings: KronosSettings,
+            *,
+            model_size: KronosModelSize | None = None,
+            cancel_token: CancelToken | None = None,
+        ) -> KronosPreloadResult:
+            seen_tokens.append(cancel_token)
+            started.set()
+            release.wait(timeout=5.0)
+            return super().preload(settings, model_size=model_size, cancel_token=cancel_token)
+
+    backend = _HangingPreloadBackend(available=True, resolved_device="cpu")
+    app, _ = _make_app(tmp_path / "req_timeout", kronos_service=KronosService(backend=backend))
+
+    with TestClient(app) as client:
+        # 1. Invalid timeout_s rejected cleanly with 422
+        bad = client.post("/api/kronos/preload", json={"timeout_s": 0})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["code"] == "validation_error"
+
+        # 2. Request-level timeout_s bounds slow preload with 504 kronos_preload_timeout
+        t0 = time.monotonic()
+        try:
+            resp = client.post("/api/kronos/preload", json={"timeout_s": 0.05})
+            elapsed = time.monotonic() - t0
+            assert resp.status_code == 504
+            err = resp.json()["error"]
+            assert err["code"] == "kronos_preload_timeout"
+            assert err["detail"]["timeout_s"] == 0.05
+            assert elapsed < 1.5
+            assert started.is_set()
+            assert seen_tokens and seen_tokens[-1] is not None
+            assert seen_tokens[-1].is_set()
+        finally:
+            release.set()
+
+    # 3. Service-level default preload_timeout_s bounds preload even without request override
+    started2 = threading.Event()
+    release2 = threading.Event()
+
+    class _HangingPreloadBackend2(_FakeWebKronosBackend):
+        def preload(
+            self,
+            settings: KronosSettings,
+            *,
+            model_size: KronosModelSize | None = None,
+            cancel_token: CancelToken | None = None,
+        ) -> KronosPreloadResult:
+            started2.set()
+            release2.wait(timeout=5.0)
+            return super().preload(settings, model_size=model_size, cancel_token=cancel_token)
+
+    settings_path2 = tmp_path / "svc_timeout" / "settings.json"
+    settings_path2.parent.mkdir(parents=True, exist_ok=True)
+    save_settings(Settings(), settings_path2)
+    web_svc = KronosWebService(
+        kronos_service=KronosService(backend=_HangingPreloadBackend2()),
+        settings_service=SettingsService(settings_path=settings_path2),
+        preload_timeout_s=0.05,
+    )
+    app2, _ = _make_app(tmp_path / "svc_timeout", kronos_service=web_svc)
+    with TestClient(app2) as client2:
+        try:
+            resp2 = client2.post("/api/kronos/preload")
+            assert resp2.status_code == 504
+            assert resp2.json()["error"]["code"] == "kronos_preload_timeout"
+            assert started2.is_set()
+        finally:
+            release2.set()
