@@ -37,8 +37,15 @@ COPY prompt_engineering ./prompt_engineering
 
 # Editable install keeps pa_agent.config.paths.PROJECT_ROOT rooted at /app
 # so mounted /app/{config,records,experience,logs,trade_records} and /app/web/dist resolve directly.
+# Default build stays strictly slim (.[web] only: zero PyTorch, zero GUI/Qt libs).
+# Opt in to Kronos K-line forecasting with: --build-arg INSTALL_KRONOS=true
+ARG INSTALL_KRONOS=false
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -e ".[web]"
+    && pip install --no-cache-dir -e ".[web]" \
+    && if [ "$INSTALL_KRONOS" = "true" ]; then \
+         pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+         && pip install --no-cache-dir -e ".[web,kronos]"; \
+       fi
 
 # Copy compiled frontend SPA from Stage 1
 COPY --from=frontend-builder /src/web/dist /app/web/dist
