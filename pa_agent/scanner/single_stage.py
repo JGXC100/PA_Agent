@@ -124,6 +124,7 @@ def build_fast_scan_messages(
     *,
     config: FastScanConfig | None = None,
     prefilter: PrefilterResult | None = None,
+    kronos_summary_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``[system, user]`` messages for single-stage fast PA scanning."""
     cfg = config or FastScanConfig()
@@ -145,6 +146,10 @@ def build_fast_scan_messages(
             f"score={prefilter.score}, tags=[{reasons_txt}]"
         )
 
+    kronos_block = ""
+    if kronos_summary_text and kronos_summary_text.strip():
+        kronos_block = f"## Kronos 量化统计软参考\n{kronos_summary_text.strip()}\n\n"
+
     user_content = (
         f"标的：{frame.symbol} | 周期：{frame.timeframe} | 档位：{cfg.decision_stance} | "
         f"已收盘K线数：{len(frame.bars)}（下表展示最近 {min(len(frame.bars), cfg.max_bars)} 根，K1最新）\n"
@@ -152,6 +157,7 @@ def build_fast_scan_messages(
         f"{features_md}\n\n"
         f"## 紧凑K线表（旧→新，K1为最新收盘棒）\n"
         f"{bars_table}\n\n"
+        f"{kronos_block}"
         f"请立即输出单个裸 JSON 对象。"
     )
     return [
@@ -317,6 +323,7 @@ class SingleStageScanner:
         *,
         prefilter: PrefilterResult | None = None,
         cancel_token: CancelToken | None = None,
+        kronos_summary_text: str | None = None,
     ) -> FastScanResult:
         """Run one single-stage fast scan API call for *frame*."""
         last_ts = int(frame.bars[0].ts_open) if frame.bars else 0
@@ -324,6 +331,7 @@ class SingleStageScanner:
             frame,
             config=self._config,
             prefilter=prefilter,
+            kronos_summary_text=kronos_summary_text,
         )
         try:
             reply = self._client.chat(

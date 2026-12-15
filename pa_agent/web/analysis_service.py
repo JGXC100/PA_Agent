@@ -10,6 +10,7 @@ Coordinates:
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
@@ -45,6 +46,14 @@ from pa_agent.config.settings import (
 )
 from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
 from pa_agent.gui.analysis_presenter import project_analysis_result
+from pa_agent.kronos import (
+    KronosCancelledError,
+    KronosDependencyError,
+    KronosError,
+    KronosForecastResult,
+    KronosService,
+    format_kronos_prompt_summary,
+)
 from pa_agent.notify import feishu_notifier, pushplus_notifier
 from pa_agent.orchestrator import TwoStageOrchestrator
 from pa_agent.records.analysis_history import (
@@ -59,6 +68,7 @@ from pa_agent.scanner import FastScanConfig, FastScanResult, SingleStageScanner
 from pa_agent.util.threading import CancelToken, OrchestratorEvent
 from pa_agent.web.errors import WebAPIError, sanitize_error_text
 from pa_agent.web.jobs import JobCancelledError, JobContext, JobManager, JobSnapshot
+from pa_agent.web.kronos_service import KronosWebService
 from pa_agent.web.market import ASHARE_FAMILY_SOURCES, MarketService, validate_web_source
 from pa_agent.web.presenters import (
     LONG_ONLY_SUPPRESSION_NOTE,
@@ -105,6 +115,9 @@ class AnalysisRunRequest(BaseModel):
     decision_stance: DecisionStance | None = Field(default=None)
     long_only: bool | None = Field(default=None)
     use_incremental: bool = Field(default=True)
+    include_kronos: bool | None = Field(default=None)
+    kronos_pred_len: int | None = Field(default=None, ge=1, le=120)
+    kronos_sample_count: int | None = Field(default=None, ge=1, le=30)
 
 
 class AnalysisRunCreatedResponse(BaseModel):
@@ -121,6 +134,7 @@ class AnalysisRunCreatedResponse(BaseModel):
     decision_stance: DecisionStance
     long_only: bool
     use_incremental: bool
+    include_kronos: bool = False
 
 
 class AnalysisRunStatusResponse(BaseModel):
@@ -138,6 +152,11 @@ class AnalysisRunStatusResponse(BaseModel):
     decision_stance: DecisionStance
     long_only: bool
     use_incremental: bool
+    include_kronos: bool = False
+    kronos_cached: bool = False
+    kronos_notice: dict[str, Any] | None = None
+    kronos_forecast: dict[str, Any] | None = None
+    kronos_alignment: dict[str, Any] | None = None
     current_stage: AnalysisStageStatus
     created_at_ms: int
     started_at_ms: int | None = None
@@ -424,6 +443,23 @@ def _fast_scan_notify_payloads(
     return decision_inner, stage2_full
 
 
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if *fn* accepts keyword argument *kwarg_name* or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class AnalysisService:
     """Coordinates single-symbol streaming analysis runs, cancellation, and notifications."""
 
@@ -440,6 +476,7 @@ class AnalysisService:
         llm_client_factory: Callable[[AIProviderSettings], Any] | None = None,
         orchestrator_factory: Callable[..., Any] | None = None,
         fast_scanner_factory: Callable[..., Any] | None = None,
+        kronos_service: KronosWebService | KronosService | None = None,
         feishu_sender: Callable[..., bool] | None = None,
         pushplus_sender: Callable[..., bool] | None = None,
         pushplus_active_check: Callable[[Settings], bool] | None = None,
@@ -455,12 +492,25 @@ class AnalysisService:
         self._llm_client_factory = llm_client_factory
         self._orchestrator_factory = orchestrator_factory
         self._fast_scanner_factory = fast_scanner_factory
+        self._kronos_service = kronos_service
         self._feishu_sender = feishu_sender or feishu_notifier.send_order_signal
         self._pushplus_sender = pushplus_sender or pushplus_notifier.send_order_signal
         self._pushplus_active_check = pushplus_active_check or pushplus_notifier.pushplus_is_active
         self._trade_record_saver = trade_record_saver or save_trade_record
         self._artifacts: OrderedDict[str, _CompletedRunArtifact] = OrderedDict()
         self._artifacts_lock = threading.Lock()
+
+    def _resolve_kronos_web_service(self) -> KronosWebService:
+        if isinstance(self._kronos_service, KronosWebService):
+            return self._kronos_service
+        core = self._kronos_service if isinstance(self._kronos_service, KronosService) else None
+        wrapped = KronosWebService(
+            kronos_service=core,
+            market_service=self._market_service,
+            job_manager=self._job_manager,
+        )
+        self._kronos_service = wrapped
+        return wrapped
 
     def _store_artifact(self, artifact: _CompletedRunArtifact) -> None:
         with self._artifacts_lock:
@@ -508,6 +558,13 @@ class AnalysisService:
         )
         resolved_exchange = req.exchange.strip().upper()
         bars = int(req.bars)
+        resolved_include_kronos = (
+            bool(req.include_kronos)
+            if req.include_kronos is not None
+            else bool(settings.kronos.inject_into_analysis)
+        )
+        kronos_pred_len = req.kronos_pred_len
+        kronos_sample_count = req.kronos_sample_count
 
         metadata: dict[str, Any] = {
             "mode": req.mode,
@@ -520,6 +577,10 @@ class AnalysisService:
             "decision_stance": stance,
             "long_only": resolved_long_only,
             "use_incremental": bool(req.use_incremental),
+            "include_kronos": resolved_include_kronos,
+            "kronos_cached": False,
+            "kronos_notice": None,
+            "kronos_forecast": None,
             "current_stage": "queued",
             "record_id": None,
             "stage1_files": [],
@@ -541,6 +602,9 @@ class AnalysisService:
                 decision_stance=stance,
                 long_only=resolved_long_only,
                 use_incremental=bool(req.use_incremental),
+                include_kronos=resolved_include_kronos,
+                kronos_pred_len=kronos_pred_len,
+                kronos_sample_count=kronos_sample_count,
             )
 
         snapshot = self._job_manager.submit("analysis", _worker, metadata=metadata)
@@ -556,6 +620,7 @@ class AnalysisService:
             decision_stance=stance,
             long_only=resolved_long_only,
             use_incremental=bool(req.use_incremental),
+            include_kronos=resolved_include_kronos,
         )
 
     def get_run(self, job_id: str) -> AnalysisRunStatusResponse:
@@ -564,6 +629,17 @@ class AnalysisService:
         meta = snap.metadata
         result_payload = snap.result if isinstance(snap.result, dict) else meta.get("partial_result")
         error_payload = meta.get("error_detail") or snap.error
+        kronos_forecast = (
+            result_payload.get("kronos_forecast")
+            if isinstance(result_payload, dict) and result_payload.get("kronos_forecast") is not None
+            else meta.get("kronos_forecast")
+        )
+        kronos_alignment = (
+            result_payload.get("kronos_alignment")
+            if isinstance(result_payload, dict)
+            else None
+        )
+        kronos_notice = meta.get("kronos_notice")
         return AnalysisRunStatusResponse(
             job_id=snap.job_id,
             status=snap.status,
@@ -577,6 +653,11 @@ class AnalysisService:
             decision_stance=normalize_stance(meta.get("decision_stance")),
             long_only=bool(meta.get("long_only", True)),
             use_incremental=bool(meta.get("use_incremental", True)),
+            include_kronos=bool(meta.get("include_kronos", False)),
+            kronos_cached=bool(meta.get("kronos_cached", False)),
+            kronos_notice=kronos_notice if isinstance(kronos_notice, dict) else None,
+            kronos_forecast=kronos_forecast if isinstance(kronos_forecast, dict) else None,
+            kronos_alignment=kronos_alignment if isinstance(kronos_alignment, dict) else None,
             current_stage=meta.get("current_stage", snap.status),
             created_at_ms=snap.created_at_ms,
             started_at_ms=snap.started_at_ms,
@@ -777,6 +858,108 @@ class AnalysisService:
             sticky=True,
         )
 
+    def _run_kronos_preflight(
+        self,
+        ctx: JobContext,
+        *,
+        kline_resp: MarketKlinesResponse,
+        frame: KlineFrame,
+        run_settings: Settings,
+        mode: AnalysisMode,
+        kronos_pred_len: int | None,
+        kronos_sample_count: int | None,
+        secrets: tuple[str, ...],
+    ) -> tuple[KronosForecastResult | None, str | None]:
+        """Reuse cached Kronos forecast or execute preflight inference with graceful fallback."""
+        if not frame.bars:
+            return None, None
+        k1_ts_open_ms = int(frame.bars[0].ts_open)
+        kronos_web = self._resolve_kronos_web_service()
+
+        def _on_kronos_stage(
+            _stage: str,
+            message: str,
+            _extra: dict[str, Any],
+        ) -> None:
+            self._emit_stage(
+                ctx,
+                "preflight",
+                mode=mode,
+                message=message or "正在运行 Kronos K 线预测…",
+            )
+
+        try:
+            kronos_result, is_cached = kronos_web.run_or_reuse_forecast(
+                source=kline_resp.source,
+                symbol=kline_resp.symbol,
+                timeframe=kline_resp.timeframe,
+                exchange=kline_resp.exchange,
+                k1_ts_open_ms=k1_ts_open_ms,
+                settings=run_settings.kronos,
+                pred_len=kronos_pred_len,
+                sample_count=kronos_sample_count,
+                force_refresh=False,
+                reuse_analysis_cache=True,
+                cancel_token=ctx.cancel_token,
+                on_stage=_on_kronos_stage,
+            )
+        except (JobCancelledError, KronosCancelledError) as exc:
+            self._emit_stage(ctx, "cancelled", mode=mode, message="用户已取消分析")
+            raise JobCancelledError("Cancelled during Kronos preflight") from exc
+        except BaseException as exc:
+            if ctx.is_cancelled() or type(exc).__name__ == "CancelledError":
+                self._emit_stage(ctx, "cancelled", mode=mode, message="用户已取消分析")
+                raise JobCancelledError("Cancelled during Kronos preflight") from exc
+            if not isinstance(exc, Exception):
+                raise
+
+            err_code = (
+                exc.code
+                if isinstance(exc, (KronosError, WebAPIError))
+                else "kronos_preflight_failed"
+            )
+
+            raw_reason = str(exc) or type(exc).__name__
+            clean_reason = sanitize_error_text(raw_reason, secrets=secrets)
+            notice_obj: dict[str, Any] = {
+                "level": "warning",
+                "code": err_code,
+                "message": f"Kronos 参考预测不可用, 已自动回退纯价格行为分析: {clean_reason}",
+            }
+            if isinstance(exc, KronosDependencyError):
+                notice_obj["install_hint"] = exc.install_hint
+                notice_obj["missing_packages"] = list(exc.missing_packages)
+
+            logger.warning("Kronos preflight degraded to pure PA [%s]: %s", err_code, clean_reason)
+            ctx.update_metadata(kronos_notice=notice_obj)
+            ctx.emit("kronos_notice", notice_obj, sticky=True)
+            self._emit_stage(ctx, "preflight", mode=mode, message=notice_obj["message"])
+            return None, None
+
+        if ctx.is_cancelled():
+            self._emit_stage(ctx, "cancelled", mode=mode, message="用户已取消分析")
+            raise JobCancelledError("Cancelled after Kronos preflight")
+
+        summary_text = format_kronos_prompt_summary(kronos_result)
+        forecast_dict = kronos_result.model_dump(mode="json")
+        status_msg = (
+            "命中 Kronos 缓存, 已复用预测参考 (即将进入 AI 分析)"
+            if is_cached
+            else "Kronos 预测完成, 已生成阶段二参考摘要"
+        )
+        ctx.update_metadata(kronos_forecast=forecast_dict, kronos_cached=is_cached)
+        self._emit_stage(ctx, "preflight", mode=mode, message=status_msg)
+        ctx.emit(
+            "kronos_forecast",
+            {
+                "cached": is_cached,
+                "forecast": forecast_dict,
+                "message": status_msg,
+            },
+            sticky=True,
+        )
+        return kronos_result, summary_text
+
     def _execute_run(
         self,
         ctx: JobContext,
@@ -790,6 +973,9 @@ class AnalysisService:
         decision_stance: DecisionStance,
         long_only: bool,
         use_incremental: bool,
+        include_kronos: bool = False,
+        kronos_pred_len: int | None = None,
+        kronos_sample_count: int | None = None,
     ) -> dict[str, Any]:
         settings = self._settings_loader()
         run_settings = settings.model_copy(deep=True)
@@ -835,6 +1021,20 @@ class AnalysisService:
             self._emit_stage(ctx, "cancelled", mode=mode, message="任务已取消")
             raise JobCancelledError("Cancelled after preflight")
 
+        kronos_forecast: KronosForecastResult | None = None
+        kronos_summary_text: str | None = None
+        if include_kronos:
+            kronos_forecast, kronos_summary_text = self._run_kronos_preflight(
+                ctx,
+                kline_resp=kline_resp,
+                frame=frame,
+                run_settings=run_settings,
+                mode=mode,
+                kronos_pred_len=kronos_pred_len,
+                kronos_sample_count=kronos_sample_count,
+                secrets=secrets,
+            )
+
         if mode == "fast":
             return self._execute_fast_scan(
                 ctx,
@@ -843,6 +1043,8 @@ class AnalysisService:
                 decision_stance=decision_stance,
                 long_only=long_only,
                 secrets=secrets,
+                kronos_forecast=kronos_forecast,
+                kronos_summary_text=kronos_summary_text,
             )
         return self._execute_two_stage(
             ctx,
@@ -852,6 +1054,8 @@ class AnalysisService:
             long_only=long_only,
             use_incremental=use_incremental,
             secrets=secrets,
+            kronos_forecast=kronos_forecast,
+            kronos_summary_text=kronos_summary_text,
         )
 
     def _build_llm_client(self, provider_settings: AIProviderSettings) -> Any:
@@ -877,6 +1081,8 @@ class AnalysisService:
         long_only: bool,
         use_incremental: bool,
         secrets: tuple[str, ...],
+        kronos_forecast: KronosForecastResult | None = None,
+        kronos_summary_text: str | None = None,
     ) -> dict[str, Any]:
         stage_state: dict[str, Any] = {
             "cancelled": False,
@@ -1021,17 +1227,25 @@ class AnalysisService:
                 ctx.emit(event_name, {"delta": chunk}, sticky=False)
 
         try:
+            submit_kwargs: dict[str, Any] = {
+                "on_stage1_reasoning": lambda tok: _emit_delta("stage1_reasoning", tok),
+                "on_stage1_content": lambda tok: _emit_delta("stage1_content", tok),
+                "on_stage2_reasoning": lambda tok: _emit_delta("stage2_reasoning", tok),
+                "on_stage2_content": lambda tok: _emit_delta("stage2_content", tok),
+                "on_stage2_files": _on_stage2_files,
+                "previous_record": previous_record,
+                "incremental_new_bar_count": incremental_new_bar_count,
+            }
+            if kronos_summary_text is not None and _accepts_kwarg(
+                orchestrator.submit, "kronos_summary_text"
+            ):
+                submit_kwargs["kronos_summary_text"] = kronos_summary_text
+
             record: AnalysisRecord = orchestrator.submit(
                 frame,
                 ctx.cancel_token,
                 _on_event,
-                on_stage1_reasoning=lambda tok: _emit_delta("stage1_reasoning", tok),
-                on_stage1_content=lambda tok: _emit_delta("stage1_content", tok),
-                on_stage2_reasoning=lambda tok: _emit_delta("stage2_reasoning", tok),
-                on_stage2_content=lambda tok: _emit_delta("stage2_content", tok),
-                on_stage2_files=_on_stage2_files,
-                previous_record=previous_record,
-                incremental_new_bar_count=incremental_new_bar_count,
+                **submit_kwargs,
             )
         except BaseException as exc:
             if ctx.is_cancelled() or type(exc).__name__ == "CancelledError":
@@ -1086,6 +1300,7 @@ class AnalysisService:
             long_only=long_only,
             secrets=secrets,
             projection=raw_proj,
+            kronos_forecast=kronos_forecast,
         )
         ctx.update_metadata(
             usage=projected["usage"],
@@ -1157,6 +1372,8 @@ class AnalysisService:
         decision_stance: DecisionStance,
         long_only: bool,
         secrets: tuple[str, ...],
+        kronos_forecast: KronosForecastResult | None = None,
+        kronos_summary_text: str | None = None,
     ) -> dict[str, Any]:
         fast_cfg = FastScanConfig(
             long_only=long_only,
@@ -1203,9 +1420,15 @@ class AnalysisService:
             )
             scanner = SingleStageScanner(stream_client, fast_cfg)
 
+        scan_kwargs: dict[str, Any] = {"cancel_token": ctx.cancel_token}
+        if kronos_summary_text is not None and _accepts_kwarg(
+            scanner.scan_one, "kronos_summary_text"
+        ):
+            scan_kwargs["kronos_summary_text"] = kronos_summary_text
+
         fast_result: FastScanResult = scanner.scan_one(
             frame,
-            cancel_token=ctx.cancel_token,
+            **scan_kwargs,
         )
 
         if ctx.is_cancelled() or fast_result.error.startswith("CancelledError"):
@@ -1220,6 +1443,7 @@ class AnalysisService:
             reasoning="".join(reasoning_chunks),
             raw_content="".join(content_chunks),
             secrets=secrets,
+            kronos_forecast=kronos_forecast,
         )
         ctx.update_metadata(usage=projected["usage"])
 

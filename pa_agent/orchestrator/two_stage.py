@@ -111,6 +111,7 @@ class TwoStageOrchestrator:
         on_stage2_files: Callable[[list[str]], None] | None = None,
         previous_record: AnalysisRecord | None = None,
         incremental_new_bar_count: int | None = None,
+        kronos_summary_text: str | None = None,
     ) -> AnalysisRecord:
         """Run the two-stage analysis pipeline and return an AnalysisRecord.
 
@@ -328,6 +329,7 @@ class TwoStageOrchestrator:
             enable_next_bar_prediction=enable_next_bar,
             provider_settings=getattr(self._settings, "provider", None),
             structure_flip_cooldown_bars=flip_cooldown,
+            kronos_summary_text=kronos_summary_text,
         )
 
         stage2_spec = StageSpec(
