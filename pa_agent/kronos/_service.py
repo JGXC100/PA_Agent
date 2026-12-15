@@ -440,6 +440,7 @@ class KronosService:
             symbol=symbol,
             exchange=exchange,
             timeframe=timeframe,
+            history_timestamps_ms=hist_timestamps_ms,
         )
         x_stamps = build_time_stamps(hist_timestamps_ms, calendar_kind=calendar_kind)
         y_stamps = build_time_stamps(future_timestamps_ms, calendar_kind=calendar_kind)

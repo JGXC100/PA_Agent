@@ -450,6 +450,130 @@ def test_ashare_calendar_skips_weekends_midday_breaks_and_uses_cn_session_stamps
     assert req.y_timestamps[2].tolist() == [30.0, 9.0, 0.0, 11.0, 5.0]
 
 
+def test_ashare_close_stamped_intraday_detects_convention_from_history_when_anchored_mid_session() -> None:
+    """Close-stamped A-share 1h feeds (10:30/11:30/14:00/15:00) stay close-stamped even at 10:30 or 14:00."""
+    close_slots_to_1030 = [
+        datetime(2026, 5, 5, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 8, 10, 30, tzinfo=CN_TZ),
+    ]
+    close_slots_to_1400 = [
+        *close_slots_to_1030,
+        datetime(2026, 5, 8, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 8, 14, 0, tzinfo=CN_TZ),
+    ]
+
+    def _to_bars(slots: list[datetime]) -> list[KlineBar]:
+        return [
+            KlineBar(
+                seq=idx + 1,
+                ts_open=float(int(dt.timestamp() * 1000)),
+                open=10.0,
+                high=10.5,
+                low=9.8,
+                close=10.2,
+                volume=1000.0,
+                amount=10_200.0,
+                closed=True,
+            )
+            for idx, dt in enumerate(reversed(slots))
+        ]
+
+    # 1. Anchoring at mid-morning 10:30 -> 11:30, 14:00, 15:00, Mon 10:30
+    backend_am = FakeKronosBackend()
+    service_am = KronosService(backend=backend_am)
+    res_am = service_am.forecast(
+        _to_bars(close_slots_to_1030),
+        source="ashare",
+        symbol="000001",
+        timeframe="1h",
+        settings=KronosSettings(lookback=20, pred_len=4, sample_count=2),
+    )
+    am_labels = [
+        datetime.fromtimestamp(b.ts_open_ms / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for b in res_am.predicted_bars
+    ]
+    assert am_labels == [
+        "2026-05-08 11:30",
+        "2026-05-08 14:00",
+        "2026-05-08 15:00",
+        "2026-05-11 10:30",
+    ]
+    assert backend_am.predict_calls[-1].y_timestamps[0].tolist() == [30.0, 11.0, 4.0, 8.0, 5.0]
+
+    # 2. Anchoring at mid-afternoon 14:00 -> 15:00, Mon 10:30, Mon 11:30
+    backend_pm = FakeKronosBackend()
+    service_pm = KronosService(backend=backend_pm)
+    res_pm = service_pm.forecast(
+        _to_bars(close_slots_to_1400),
+        source="ashare",
+        symbol="000001",
+        timeframe="1h",
+        settings=KronosSettings(lookback=20, pred_len=3, sample_count=2),
+    )
+    pm_labels = [
+        datetime.fromtimestamp(b.ts_open_ms / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for b in res_pm.predicted_bars
+    ]
+    assert pm_labels == [
+        "2026-05-08 15:00",
+        "2026-05-11 10:30",
+        "2026-05-11 11:30",
+    ]
+
+    # 3. Direct project_future_timestamps with history_timestamps_ms matches open vs close stamped
+    hist_close_ms = [int(dt.timestamp() * 1000) for dt in close_slots_to_1030]
+    proj_close = project_future_timestamps(
+        hist_close_ms[-1],
+        3,
+        source="ashare",
+        timeframe="1h",
+        history_timestamps_ms=hist_close_ms,
+    )
+    assert [
+        datetime.fromtimestamp(ts / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for ts in proj_close
+    ] == [
+        "2026-05-08 11:30",
+        "2026-05-08 14:00",
+        "2026-05-08 15:00",
+    ]
+
+    open_hist_ms = [
+        int(datetime(2026, 5, 7, 9, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 10, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 13, 0, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 14, 0, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 8, 9, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 8, 10, 30, tzinfo=CN_TZ).timestamp() * 1000),
+    ]
+    proj_open = project_future_timestamps(
+        open_hist_ms[-1],
+        3,
+        source="ashare",
+        timeframe="1h",
+        history_timestamps_ms=open_hist_ms,
+    )
+    assert [
+        datetime.fromtimestamp(ts / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for ts in proj_open
+    ] == [
+        "2026-05-08 13:00",
+        "2026-05-08 14:00",
+        "2026-05-11 09:30",
+    ]
+
+
 def test_crypto_projects_24x7_and_external_tradingview_skips_weekends() -> None:
     assert classify_market_calendar("tradingview", "BTCUSDT", "BINANCE") == "crypto"
     assert classify_market_calendar("tradingview", "ETHUSDT", "") == "crypto"
