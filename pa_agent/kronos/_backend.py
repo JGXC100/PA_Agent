@@ -4,7 +4,6 @@ from __future__ import annotations
 import gc
 import importlib.util
 import logging
-import os
 import threading
 import time
 from pathlib import Path
@@ -26,6 +25,7 @@ from pa_agent.kronos._types import (
     KronosModelLoadError,
     KronosPreloadResult,
     KronosUnloadResult,
+    resolve_weight_source,
 )
 from pa_agent.util.threading import CancelToken
 
@@ -206,37 +206,23 @@ def _resolve_local_repo_dir(base_dir: Path, repo_id: str) -> Path:
     )
 
 
-def _describe_weight_source(hf_endpoint: str, local_model_dir: str) -> tuple[str, str | None, Path | None]:
-    """Return ``(weight_source_id, resolved_hf_endpoint_or_none, resolved_local_dir_or_none)``."""
-    local_raw = (local_model_dir or "").strip()
-    if local_raw:
-        resolved_dir = Path(local_raw).expanduser().resolve()
-        return f"local:{resolved_dir}", None, resolved_dir
-
-    configured_ep = (hf_endpoint or "").strip().rstrip("/")
-    if configured_ep:
-        return f"mirror:{configured_ep}", configured_ep, None
-
-    env_ep = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-    if env_ep:
-        return f"env:{env_ep}", env_ep, None
-
-    return "huggingface:https://huggingface.co", None, None
-
-
 class PyTorchKronosBackend:
     """Default lazy PyTorch implementation of ``KronosInferenceBackend``."""
 
     def __init__(self, *, runtime: _TorchRuntimeProtocol | None = None) -> None:
         self._runtime: _TorchRuntimeProtocol = runtime or _DefaultTorchRuntime()
-        self._lock = threading.RLock()
+        # _state_lock protects only short in-memory metadata/handle reads & swaps so
+        # probe_status() never blocks on active downloads, weight loads, or inference.
+        self._state_lock = threading.Lock()
+        # _op_lock serializes model load, unload, and autoregressive inference operations.
+        self._op_lock = threading.RLock()
         self._loaded_key: tuple[KronosModelSize, str, str] | None = None
         self._tokenizer: Any = None
         self._model: Any = None
 
     def probe_status(self, settings: KronosSettings) -> KronosBackendStatus:
         missing = self._runtime.missing_packages()
-        with self._lock:
+        with self._state_lock:
             loaded_key = self._loaded_key
 
         if missing:
@@ -278,22 +264,21 @@ class PyTorchKronosBackend:
             loaded_weight_source=loaded_key[2] if loaded_key else None,
         )
 
-    def _unload_unlocked(self) -> tuple[bool, KronosModelSize | None, str | None]:
-        prev_key = self._loaded_key
-        if prev_key is None:
+    def _unload_under_op_lock(self) -> tuple[bool, KronosModelSize | None, str | None]:
+        with self._state_lock:
+            prev_key = self._loaded_key
             self._tokenizer = None
             self._model = None
+            self._loaded_key = None
+        if prev_key is None:
             return False, None, None
         prev_size, prev_device, _prev_src = prev_key
-        self._tokenizer = None
-        self._model = None
-        self._loaded_key = None
         self._runtime.release_device_cache(prev_device)
         return True, prev_size, prev_device
 
     def unload(self) -> KronosUnloadResult:
-        with self._lock:
-            was_loaded, prev_size, prev_device = self._unload_unlocked()
+        with self._op_lock:
+            was_loaded, prev_size, prev_device = self._unload_under_op_lock()
         if was_loaded:
             return KronosUnloadResult(
                 ok=True,
@@ -310,7 +295,7 @@ class PyTorchKronosBackend:
             message="当前未加载 Kronos 模型, 无需释放内存。",
         )
 
-    def _ensure_loaded_unlocked(
+    def _ensure_loaded_under_op_lock(
         self,
         *,
         model_size: KronosModelSize,
@@ -332,17 +317,19 @@ class PyTorchKronosBackend:
             cuda_available=cuda_ok,
             mps_available=mps_ok,
         )
-        weight_source, resolved_ep, resolved_local_dir = _describe_weight_source(
-            hf_endpoint, local_model_dir
-        )
+        resolved_weight = resolve_weight_source(hf_endpoint, local_model_dir)
+        weight_source = resolved_weight.source_id
+        resolved_ep = resolved_weight.hf_endpoint
+        resolved_local_dir = resolved_weight.local_dir
         target_key = (model_size, resolved_device, weight_source)
 
-        if (
-            self._loaded_key == target_key
-            and self._tokenizer is not None
-            and self._model is not None
-        ):
-            return self._tokenizer, self._model, resolved_device, weight_source, True, 0
+        with self._state_lock:
+            cur_key = self._loaded_key
+            cur_tokenizer = self._tokenizer
+            cur_model = self._model
+
+        if cur_key == target_key and cur_tokenizer is not None and cur_model is not None:
+            return cur_tokenizer, cur_model, resolved_device, weight_source, True, 0
 
         preset = KRONOS_MODEL_PRESETS[model_size]
         t0 = time.perf_counter()
@@ -382,8 +369,8 @@ class PyTorchKronosBackend:
             raise KronosCancelledError("Kronos 模型加载已取消。")
 
         # Release previous singleton instance before allocating new weights
-        if self._loaded_key is not None and self._loaded_key != target_key:
-            self._unload_unlocked()
+        if cur_key is not None and cur_key != target_key:
+            self._unload_under_op_lock()
 
         try:
             tokenizer, model = self._runtime.load_from_local_dir(
@@ -398,9 +385,10 @@ class PyTorchKronosBackend:
                 f"加载 Kronos-{model_size} (设备 {resolved_device}) 失败: {exc}"
             ) from exc
 
-        self._tokenizer = tokenizer
-        self._model = model
-        self._loaded_key = target_key
+        with self._state_lock:
+            self._tokenizer = tokenizer
+            self._model = model
+            self._loaded_key = target_key
         elapsed_ms = max(0, round((time.perf_counter() - t0) * 1000))
         logger.info(
             "Loaded Kronos-%s on %s from %s in %dms",
@@ -419,8 +407,8 @@ class PyTorchKronosBackend:
         cancel_token: CancelToken | None = None,
     ) -> KronosPreloadResult:
         target_size = model_size or settings.model_size
-        with self._lock:
-            _, _, resolved_device, weight_source, already, load_ms = self._ensure_loaded_unlocked(
+        with self._op_lock:
+            _, _, resolved_device, weight_source, already, load_ms = self._ensure_loaded_under_op_lock(
                 model_size=target_size,
                 device_pref=settings.device,
                 hf_endpoint=settings.hf_endpoint,
@@ -456,8 +444,8 @@ class PyTorchKronosBackend:
             np.float32
         )
 
-        with self._lock:
-            tokenizer, model, resolved_device, weight_source, _, _ = self._ensure_loaded_unlocked(
+        with self._op_lock:
+            tokenizer, model, resolved_device, weight_source, _, _ = self._ensure_loaded_under_op_lock(
                 model_size=request.model_size,
                 device_pref=request.device,
                 hf_endpoint=request.hf_endpoint,

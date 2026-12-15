@@ -134,10 +134,47 @@ def _cn_trading_offset_to_minute(offset: int, *, close_stamped: bool) -> int:
     return _CN_PM_START + (offset - _CN_AM_DURATION)
 
 
+def _detect_ashare_close_stamped(
+    anchor: datetime,
+    history_timestamps_ms: Sequence[int] | None = None,
+) -> bool:
+    """Detect whether an A-share intraday series stamps bars by close time (11:30/15:00) vs open time (09:30/13:00)."""
+    anchor_min = anchor.hour * 60 + anchor.minute
+    if anchor_min in (_CN_AM_END, _CN_PM_END):
+        return True
+    if anchor_min in (_CN_AM_START, _CN_PM_START):
+        return False
+
+    if not history_timestamps_ms:
+        return False
+
+    hist_minutes = [
+        dt.hour * 60 + dt.minute
+        for ts_ms in history_timestamps_ms
+        for dt in (datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=CN_TZ),)
+    ]
+    has_close_boundary = any(m in (_CN_AM_END, _CN_PM_END) for m in hist_minutes)
+    has_open_boundary = any(m in (_CN_AM_START, _CN_PM_START) for m in hist_minutes)
+
+    if has_close_boundary and not has_open_boundary:
+        return True
+    if has_open_boundary and not has_close_boundary:
+        return False
+    if has_close_boundary and has_open_boundary:
+        for m in reversed(hist_minutes):
+            if m in (_CN_AM_END, _CN_PM_END):
+                return True
+            if m in (_CN_AM_START, _CN_PM_START):
+                return False
+    return False
+
+
 def _project_ashare_intraday(
     anchor: datetime,
     step_minutes: int,
     pred_len: int,
+    *,
+    history_timestamps_ms: Sequence[int] | None = None,
 ) -> list[datetime]:
     """Step strictly forward inside CN cash sessions (09:30-11:30 & 13:00-15:00 Mon-Fri)."""
     if step_minutes >= _CN_DAY_TRADING_MINUTES:
@@ -154,13 +191,12 @@ def _project_ashare_intraday(
         return out
 
     minute_of_day = anchor.hour * 60 + anchor.minute
-    close_stamped = minute_of_day in (_CN_AM_END, _CN_PM_END)
+    close_stamped = _detect_ashare_close_stamped(anchor, history_timestamps_ms)
 
     cur_day = anchor
     if anchor.weekday() >= 5:
         cur_day = _cn_day_at_minute(_shift_off_weekend(anchor), _CN_AM_START)
         cur_offset: int | None = None
-        close_stamped = False
     elif _CN_AM_START <= minute_of_day <= _CN_AM_END:
         cur_offset = minute_of_day - _CN_AM_START
         if not close_stamped and minute_of_day == _CN_AM_END:
@@ -170,15 +206,12 @@ def _project_ashare_intraday(
     elif minute_of_day < _CN_AM_START:
         cur_day = _cn_day_at_minute(anchor, _CN_AM_START)
         cur_offset = None
-        close_stamped = False
     elif _CN_AM_END < minute_of_day < _CN_PM_START:
         cur_day = _cn_day_at_minute(anchor, _CN_PM_START)
-        cur_offset = _CN_AM_DURATION - step_minutes
-        close_stamped = False
+        cur_offset = _CN_AM_DURATION if close_stamped else (_CN_AM_DURATION - step_minutes)
     else:
         cur_day = _cn_day_at_minute(_next_weekday(anchor), _CN_AM_START)
         cur_offset = None
-        close_stamped = False
 
     results: list[datetime] = []
     for _ in range(pred_len):
@@ -216,6 +249,7 @@ def project_future_timestamps(
     timeframe: str,
     symbol: str = "",
     exchange: str = "",
+    history_timestamps_ms: Sequence[int] | None = None,
 ) -> list[int]:
     """Project *pred_len* strictly ascending future bar open timestamps (UTC epoch ms)."""
     if pred_len < 1:
@@ -258,7 +292,12 @@ def project_future_timestamps(
                 cur = cur + delta
                 projected.append(cur)
         elif cal == "ashare":
-            projected = _project_ashare_intraday(anchor, step_minutes, pred_len)
+            projected = _project_ashare_intraday(
+                anchor,
+                step_minutes,
+                pred_len,
+                history_timestamps_ms=history_timestamps_ms,
+            )
         else:
             cur = anchor
             delta = timedelta(minutes=step_minutes)

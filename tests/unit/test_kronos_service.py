@@ -8,18 +8,14 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-from pa_agent.config.settings import KronosModelSize, KronosSettings
+from pa_agent.config.settings import KronosSettings
 from pa_agent.data.base import KlineBar
 from pa_agent.data.snapshot import build_analysis_frame
 from pa_agent.kronos import (
     KRONOS_MODEL_PRESETS,
     KronosBackendPredictRequest,
-    KronosBackendPredictResponse,
-    KronosBackendStatus,
     KronosCancelledError,
-    KronosPreloadResult,
     KronosService,
-    KronosUnloadResult,
     KronosValidationError,
     classify_market_calendar,
     compute_kronos_alignment,
@@ -28,109 +24,9 @@ from pa_agent.kronos import (
     project_future_timestamps,
 )
 from pa_agent.util.threading import CancelToken
+from tests.unit._kronos_test_helpers import FakeKronosBackend
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
-
-
-class FakeKronosBackend:
-    """Deterministic in-memory KronosInferenceBackend double for public-seam tests."""
-
-    def __init__(
-        self,
-        *,
-        available: bool = True,
-        resolved_device: str = "fake-cpu",
-        trajectories_fn=None,
-    ) -> None:
-        self.available = available
-        self.resolved_device = resolved_device
-        self.trajectories_fn = trajectories_fn
-        self.predict_calls: list[KronosBackendPredictRequest] = []
-        self.loaded_model: KronosModelSize | None = None
-        self.loaded_device: str | None = None
-        self.loaded_weight_source: str | None = None
-
-    def probe_status(self, settings: KronosSettings) -> KronosBackendStatus:
-        return KronosBackendStatus(
-            available=self.available,
-            missing_packages=() if self.available else ("torch", "huggingface_hub", "einops", "safetensors"),
-            resolved_device=self.resolved_device if self.available else "cpu",
-            loaded=self.loaded_model is not None,
-            loaded_model_size=self.loaded_model,
-            loaded_device=self.loaded_device,
-            loaded_weight_source=self.loaded_weight_source,
-        )
-
-    def preload(
-        self,
-        settings: KronosSettings,
-        *,
-        model_size: KronosModelSize | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosPreloadResult:
-        target = model_size or settings.model_size
-        already = self.loaded_model == target and self.loaded_device == self.resolved_device
-        self.loaded_model = target
-        self.loaded_device = self.resolved_device
-        self.loaded_weight_source = (
-            f"local:{settings.local_model_dir}"
-            if settings.local_model_dir
-            else f"mirror:{settings.hf_endpoint}"
-            if settings.hf_endpoint
-            else "huggingface:https://huggingface.co"
-        )
-        return KronosPreloadResult(
-            ok=True,
-            model_size=target,
-            resolved_device=self.resolved_device,
-            weight_source=self.loaded_weight_source,
-            already_loaded=already,
-            load_time_ms=5,
-            message="ok",
-        )
-
-    def unload(self) -> KronosUnloadResult:
-        prev_model = self.loaded_model
-        prev_dev = self.loaded_device
-        was_loaded = prev_model is not None
-        self.loaded_model = None
-        self.loaded_device = None
-        self.loaded_weight_source = None
-        return KronosUnloadResult(
-            ok=True,
-            unloaded=was_loaded,
-            previous_model_size=prev_model,
-            previous_device=prev_dev,
-            message="unloaded" if was_loaded else "nothing loaded",
-        )
-
-    def predict_trajectories(
-        self,
-        request: KronosBackendPredictRequest,
-        *,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosBackendPredictResponse:
-        self.predict_calls.append(request)
-        if self.trajectories_fn is not None:
-            raw = self.trajectories_fn(request, cancel_token)
-        else:
-            last_close = float(request.ohlcv_history[-1, 3])
-            raw = np.zeros((request.sample_count, request.pred_len, 6), dtype=np.float32)
-            for s in range(request.sample_count):
-                drift = 1.0 + 0.002 * (s - request.sample_count / 2 + 1)
-                for t in range(request.pred_len):
-                    base = last_close * (drift ** (t + 1))
-                    raw[s, t, 0] = base * 0.998
-                    raw[s, t, 1] = base * 1.005
-                    raw[s, t, 2] = base * 0.995
-                    raw[s, t, 3] = base
-                    raw[s, t, 4] = 1000.0
-                    raw[s, t, 5] = base * 1000.0
-        return KronosBackendPredictResponse(
-            trajectories=raw,
-            resolved_device=self.resolved_device,
-            weight_source="fake",
-        )
 
 
 def _make_daily_bars(
@@ -448,6 +344,130 @@ def test_ashare_calendar_skips_weekends_midday_breaks_and_uses_cn_session_stamps
     assert req.y_timestamps[0].tolist() == [0.0, 13.0, 4.0, 8.0, 5.0]
     assert req.y_timestamps[1].tolist() == [0.0, 14.0, 4.0, 8.0, 5.0]
     assert req.y_timestamps[2].tolist() == [30.0, 9.0, 0.0, 11.0, 5.0]
+
+
+def test_ashare_close_stamped_intraday_detects_convention_from_history_when_anchored_mid_session() -> None:
+    """Close-stamped A-share 1h feeds (10:30/11:30/14:00/15:00) stay close-stamped even at 10:30 or 14:00."""
+    close_slots_to_1030 = [
+        datetime(2026, 5, 5, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 5, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 6, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 10, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 14, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 7, 15, 0, tzinfo=CN_TZ),
+        datetime(2026, 5, 8, 10, 30, tzinfo=CN_TZ),
+    ]
+    close_slots_to_1400 = [
+        *close_slots_to_1030,
+        datetime(2026, 5, 8, 11, 30, tzinfo=CN_TZ),
+        datetime(2026, 5, 8, 14, 0, tzinfo=CN_TZ),
+    ]
+
+    def _to_bars(slots: list[datetime]) -> list[KlineBar]:
+        return [
+            KlineBar(
+                seq=idx + 1,
+                ts_open=float(int(dt.timestamp() * 1000)),
+                open=10.0,
+                high=10.5,
+                low=9.8,
+                close=10.2,
+                volume=1000.0,
+                amount=10_200.0,
+                closed=True,
+            )
+            for idx, dt in enumerate(reversed(slots))
+        ]
+
+    # 1. Anchoring at mid-morning 10:30 -> 11:30, 14:00, 15:00, Mon 10:30
+    backend_am = FakeKronosBackend()
+    service_am = KronosService(backend=backend_am)
+    res_am = service_am.forecast(
+        _to_bars(close_slots_to_1030),
+        source="ashare",
+        symbol="000001",
+        timeframe="1h",
+        settings=KronosSettings(lookback=20, pred_len=4, sample_count=2),
+    )
+    am_labels = [
+        datetime.fromtimestamp(b.ts_open_ms / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for b in res_am.predicted_bars
+    ]
+    assert am_labels == [
+        "2026-05-08 11:30",
+        "2026-05-08 14:00",
+        "2026-05-08 15:00",
+        "2026-05-11 10:30",
+    ]
+    assert backend_am.predict_calls[-1].y_timestamps[0].tolist() == [30.0, 11.0, 4.0, 8.0, 5.0]
+
+    # 2. Anchoring at mid-afternoon 14:00 -> 15:00, Mon 10:30, Mon 11:30
+    backend_pm = FakeKronosBackend()
+    service_pm = KronosService(backend=backend_pm)
+    res_pm = service_pm.forecast(
+        _to_bars(close_slots_to_1400),
+        source="ashare",
+        symbol="000001",
+        timeframe="1h",
+        settings=KronosSettings(lookback=20, pred_len=3, sample_count=2),
+    )
+    pm_labels = [
+        datetime.fromtimestamp(b.ts_open_ms / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for b in res_pm.predicted_bars
+    ]
+    assert pm_labels == [
+        "2026-05-08 15:00",
+        "2026-05-11 10:30",
+        "2026-05-11 11:30",
+    ]
+
+    # 3. Direct project_future_timestamps with history_timestamps_ms matches open vs close stamped
+    hist_close_ms = [int(dt.timestamp() * 1000) for dt in close_slots_to_1030]
+    proj_close = project_future_timestamps(
+        hist_close_ms[-1],
+        3,
+        source="ashare",
+        timeframe="1h",
+        history_timestamps_ms=hist_close_ms,
+    )
+    assert [
+        datetime.fromtimestamp(ts / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for ts in proj_close
+    ] == [
+        "2026-05-08 11:30",
+        "2026-05-08 14:00",
+        "2026-05-08 15:00",
+    ]
+
+    open_hist_ms = [
+        int(datetime(2026, 5, 7, 9, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 10, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 13, 0, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 7, 14, 0, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 8, 9, 30, tzinfo=CN_TZ).timestamp() * 1000),
+        int(datetime(2026, 5, 8, 10, 30, tzinfo=CN_TZ).timestamp() * 1000),
+    ]
+    proj_open = project_future_timestamps(
+        open_hist_ms[-1],
+        3,
+        source="ashare",
+        timeframe="1h",
+        history_timestamps_ms=open_hist_ms,
+    )
+    assert [
+        datetime.fromtimestamp(ts / 1000, tz=CN_TZ).strftime("%Y-%m-%d %H:%M")
+        for ts in proj_open
+    ] == [
+        "2026-05-08 13:00",
+        "2026-05-08 14:00",
+        "2026-05-11 09:30",
+    ]
 
 
 def test_crypto_projects_24x7_and_external_tradingview_skips_weekends() -> None:

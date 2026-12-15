@@ -7,7 +7,6 @@ import copy
 import json
 import threading
 import time
-from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,22 +18,15 @@ from fastapi.testclient import TestClient
 from pa_agent.ai.provider import AIReply, AIUsage
 from pa_agent.config.settings import (
     AIProviderSettings,
-    KronosModelSize,
     KronosSettings,
     Settings,
     save_settings,
 )
 from pa_agent.data.base import DataSource, KlineBar, KlineFrame
 from pa_agent.kronos import (
-    KRONOS_REQUIRED_PACKAGES,
     KronosBackendPredictRequest,
-    KronosBackendPredictResponse,
-    KronosBackendStatus,
     KronosCancelledError,
-    KronosDependencyError,
-    KronosPreloadResult,
     KronosService,
-    KronosUnloadResult,
 )
 from pa_agent.records.pending_writer import PendingWriter
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
@@ -50,49 +42,15 @@ from tests.fixtures.gate_trace import (
     make_bar_by_bar_summary,
     make_mandatory_gate_trace_proceed,
 )
+from tests.unit._kronos_test_helpers import (
+    FakeKronosBackend as _FakeKronosBackend,
+)
+from tests.unit._kronos_test_helpers import (
+    create_minimal_prompt_dir as _create_prompt_dir,
+)
+from tests.unit._kronos_test_helpers import parse_sse as _parse_sse
 
 _CN_TZ = ZoneInfo("Asia/Shanghai")
-
-_PROMPT_FILES = (
-    "提示词大纲_人设与思维方式.txt",
-    "市场诊断框架.txt",
-    "二元决策.txt",
-    "二元决策_闸门.txt",
-    "文件16-K线信号识别.txt",
-    "逐棒分析检查单.txt",
-    "文件17-止损和止盈与仓位管理.txt",
-    "文件18-突破失败与突破测试.txt",
-    "文件19-H1H2-L1L2计数.txt",
-    "文件20-AlwaysIn与20GB.txt",
-    "文件21-铁丝网与无交易环境.txt",
-    "文件22-信号失败后的磁力位.txt",
-    "上涨通道分析识别.txt",
-    "上涨通道交易策略.txt",
-    "下跌通道分析识别.txt",
-    "下跌通道交易策略.txt",
-    "极速上涨分析识别.txt",
-    "极速上涨交易策略.txt",
-    "极速下跌分析识别.txt",
-    "极速下跌交易策略.txt",
-    "震荡区间分析识别.txt",
-    "震荡区间交易策略.txt",
-    "文件13-窄通道与宽通道策略.txt",
-    "文件14-楔形形态分析交易.txt",
-    "文件15-二次入场机会.txt",
-    "文件23-MeasuredMove与结构目标.txt",
-    "文件24-最终旗形与趋势末端.txt",
-    "文件25-主要趋势反转MTR.txt",
-    "文件27-三角形与收敛形态.txt",
-    "文件28-双重顶底与微型结构.txt",
-)
-
-
-def _create_prompt_dir(tmp_path: Path) -> Path:
-    prompt_dir = tmp_path / "prompts"
-    prompt_dir.mkdir(parents=True, exist_ok=True)
-    for fname in _PROMPT_FILES:
-        (prompt_dir / fname).write_text(f"[PROMPT:{fname}]", encoding="utf-8")
-    return prompt_dir
 
 
 def _make_bars_newest_first(count: int = 80) -> list[KlineBar]:
@@ -155,102 +113,6 @@ class _FakeDataSource(DataSource):
     def latest_snapshot(self, n: int) -> list[KlineBar]:
         self.fetch_calls.append(n)
         return list(self._bars[:n])
-
-
-class _FakeKronosBackend:
-    def __init__(
-        self,
-        *,
-        available: bool = True,
-        drift_sign: float = 1.0,
-        predict_hook: Callable[[KronosBackendPredictRequest, CancelToken | None], np.ndarray]
-        | None = None,
-    ) -> None:
-        self.available = available
-        self.drift_sign = drift_sign
-        self.predict_hook = predict_hook
-        self.predict_calls: list[KronosBackendPredictRequest] = []
-        self.loaded_model: KronosModelSize | None = None
-
-    def probe_status(self, settings: KronosSettings) -> KronosBackendStatus:
-        return KronosBackendStatus(
-            available=self.available,
-            missing_packages=() if self.available else KRONOS_REQUIRED_PACKAGES,
-            resolved_device="cpu",
-            loaded=self.loaded_model is not None,
-            loaded_model_size=self.loaded_model,
-            loaded_device="cpu" if self.loaded_model else None,
-            loaded_weight_source="huggingface:https://huggingface.co" if self.loaded_model else None,
-        )
-
-    def preload(
-        self,
-        settings: KronosSettings,
-        *,
-        model_size: KronosModelSize | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosPreloadResult:
-        if cancel_token is not None and cancel_token.is_set():
-            raise KronosCancelledError("preload cancelled")
-        if not self.available:
-            raise KronosDependencyError(KRONOS_REQUIRED_PACKAGES)
-        target = model_size or settings.model_size
-        already = self.loaded_model == target
-        self.loaded_model = target
-        return KronosPreloadResult(
-            ok=True,
-            model_size=target,
-            resolved_device="cpu",
-            weight_source="huggingface:https://huggingface.co",
-            already_loaded=already,
-            load_time_ms=0 if already else 5,
-            message="ready",
-        )
-
-    def unload(self) -> KronosUnloadResult:
-        prev = self.loaded_model
-        self.loaded_model = None
-        return KronosUnloadResult(
-            ok=True,
-            unloaded=prev is not None,
-            previous_model_size=prev,
-            previous_device="cpu" if prev else None,
-            message="unloaded",
-        )
-
-    def predict_trajectories(
-        self,
-        request: KronosBackendPredictRequest,
-        *,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosBackendPredictResponse:
-        if cancel_token is not None and cancel_token.is_set():
-            raise KronosCancelledError("predict cancelled")
-        if not self.available:
-            raise KronosDependencyError(KRONOS_REQUIRED_PACKAGES)
-        self.predict_calls.append(request)
-        if self.predict_hook is not None:
-            trajectories = self.predict_hook(request, cancel_token)
-        else:
-            last_close = float(request.ohlcv_history[-1, 3])
-            trajectories = np.zeros(
-                (request.sample_count, request.pred_len, 6), dtype=np.float64
-            )
-            for s in range(request.sample_count):
-                step_drift = self.drift_sign * (0.005 + 0.0005 * s)
-                prev = last_close
-                for t in range(request.pred_len):
-                    o = prev
-                    c = max(0.01, o * (1.0 + step_drift))
-                    h = max(o, c) * 1.004
-                    lo = min(o, c) * 0.996
-                    trajectories[s, t] = [o, h, lo, c, 10_000.0, c * 10_000.0]
-                    prev = c
-        return KronosBackendPredictResponse(
-            trajectories=trajectories,
-            resolved_device="cpu",
-            weight_source="huggingface:https://huggingface.co",
-        )
 
 
 class _RecordingLLMClient:
@@ -417,27 +279,6 @@ def _valid_stage2_long_json(k1_low: float) -> str:
         },
         ensure_ascii=False,
     )
-
-
-def _parse_sse(body: str) -> list[tuple[int, str, dict[str, Any]]]:
-    frames: list[tuple[int, str, dict[str, Any]]] = []
-    for raw_block in body.split("\n\n"):
-        block = raw_block.strip()
-        if not block or block.startswith(":"):
-            continue
-        eid = 0
-        event_name = ""
-        data_lines: list[str] = []
-        for line in block.splitlines():
-            if line.startswith("id:"):
-                eid = int(line.split(":", 1)[1].strip())
-            elif line.startswith("event:"):
-                event_name = line.split(":", 1)[1].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line.split(":", 1)[1].strip())
-        if data_lines:
-            frames.append((eid, event_name, json.loads("\n".join(data_lines))))
-    return frames
 
 
 def _wait_analysis_terminal(client: TestClient, job_id: str, timeout_s: float = 5.0) -> dict[str, Any]:

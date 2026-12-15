@@ -28,6 +28,7 @@ import type {
 } from '../../api/kronos';
 import type { MarketKlineBar } from '../../api/types';
 import { usePreferences } from '../../stores/preferences';
+import { kronosForecastMatchesK1 } from '../kronos/kronosMatching';
 
 export interface PriceLineOverlay {
   id: string;
@@ -223,6 +224,8 @@ export function KlineChart({
       p10: [] as LineData<Time>[],
       byTime: new Map<number, HoveredKronosBar>(),
       firstBarTime: null as number | null,
+      firstStep: 1,
+      lastStep: 0,
       barCount: 0,
     };
     if (
@@ -235,6 +238,9 @@ export function KlineChart({
     }
 
     const lastHistBar = bars.length > 0 ? bars[bars.length - 1] ?? null : null;
+    if (!kronosForecastMatchesK1(kronosForecast, lastHistBar ? lastHistBar.time : null)) {
+      return empty;
+    }
     const lastHistTime = lastHistBar ? lastHistBar.time : Number.NEGATIVE_INFINITY;
     const rawQuantiles = Array.isArray(kronosForecast.quantiles) ? kronosForecast.quantiles : [];
 
@@ -300,12 +306,21 @@ export function KlineChart({
       p10.push({ time: q.time as UTCTimestamp, value: q.p10 });
     }
 
+    const firstStep =
+      candles.length > 0 ? byTime.get(Number(candles[0]!.time))?.step ?? 1 : 1;
+    const lastStep =
+      candles.length > 0
+        ? byTime.get(Number(candles[candles.length - 1]!.time))?.step ?? candles.length
+        : 0;
+
     return {
       candles,
       p90,
       p10,
       byTime,
       firstBarTime: candles.length > 0 ? Number(candles[0]!.time) : null,
+      firstStep,
+      lastStep,
       barCount: candles.length,
     };
   }, [bars, kronosForecast, showKronosOverlay]);
@@ -944,8 +959,8 @@ export function KlineChart({
             <span className="inline-flex items-center gap-1.5 font-medium text-violet-600 dark:text-violet-300">
               <span className="inline-block h-2.5 w-2.5 rounded-xs border border-violet-500/80 bg-violet-500/30" />
               <span>
-                右侧半透明 K 线：Kronos-{kronosForecast.model_size} 预测 (T+1~T+
-                {preparedKronos.barCount})
+                右侧半透明 K 线：Kronos-{kronosForecast.model_size} 预测 (T+
+                {preparedKronos.firstStep}~T+{preparedKronos.lastStep})
               </span>
             </span>
             <span className="inline-flex items-center gap-1 text-violet-600 dark:text-violet-300">

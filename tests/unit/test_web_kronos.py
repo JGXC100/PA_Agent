@@ -1,6 +1,8 @@
 """Integration tests for Web Settings Kronos config and /api/kronos lifecycle endpoints."""
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,113 +19,18 @@ from pa_agent.config.settings import (
 from pa_agent.kronos import (
     KRONOS_INSTALL_HINT,
     KRONOS_REQUIRED_PACKAGES,
-    KronosBackendPredictRequest,
-    KronosBackendPredictResponse,
-    KronosBackendStatus,
-    KronosDependencyError,
     KronosDeviceError,
     KronosModelLoadError,
     KronosPreloadResult,
     KronosService,
-    KronosUnloadResult,
+    PyTorchKronosBackend,
 )
 from pa_agent.util.threading import CancelToken
 from pa_agent.web.app import create_app
 from pa_agent.web.auth import resolve_auth_config
+from pa_agent.web.kronos_service import KronosWebService
 from pa_agent.web.routes.settings import SettingsService
-
-
-class _FakeWebKronosBackend:
-    """Controllable KronosInferenceBackend double for HTTP API tests."""
-
-    def __init__(
-        self,
-        *,
-        available: bool = True,
-        resolved_device: str = "mps",
-        preload_error: Exception | None = None,
-    ) -> None:
-        self.available = available
-        self.resolved_device = resolved_device
-        self.preload_error = preload_error
-        self.loaded_model: KronosModelSize | None = None
-        self.loaded_device: str | None = None
-        self.loaded_weight_source: str | None = None
-        self.last_preload_settings: KronosSettings | None = None
-
-    def probe_status(self, settings: KronosSettings) -> KronosBackendStatus:
-        return KronosBackendStatus(
-            available=self.available,
-            missing_packages=() if self.available else KRONOS_REQUIRED_PACKAGES,
-            resolved_device=self.resolved_device if self.available else "cpu",
-            cuda_available=False,
-            mps_available=(self.resolved_device == "mps" and self.available),
-            loaded=self.loaded_model is not None,
-            loaded_model_size=self.loaded_model,
-            loaded_device=self.loaded_device,
-            loaded_weight_source=self.loaded_weight_source,
-        )
-
-    def preload(
-        self,
-        settings: KronosSettings,
-        *,
-        model_size: KronosModelSize | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosPreloadResult:
-        self.last_preload_settings = settings.model_copy(deep=True)
-        if self.preload_error is not None:
-            raise self.preload_error
-        if not self.available:
-            raise KronosDependencyError(KRONOS_REQUIRED_PACKAGES)
-        target = model_size or settings.model_size
-        weight_source = (
-            f"local:{settings.local_model_dir}"
-            if settings.local_model_dir
-            else f"mirror:{settings.hf_endpoint}"
-            if settings.hf_endpoint
-            else "huggingface:https://huggingface.co"
-        )
-        already = (
-            self.loaded_model == target
-            and self.loaded_device == self.resolved_device
-            and self.loaded_weight_source == weight_source
-        )
-        self.loaded_model = target
-        self.loaded_device = self.resolved_device
-        self.loaded_weight_source = weight_source
-        return KronosPreloadResult(
-            ok=True,
-            model_size=target,
-            resolved_device=self.resolved_device,
-            weight_source=weight_source,
-            already_loaded=already,
-            load_time_ms=0 if already else 42,
-            message=f"Kronos-{target} ready on {self.resolved_device}",
-        )
-
-    def unload(self) -> KronosUnloadResult:
-        prev_model = self.loaded_model
-        prev_device = self.loaded_device
-        was_loaded = prev_model is not None
-        self.loaded_model = None
-        self.loaded_device = None
-        self.loaded_weight_source = None
-        return KronosUnloadResult(
-            ok=True,
-            unloaded=was_loaded,
-            previous_model_size=prev_model,
-            previous_device=prev_device,
-            message="unloaded" if was_loaded else "idle",
-        )
-
-    def predict_trajectories(
-        self,
-        request: KronosBackendPredictRequest,
-        *,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosBackendPredictResponse:
-        raise AssertionError("predict_trajectories not expected in lifecycle tests")
+from tests.unit._kronos_test_helpers import FakeKronosBackend as _FakeWebKronosBackend
 
 
 def _make_app(
@@ -368,3 +275,146 @@ def test_kronos_routes_enforce_adaptive_auth_middleware(tmp_path: Path) -> None:
         assert client.get("/api/kronos/status").status_code == 200
         assert client.post("/api/kronos/preload").status_code == 200
         assert client.post("/api/kronos/unload").status_code == 200
+
+
+def test_kronos_status_endpoint_responds_immediately_while_preload_downloads(
+    tmp_path: Path,
+) -> None:
+    download_started = threading.Event()
+    download_release = threading.Event()
+
+    class _SlowDownloadRuntime:
+        def missing_packages(self) -> tuple[str, ...]:
+            return ()
+
+        def probe_devices(self) -> tuple[bool, bool]:
+            return False, False
+
+        def snapshot_download(self, repo_id: str, *, endpoint: str | None) -> str:
+            _ = (repo_id, endpoint)
+            download_started.set()
+            download_release.wait(timeout=5.0)
+            return "/fake-cache/model"
+
+        def load_from_local_dir(
+            self, *, tokenizer_dir: str, model_dir: str, device: str
+        ) -> tuple[Any, Any]:
+            return (tokenizer_dir, device), (model_dir, device)
+
+        def release_device_cache(self, device: str) -> None:
+            _ = device
+
+        def run_autoregressive_trajectories(self, **_kwargs: Any) -> Any:
+            raise AssertionError("not expected")
+
+    core_service = KronosService(backend=PyTorchKronosBackend(runtime=_SlowDownloadRuntime()))
+    app, _ = _make_app(tmp_path, kronos_service=core_service)
+
+    preload_errors: list[BaseException] = []
+
+    def _run_preload() -> None:
+        try:
+            core_service.preload(KronosSettings())
+        except BaseException as exc:  # pragma: no cover
+            preload_errors.append(exc)
+
+    with TestClient(app) as client:
+        bg = threading.Thread(target=_run_preload, daemon=True)
+        bg.start()
+        try:
+            assert download_started.wait(timeout=2.0)
+            box: dict[str, Any] = {}
+
+            def _hit_status() -> None:
+                box["resp"] = client.get("/api/kronos/status")
+
+            probe = threading.Thread(target=_hit_status, daemon=True)
+            probe.start()
+            probe.join(timeout=0.5)
+            assert not probe.is_alive(), "GET /api/kronos/status blocked while preload download ran"
+            assert box["resp"].status_code == 200
+            assert box["resp"].json()["available"] is True
+        finally:
+            download_release.set()
+            bg.join(timeout=2.0)
+    assert not preload_errors
+
+
+def test_kronos_preload_enforces_timeout_returns_504_and_signals_cancel(
+    tmp_path: Path,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    seen_tokens: list[CancelToken | None] = []
+
+    class _HangingPreloadBackend(_FakeWebKronosBackend):
+        def preload(
+            self,
+            settings: KronosSettings,
+            *,
+            model_size: KronosModelSize | None = None,
+            cancel_token: CancelToken | None = None,
+        ) -> KronosPreloadResult:
+            seen_tokens.append(cancel_token)
+            started.set()
+            release.wait(timeout=5.0)
+            return super().preload(settings, model_size=model_size, cancel_token=cancel_token)
+
+    backend = _HangingPreloadBackend(available=True, resolved_device="cpu")
+    app, _ = _make_app(tmp_path / "req_timeout", kronos_service=KronosService(backend=backend))
+
+    with TestClient(app) as client:
+        # 1. Invalid timeout_s rejected cleanly with 422
+        bad = client.post("/api/kronos/preload", json={"timeout_s": 0})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["code"] == "validation_error"
+
+        # 2. Request-level timeout_s bounds slow preload with 504 kronos_preload_timeout
+        t0 = time.monotonic()
+        try:
+            resp = client.post("/api/kronos/preload", json={"timeout_s": 0.05})
+            elapsed = time.monotonic() - t0
+            assert resp.status_code == 504
+            err = resp.json()["error"]
+            assert err["code"] == "kronos_preload_timeout"
+            assert err["detail"]["timeout_s"] == 0.05
+            assert elapsed < 1.5
+            assert started.is_set()
+            assert seen_tokens and seen_tokens[-1] is not None
+            assert seen_tokens[-1].is_set()
+        finally:
+            release.set()
+
+    # 3. Service-level default preload_timeout_s bounds preload even without request override
+    started2 = threading.Event()
+    release2 = threading.Event()
+
+    class _HangingPreloadBackend2(_FakeWebKronosBackend):
+        def preload(
+            self,
+            settings: KronosSettings,
+            *,
+            model_size: KronosModelSize | None = None,
+            cancel_token: CancelToken | None = None,
+        ) -> KronosPreloadResult:
+            started2.set()
+            release2.wait(timeout=5.0)
+            return super().preload(settings, model_size=model_size, cancel_token=cancel_token)
+
+    settings_path2 = tmp_path / "svc_timeout" / "settings.json"
+    settings_path2.parent.mkdir(parents=True, exist_ok=True)
+    save_settings(Settings(), settings_path2)
+    web_svc = KronosWebService(
+        kronos_service=KronosService(backend=_HangingPreloadBackend2()),
+        settings_service=SettingsService(settings_path=settings_path2),
+        preload_timeout_s=0.05,
+    )
+    app2, _ = _make_app(tmp_path / "svc_timeout", kronos_service=web_svc)
+    with TestClient(app2) as client2:
+        try:
+            resp2 = client2.post("/api/kronos/preload")
+            assert resp2.status_code == 504
+            assert resp2.json()["error"]["code"] == "kronos_preload_timeout"
+            assert started2.is_set()
+        finally:
+            release2.set()

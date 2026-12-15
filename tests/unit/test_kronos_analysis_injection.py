@@ -42,49 +42,13 @@ from tests.fixtures.gate_trace import (
     make_bar_by_bar_summary,
     make_mandatory_gate_trace_proceed,
 )
+from tests.unit._kronos_test_helpers import create_minimal_prompt_dir
 
 _CN_TZ = ZoneInfo("Asia/Shanghai")
 
-_PROMPT_FILES = (
-    "提示词大纲_人设与思维方式.txt",
-    "市场诊断框架.txt",
-    "二元决策.txt",
-    "二元决策_闸门.txt",
-    "文件16-K线信号识别.txt",
-    "逐棒分析检查单.txt",
-    "文件17-止损和止盈与仓位管理.txt",
-    "文件18-突破失败与突破测试.txt",
-    "文件19-H1H2-L1L2计数.txt",
-    "文件20-AlwaysIn与20GB.txt",
-    "文件21-铁丝网与无交易环境.txt",
-    "文件22-信号失败后的磁力位.txt",
-    "上涨通道分析识别.txt",
-    "上涨通道交易策略.txt",
-    "下跌通道分析识别.txt",
-    "下跌通道交易策略.txt",
-    "极速上涨分析识别.txt",
-    "极速上涨交易策略.txt",
-    "极速下跌分析识别.txt",
-    "极速下跌交易策略.txt",
-    "震荡区间分析识别.txt",
-    "震荡区间交易策略.txt",
-    "文件13-窄通道与宽通道策略.txt",
-    "文件14-楔形形态分析交易.txt",
-    "文件15-二次入场机会.txt",
-    "文件23-MeasuredMove与结构目标.txt",
-    "文件24-最终旗形与趋势末端.txt",
-    "文件25-主要趋势反转MTR.txt",
-    "文件27-三角形与收敛形态.txt",
-    "文件28-双重顶底与微型结构.txt",
-)
-
 
 def _make_prompt_assembler(tmp_path: Path) -> PromptAssembler:
-    prompt_dir = tmp_path / "prompts"
-    prompt_dir.mkdir(parents=True, exist_ok=True)
-    for fname in _PROMPT_FILES:
-        (prompt_dir / fname).write_text(f"[PROMPT:{fname}]", encoding="utf-8")
-    return PromptAssembler(prompt_dir=prompt_dir)
+    return PromptAssembler(prompt_dir=create_minimal_prompt_dir(tmp_path))
 
 
 def _make_bull_frame(

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import math
-import os
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -36,36 +36,66 @@ from pa_agent.kronos._types import (
     KronosStatusSnapshot,
     KronosUnloadResult,
     KronosValidationError,
+    resolve_weight_source,
 )
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
 
-ExactCacheKey = tuple[
-    str,              # source
-    str,              # symbol
-    str,              # exchange
-    str,              # timeframe
-    int,              # k1_ts_open_ms
-    KronosModelSize,  # model_size
-    int,              # pred_len
-    int,              # sample_count
-    int,              # lookback_used
-    float,            # temperature
-    float,            # top_p
-]
 
+@dataclass(frozen=True)
+class ExactCacheKey:
+    """Canonical hashable LRU cache key for a completed Kronos forecast."""
 
-def _effective_weight_source(settings: KronosSettings) -> str:
-    local_dir = (settings.local_model_dir or "").strip()
-    if local_dir:
-        return f"local:{local_dir}"
-    endpoint = (settings.hf_endpoint or "").strip().rstrip("/")
-    if endpoint:
-        return f"mirror:{endpoint}"
-    env_endpoint = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-    if env_endpoint:
-        return f"env:{env_endpoint}"
-    return "huggingface:https://huggingface.co"
+    source: str
+    symbol: str
+    exchange: str
+    timeframe: str
+    k1_ts_open_ms: int
+    model_size: KronosModelSize
+    pred_len: int
+    sample_count: int
+    lookback_used: int
+    temperature: float
+    top_p: float
+
+    def matches_analysis_reuse(
+        self,
+        *,
+        source: str,
+        symbol: str,
+        exchange: str,
+        timeframe: str,
+        k1_ts_open_ms: int,
+        model_size: KronosModelSize,
+        pred_len: int,
+    ) -> bool:
+        """Return True when this cache entry matches AI-analysis preflight reuse identity."""
+        return (
+            self.source == source
+            and self.symbol == symbol
+            and self.exchange == exchange
+            and self.timeframe == timeframe
+            and self.k1_ts_open_ms == k1_ts_open_ms
+            and self.model_size == model_size
+            and self.pred_len == pred_len
+        )
+
+    def matches_degraded_lookback(self, target: ExactCacheKey) -> bool:
+        """Return True when all exact parameters except ``lookback_used`` match *target*."""
+        return (
+            self.matches_analysis_reuse(
+                source=target.source,
+                symbol=target.symbol,
+                exchange=target.exchange,
+                timeframe=target.timeframe,
+                k1_ts_open_ms=target.k1_ts_open_ms,
+                model_size=target.model_size,
+                pred_len=target.pred_len,
+            )
+            and self.sample_count == target.sample_count
+            and self.temperature == target.temperature
+            and self.top_p == target.top_p
+        )
 
 
 def _extract_closed_bars_desc(bars: Sequence[KlineBar]) -> list[KlineBar]:
@@ -181,7 +211,9 @@ class KronosService:
             inject_into_analysis=settings.inject_into_analysis,
             hf_endpoint=settings.hf_endpoint,
             local_model_dir=settings.local_model_dir,
-            effective_weight_source=_effective_weight_source(settings),
+            effective_weight_source=resolve_weight_source(
+                settings.hf_endpoint, settings.local_model_dir
+            ).source_id,
         )
 
     def preload(
@@ -229,18 +261,18 @@ class KronosService:
         target_lookback = int(lookback)
         target_temp = round(float(temperature), 6)
         target_top_p = round(float(top_p), 6)
-        key: ExactCacheKey = (
-            s_norm,
-            sym_norm,
-            ex_norm,
-            tf_norm,
-            int(k1_ts_open_ms),
-            model_size,
-            int(pred_len),
-            int(sample_count),
-            target_lookback,
-            target_temp,
-            target_top_p,
+        key = ExactCacheKey(
+            source=s_norm,
+            symbol=sym_norm,
+            exchange=ex_norm,
+            timeframe=tf_norm,
+            k1_ts_open_ms=int(k1_ts_open_ms),
+            model_size=model_size,
+            pred_len=int(pred_len),
+            sample_count=int(sample_count),
+            lookback_used=target_lookback,
+            temperature=target_temp,
+            top_p=target_top_p,
         )
         with self._cache_lock:
             hit = self._cache.get(key)
@@ -249,18 +281,7 @@ class KronosService:
                 return hit
             # Also match degraded short-history entries whose requested lookback equals target_lookback
             for existing_key in reversed(list(self._cache.keys())):
-                if (
-                    existing_key[0] == key[0]
-                    and existing_key[1] == key[1]
-                    and existing_key[2] == key[2]
-                    and existing_key[3] == key[3]
-                    and existing_key[4] == key[4]
-                    and existing_key[5] == key[5]
-                    and existing_key[6] == key[6]
-                    and existing_key[7] == key[7]
-                    and existing_key[9] == key[9]
-                    and existing_key[10] == key[10]
-                ):
+                if existing_key.matches_degraded_lookback(key):
                     entry = self._cache[existing_key]
                     if entry.lookback_requested == target_lookback:
                         self._cache.move_to_end(existing_key)
@@ -290,14 +311,14 @@ class KronosService:
 
         with self._cache_lock:
             for key in reversed(list(self._cache.keys())):
-                if (
-                    key[0] == s_norm
-                    and key[1] == sym_norm
-                    and key[2] == ex_norm
-                    and key[3] == tf_norm
-                    and key[4] == target_ts
-                    and key[5] == model_size
-                    and key[6] == target_pred_len
+                if key.matches_analysis_reuse(
+                    source=s_norm,
+                    symbol=sym_norm,
+                    exchange=ex_norm,
+                    timeframe=tf_norm,
+                    k1_ts_open_ms=target_ts,
+                    model_size=model_size,
+                    pred_len=target_pred_len,
                 ):
                     self._cache.move_to_end(key)
                     return self._cache[key]
@@ -378,18 +399,18 @@ class KronosService:
             exchange=exchange,
             timeframe=timeframe,
         )
-        cache_key: ExactCacheKey = (
-            s_norm,
-            sym_norm,
-            ex_norm,
-            tf_norm,
-            k1_ts_open_ms,
-            resolved_model_size,
-            resolved_pred_len,
-            resolved_samples,
-            lookback_used,
-            round(resolved_temp, 6),
-            round(resolved_top_p, 6),
+        cache_key = ExactCacheKey(
+            source=s_norm,
+            symbol=sym_norm,
+            exchange=ex_norm,
+            timeframe=tf_norm,
+            k1_ts_open_ms=k1_ts_open_ms,
+            model_size=resolved_model_size,
+            pred_len=resolved_pred_len,
+            sample_count=resolved_samples,
+            lookback_used=lookback_used,
+            temperature=round(resolved_temp, 6),
+            top_p=round(resolved_top_p, 6),
         )
 
         if not force_refresh:
@@ -419,6 +440,7 @@ class KronosService:
             symbol=symbol,
             exchange=exchange,
             timeframe=timeframe,
+            history_timestamps_ms=hist_timestamps_ms,
         )
         x_stamps = build_time_stamps(hist_timestamps_ms, calendar_kind=calendar_kind)
         y_stamps = build_time_stamps(future_timestamps_ms, calendar_kind=calendar_kind)
