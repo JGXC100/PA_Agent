@@ -43,7 +43,7 @@
 
 ## 详细说明
 
-完整操作界面与配置字段说明见 [`PA_Agent使用文档.md`](PA_Agent使用文档.md)，示例配置文件见 [`config/settings.example.json`](config/settings.example.json)。
+完整操作界面与配置字段说明见 [`PA_Agent使用文档.md`](PA_Agent使用文档.md)，Web 平台 **Kronos K 线基础模型预测**使用指南见 [`docs/Kronos预测使用说明.md`](docs/Kronos预测使用说明.md)，示例配置文件见 [`config/settings.example.json`](config/settings.example.json)。
 
 ---
 
