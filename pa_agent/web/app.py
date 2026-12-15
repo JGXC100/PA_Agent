@@ -17,6 +17,7 @@ from pa_agent import __version__
 from pa_agent.config.paths import RECORDS_PENDING_DIR, SETTINGS_JSON_PATH, WEB_DIST_DIR
 from pa_agent.config.settings import collect_settings_secrets, load_settings
 from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
+from pa_agent.kronos import KronosService
 from pa_agent.util.logging import configure_logging, update_api_key, update_masked_secrets
 from pa_agent.web.auth import (
     AdaptiveAuthMiddleware,
@@ -30,6 +31,7 @@ from pa_agent.web.errors import (
     register_exception_handlers,
 )
 from pa_agent.web.jobs import JobManager
+from pa_agent.web.kronos_service import KronosWebService
 from pa_agent.web.market import MarketService
 from pa_agent.web.routes import register_routes
 from pa_agent.web.routes.settings import SettingsService
@@ -158,6 +160,7 @@ def create_app(
     market_service: MarketService | None = None,
     settings_service: SettingsService | None = None,
     settings_path: Path | None = None,
+    kronos_service: KronosWebService | KronosService | None = None,
     web_store: WebStore | None = None,
     records_dir: Path | None = None,
     static_dir: Path | None = WEB_DIST_DIR,
@@ -215,6 +218,17 @@ def create_app(
     app.state.job_manager = resolved_job_manager
     app.state.market_service = resolved_market_service
     app.state.settings_service = resolved_settings_service
+    if isinstance(kronos_service, KronosWebService):
+        app.state.kronos_service = kronos_service
+    else:
+        app.state.kronos_service = KronosWebService(
+            kronos_service=kronos_service,
+            settings_service_getter=lambda: getattr(
+                app.state, "settings_service", resolved_settings_service
+            ),
+            market_service=resolved_market_service,
+            job_manager=resolved_job_manager,
+        )
     if web_store is not None:
         app.state.web_store = web_store
     if records_dir is not None:

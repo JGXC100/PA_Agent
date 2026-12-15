@@ -27,6 +27,8 @@ from pa_agent.config.settings import (
     AIProviderSettings,
     DataSourceKind,
     DecisionStance,
+    KronosDevice,
+    KronosModelSize,
     NormalizationMode,
     ReasoningEffort,
     Settings,
@@ -34,6 +36,8 @@ from pa_agent.config.settings import (
     load_settings,
     save_settings,
     validate_feishu_webhook_url,
+    validate_kronos_hf_endpoint,
+    validate_kronos_local_model_dir,
     validate_provider_fields,
 )
 from pa_agent.data.kline_adjust import apply_kline_adjust_from_settings
@@ -160,6 +164,19 @@ class TushareSettingsOut(BaseModel):
     token_masked: str
 
 
+class KronosSettingsOut(BaseModel):
+    model_size: KronosModelSize
+    device: KronosDevice
+    lookback: int
+    pred_len: int
+    sample_count: int
+    temperature: float
+    top_p: float
+    inject_into_analysis: bool
+    hf_endpoint: str
+    local_model_dir: str
+
+
 class SettingsResponse(BaseModel):
     provider: ProviderSettingsOut
     provider_profile: ProviderProfileOut
@@ -170,6 +187,7 @@ class SettingsResponse(BaseModel):
     feishu: FeishuSettingsOut
     pushplus: PushPlusSettingsOut
     tushare: TushareSettingsOut
+    kronos: KronosSettingsOut
 
 
 class ProviderSettingsPatch(BaseModel):
@@ -253,6 +271,21 @@ class TushareSettingsPatch(BaseModel):
     clear_token: bool = False
 
 
+class KronosSettingsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_size: KronosModelSize | None = None
+    device: KronosDevice | None = None
+    lookback: int | None = Field(default=None, ge=10, le=2048)
+    pred_len: int | None = Field(default=None, ge=1, le=120)
+    sample_count: int | None = Field(default=None, ge=1, le=30)
+    temperature: float | None = Field(default=None, gt=0.0, le=5.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    inject_into_analysis: bool | None = None
+    hf_endpoint: str | None = None
+    local_model_dir: str | None = None
+
+
 class SettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -263,6 +296,7 @@ class SettingsUpdateRequest(BaseModel):
     feishu: FeishuSettingsPatch | None = None
     pushplus: PushPlusSettingsPatch | None = None
     tushare: TushareSettingsPatch | None = None
+    kronos: KronosSettingsPatch | None = None
 
 
 class TestAIRequest(BaseModel):
@@ -429,6 +463,18 @@ def _serialize_settings(settings: Settings) -> SettingsResponse:
         tushare=TushareSettingsOut(
             has_token=bool(tushare_token),
             token_masked=mask_credential_display(tushare_token),
+        ),
+        kronos=KronosSettingsOut(
+            model_size=settings.kronos.model_size,
+            device=settings.kronos.device,
+            lookback=settings.kronos.lookback,
+            pred_len=settings.kronos.pred_len,
+            sample_count=settings.kronos.sample_count,
+            temperature=settings.kronos.temperature,
+            top_p=settings.kronos.top_p,
+            inject_into_analysis=settings.kronos.inject_into_analysis,
+            hf_endpoint=settings.kronos.hf_endpoint,
+            local_model_dir=settings.kronos.local_model_dir,
         ),
     )
 
@@ -685,6 +731,35 @@ class SettingsService:
                     ts.token,
                     clear=ts.clear_token,
                 )
+
+            if patch.kronos is not None:
+                kr = patch.kronos
+                if kr.hf_endpoint is not None:
+                    ep_err = validate_kronos_hf_endpoint(kr.hf_endpoint)
+                    if ep_err:
+                        raise WebAPIError(422, "invalid_kronos_config", ep_err)
+                    updated.kronos.hf_endpoint = kr.hf_endpoint.strip()
+                if kr.local_model_dir is not None:
+                    dir_err = validate_kronos_local_model_dir(kr.local_model_dir)
+                    if dir_err:
+                        raise WebAPIError(422, "invalid_kronos_config", dir_err)
+                    updated.kronos.local_model_dir = kr.local_model_dir.strip()
+                if kr.model_size is not None:
+                    updated.kronos.model_size = kr.model_size
+                if kr.device is not None:
+                    updated.kronos.device = kr.device
+                if kr.lookback is not None:
+                    updated.kronos.lookback = kr.lookback
+                if kr.pred_len is not None:
+                    updated.kronos.pred_len = kr.pred_len
+                if kr.sample_count is not None:
+                    updated.kronos.sample_count = kr.sample_count
+                if kr.temperature is not None:
+                    updated.kronos.temperature = kr.temperature
+                if kr.top_p is not None:
+                    updated.kronos.top_p = kr.top_p
+                if kr.inject_into_analysis is not None:
+                    updated.kronos.inject_into_analysis = kr.inject_into_analysis
 
             save_settings(updated, self._settings_path)
             _hot_apply_settings(updated, extra_secrets=self._extra_secrets())
