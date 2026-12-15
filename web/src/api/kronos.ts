@@ -1,10 +1,19 @@
-import { apiRequest } from './client';
+import { apiRequest, subscribeSSE, type SubscribeSSEOptions } from './client';
 import type { KronosDevice, KronosModelSize } from './settings';
+import type { JobStatus, WebSourceKind } from './types';
 
 export type { KronosDevice, KronosModelSize };
 
 export type KronosBias = 'bullish' | 'bearish' | 'neutral';
 export type KronosAlignmentStatus = 'aligned' | 'divergent' | 'neutral';
+export type KronosForecastStage =
+  | 'queued'
+  | 'fetching_bars'
+  | 'loading_model'
+  | 'predicting'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
 
 export const KRONOS_HF_MIRROR_URL = 'https://hf-mirror.com';
 export const KRONOS_INSTALL_COMMAND = 'pip install -e ".[kronos]"';
@@ -125,6 +134,68 @@ export interface KronosUnloadResult {
   message: string;
 }
 
+export interface KronosForecastRequest {
+  source: WebSourceKind;
+  symbol: string;
+  exchange?: string;
+  timeframe: string;
+  pred_len?: number;
+  sample_count?: number;
+  lookback?: number;
+  model_size?: KronosModelSize;
+  temperature?: number;
+  top_p?: number;
+  force_refresh?: boolean;
+  k1_ts_open_ms?: number;
+}
+
+export interface KronosForecastCreatedResponse {
+  job_id: string;
+  status: JobStatus;
+  cached: boolean;
+  source: WebSourceKind;
+  symbol: string;
+  exchange: string;
+  timeframe: string;
+  model_size: KronosModelSize;
+  lookback: number;
+  pred_len: number;
+  sample_count: number;
+  temperature: number;
+  top_p: number;
+  result: KronosForecastResult | null;
+}
+
+export interface KronosForecastJobResponse {
+  job_id: string;
+  status: JobStatus;
+  current_stage: KronosForecastStage;
+  cached: boolean;
+  source: WebSourceKind;
+  symbol: string;
+  exchange: string;
+  timeframe: string;
+  model_size: KronosModelSize;
+  lookback: number;
+  lookback_used: number | null;
+  pred_len: number;
+  sample_count: number;
+  temperature: number;
+  top_p: number;
+  created_at_ms: number;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+  last_event_id: number;
+  result: KronosForecastResult | null;
+  error: Record<string, unknown> | null;
+}
+
+export interface KronosForecastCancelResponse {
+  job_id: string;
+  cancelled: boolean;
+  status: JobStatus;
+}
+
 export function getKronosStatus(signal?: AbortSignal): Promise<KronosStatusSnapshot> {
   return apiRequest<KronosStatusSnapshot>('/api/kronos/status', { method: 'GET', signal });
 }
@@ -142,4 +213,39 @@ export function unloadKronosModel(): Promise<KronosUnloadResult> {
   return apiRequest<KronosUnloadResult>('/api/kronos/unload', {
     method: 'POST',
   });
+}
+
+export function startKronosForecast(
+  payload: KronosForecastRequest,
+  signal?: AbortSignal,
+): Promise<KronosForecastCreatedResponse> {
+  return apiRequest<KronosForecastCreatedResponse>('/api/kronos/forecasts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
+export function getKronosForecastJob(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<KronosForecastJobResponse> {
+  return apiRequest<KronosForecastJobResponse>(
+    `/api/kronos/forecasts/${encodeURIComponent(jobId)}`,
+    { method: 'GET', signal },
+  );
+}
+
+export function cancelKronosForecast(jobId: string): Promise<KronosForecastCancelResponse> {
+  return apiRequest<KronosForecastCancelResponse>(
+    `/api/kronos/forecasts/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export function streamKronosForecast(
+  jobId: string,
+  options: SubscribeSSEOptions,
+): Promise<void> {
+  return subscribeSSE(`/api/kronos/forecasts/${encodeURIComponent(jobId)}/stream`, options);
 }

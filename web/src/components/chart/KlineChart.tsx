@@ -21,6 +21,11 @@ import {
 } from 'lightweight-charts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import type {
+  KronosForecastResult,
+  KronosPredictedBar,
+  KronosQuantilePoint,
+} from '../../api/kronos';
 import type { MarketKlineBar } from '../../api/types';
 import { usePreferences } from '../../stores/preferences';
 
@@ -77,6 +82,8 @@ export interface KlineChartProps {
   showVolume?: boolean;
   showLimitLabels?: boolean;
   showBarSeqMarkers?: boolean;
+  kronosForecast?: KronosForecastResult | null;
+  showKronosOverlay?: boolean;
   priceLines?: PriceLineOverlay[];
   zones?: ZoneOverlay[];
   markers?: ChartMarkerItem[];
@@ -84,6 +91,23 @@ export interface KlineChartProps {
   focusRange?: ChartFocusRange | null;
   height?: number;
   onCrosshairBarChange?: (bar: MarketKlineBar | null) => void;
+}
+
+interface HoveredKronosBar {
+  step: number;
+  bar: KronosPredictedBar;
+  quantile: KronosQuantilePoint | null;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const cleaned = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    const r = Number.parseInt(cleaned.slice(0, 2), 16);
+    const g = Number.parseInt(cleaned.slice(2, 4), 16);
+    const b = Number.parseInt(cleaned.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return hex;
 }
 
 function toLineStyle(style?: 'solid' | 'dashed' | 'dotted'): LineStyle {
@@ -130,6 +154,8 @@ export function KlineChart({
   showVolume = true,
   showLimitLabels = true,
   showBarSeqMarkers = false,
+  kronosForecast = null,
+  showKronosOverlay = true,
   priceLines = [],
   zones = [],
   markers = [],
@@ -145,14 +171,21 @@ export function KlineChart({
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const emaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const kronosCandleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const kronosP90SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const kronosP10SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const kronosMarkersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLineHandlesRef = useRef<IPriceLine[]>([]);
   const tradePathSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
   const lastFitKeyRef = useRef<string>('');
+  const lastKronosFitKeyRef = useRef<string>('');
   const barsByTimeRef = useRef<Map<number, MarketKlineBar>>(new Map());
+  const kronosByTimeRef = useRef<Map<number, HoveredKronosBar>>(new Map());
   const onCrosshairRef = useRef(onCrosshairBarChange);
   onCrosshairRef.current = onCrosshairBarChange;
 
   const [hoveredBar, setHoveredBar] = useState<MarketKlineBar | null>(null);
+  const [hoveredKronos, setHoveredKronos] = useState<HoveredKronosBar | null>(null);
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return false;
@@ -182,6 +215,101 @@ export function KlineChart({
   useEffect(() => {
     barsByTimeRef.current = barsByTime;
   }, [barsByTime]);
+
+  const preparedKronos = useMemo(() => {
+    const empty = {
+      candles: [] as CandlestickData<Time>[],
+      p90: [] as LineData<Time>[],
+      p10: [] as LineData<Time>[],
+      byTime: new Map<number, HoveredKronosBar>(),
+      firstBarTime: null as number | null,
+      barCount: 0,
+    };
+    if (!showKronosOverlay || !kronosForecast || kronosForecast.predicted_bars.length === 0) {
+      return empty;
+    }
+
+    const lastHistBar = bars.length > 0 ? bars[bars.length - 1] ?? null : null;
+    const lastHistTime = lastHistBar ? lastHistBar.time : Number.NEGATIVE_INFINITY;
+
+    const quantilesByTime = new Map<number, KronosQuantilePoint>();
+    for (const q of kronosForecast.quantiles) {
+      if (q.time > lastHistTime) {
+        quantilesByTime.set(q.time, q);
+      }
+    }
+
+    const sortedBars = [...kronosForecast.predicted_bars]
+      .filter(
+        (b) =>
+          b.time > lastHistTime &&
+          Number.isFinite(b.open) &&
+          Number.isFinite(b.high) &&
+          Number.isFinite(b.low) &&
+          Number.isFinite(b.close),
+      )
+      .sort((a, b) => a.time - b.time);
+
+    const candles: CandlestickData<Time>[] = [];
+    const byTime = new Map<number, HoveredKronosBar>();
+    let prevCandleTime = Number.NEGATIVE_INFINITY;
+    for (const bar of sortedBars) {
+      if (bar.time <= prevCandleTime) continue;
+      prevCandleTime = bar.time;
+      candles.push({
+        time: bar.time as UTCTimestamp,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      });
+      byTime.set(bar.time, {
+        step: bar.step,
+        bar,
+        quantile: quantilesByTime.get(bar.time) ?? null,
+      });
+    }
+
+    const sortedQuantiles = [...kronosForecast.quantiles]
+      .filter(
+        (q) =>
+          q.time > lastHistTime &&
+          Number.isFinite(q.p10) &&
+          Number.isFinite(q.p50) &&
+          Number.isFinite(q.p90),
+      )
+      .sort((a, b) => a.time - b.time);
+
+    const p90: LineData<Time>[] = [];
+    const p10: LineData<Time>[] = [];
+    if (lastHistBar && sortedQuantiles.length > 0 && Number.isFinite(lastHistBar.close)) {
+      p90.push({ time: lastHistBar.time as UTCTimestamp, value: lastHistBar.close });
+      p10.push({ time: lastHistBar.time as UTCTimestamp, value: lastHistBar.close });
+    }
+    let prevQTime = lastHistBar ? lastHistBar.time : Number.NEGATIVE_INFINITY;
+    for (const q of sortedQuantiles) {
+      if (q.time <= prevQTime) continue;
+      prevQTime = q.time;
+      p90.push({ time: q.time as UTCTimestamp, value: q.p90 });
+      p10.push({ time: q.time as UTCTimestamp, value: q.p10 });
+    }
+
+    return {
+      candles,
+      p90,
+      p10,
+      byTime,
+      firstBarTime: candles.length > 0 ? Number(candles[0]!.time) : null,
+      barCount: candles.length,
+    };
+  }, [bars, kronosForecast, showKronosOverlay]);
+
+  useEffect(() => {
+    kronosByTimeRef.current = preparedKronos.byTime;
+    if (preparedKronos.barCount === 0) {
+      setHoveredKronos(null);
+    }
+  }, [preparedKronos]);
 
   // Create chart instance once per mount
   useEffect(() => {
@@ -242,15 +370,58 @@ export function KlineChart({
 
     const markersPlugin = createSeriesMarkers(candleSeries, []);
 
+    const kronosCandleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: 'rgba(239, 68, 68, 0.38)',
+      downColor: 'rgba(34, 197, 94, 0.38)',
+      borderVisible: true,
+      borderUpColor: 'rgba(239, 68, 68, 0.78)',
+      borderDownColor: 'rgba(34, 197, 94, 0.78)',
+      wickUpColor: 'rgba(239, 68, 68, 0.70)',
+      wickDownColor: 'rgba(34, 197, 94, 0.70)',
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    const kronosP90Series = chart.addSeries(LineSeries, {
+      color: 'rgba(167, 139, 250, 0.88)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerRadius: 3,
+      title: 'P90',
+    });
+
+    const kronosP10Series = chart.addSeries(LineSeries, {
+      color: 'rgba(56, 189, 248, 0.85)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerRadius: 3,
+      title: 'P10',
+    });
+
+    const kronosMarkersPlugin = createSeriesMarkers(kronosCandleSeries, []);
+
     const handleCrosshair = (param: MouseEventParams<Time>) => {
       if (!param.time || typeof param.time !== 'number') {
         setHoveredBar(null);
+        setHoveredKronos(null);
         onCrosshairRef.current?.(null);
         return;
       }
       const match = barsByTimeRef.current.get(param.time) ?? null;
-      setHoveredBar(match);
-      onCrosshairRef.current?.(match);
+      if (match) {
+        setHoveredBar(match);
+        setHoveredKronos(null);
+        onCrosshairRef.current?.(match);
+        return;
+      }
+      const kronosMatch = kronosByTimeRef.current.get(param.time) ?? null;
+      setHoveredBar(null);
+      setHoveredKronos(kronosMatch);
+      onCrosshairRef.current?.(null);
     };
     chart.subscribeCrosshairMove(handleCrosshair);
 
@@ -259,6 +430,10 @@ export function KlineChart({
     volumeSeriesRef.current = volumeSeries;
     emaSeriesRef.current = emaSeries;
     markersPluginRef.current = markersPlugin;
+    kronosCandleSeriesRef.current = kronosCandleSeries;
+    kronosP90SeriesRef.current = kronosP90Series;
+    kronosP10SeriesRef.current = kronosP10Series;
+    kronosMarkersPluginRef.current = kronosMarkersPlugin;
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -279,6 +454,10 @@ export function KlineChart({
       volumeSeriesRef.current = null;
       emaSeriesRef.current = null;
       markersPluginRef.current = null;
+      kronosCandleSeriesRef.current = null;
+      kronosP90SeriesRef.current = null;
+      kronosP10SeriesRef.current = null;
+      kronosMarkersPluginRef.current = null;
       priceLineHandlesRef.current = [];
       tradePathSeriesRef.current = [];
     };
@@ -317,6 +496,36 @@ export function KlineChart({
       wickDownColor: palette.downColor,
       borderVisible: false,
     });
+
+    const kronosCandles = kronosCandleSeriesRef.current;
+    if (kronosCandles) {
+      const fillAlpha = isDark ? 0.36 : 0.32;
+      const borderAlpha = isDark ? 0.80 : 0.74;
+      const wickAlpha = isDark ? 0.72 : 0.66;
+      kronosCandles.applyOptions({
+        upColor: hexToRgba(palette.upColor, fillAlpha),
+        downColor: hexToRgba(palette.downColor, fillAlpha),
+        borderVisible: true,
+        borderUpColor: hexToRgba(palette.upColor, borderAlpha),
+        borderDownColor: hexToRgba(palette.downColor, borderAlpha),
+        wickUpColor: hexToRgba(palette.upColor, wickAlpha),
+        wickDownColor: hexToRgba(palette.downColor, wickAlpha),
+      });
+    }
+
+    const kronosP90 = kronosP90SeriesRef.current;
+    if (kronosP90) {
+      kronosP90.applyOptions({
+        color: isDark ? 'rgba(167, 139, 250, 0.90)' : 'rgba(124, 58, 237, 0.85)',
+      });
+    }
+
+    const kronosP10 = kronosP10SeriesRef.current;
+    if (kronosP10) {
+      kronosP10.applyOptions({
+        color: isDark ? 'rgba(56, 189, 248, 0.88)' : 'rgba(2, 132, 199, 0.82)',
+      });
+    }
   }, [theme, palette, timeframe, showVolume]);
 
   // Sync bar data, volume, EMA20
@@ -362,6 +571,45 @@ export function KlineChart({
       lastFitKeyRef.current = fitKey;
     }
   }, [bars, symbol, timeframe, showVolume, showEma20, palette]);
+
+  // Sync Kronos semi-transparent predicted candles + dashed P90/P10 confidence lines to the right of K1
+  useEffect(() => {
+    const kronosCandles = kronosCandleSeriesRef.current;
+    const kronosP90 = kronosP90SeriesRef.current;
+    const kronosP10 = kronosP10SeriesRef.current;
+    const kronosMarkers = kronosMarkersPluginRef.current;
+    const chart = chartRef.current;
+    if (!kronosCandles || !kronosP90 || !kronosP10 || !kronosMarkers || !chart) return;
+
+    kronosCandles.setData(preparedKronos.candles);
+    kronosP90.setData(preparedKronos.p90);
+    kronosP10.setData(preparedKronos.p10);
+
+    if (preparedKronos.firstBarTime !== null) {
+      kronosMarkers.setMarkers([
+        {
+          time: preparedKronos.firstBarTime as UTCTimestamp,
+          position: 'aboveBar',
+          shape: 'arrowDown',
+          color: theme === 'dark' ? '#a78bfa' : '#7c3aed',
+          text: 'Kronos 预测起点',
+        },
+      ]);
+      const kFitKey = `${symbol}|${timeframe}|${kronosForecast?.generated_at_ms ?? 0}|${preparedKronos.barCount}`;
+      if (lastKronosFitKeyRef.current !== kFitKey) {
+        chart.timeScale().fitContent();
+        lastKronosFitKeyRef.current = kFitKey;
+      }
+    } else {
+      kronosMarkers.setMarkers([]);
+      if (lastKronosFitKeyRef.current !== '') {
+        lastKronosFitKeyRef.current = '';
+        if (bars.length > 0) {
+          chart.timeScale().fitContent();
+        }
+      }
+    }
+  }, [preparedKronos, theme, symbol, timeframe, kronosForecast?.generated_at_ms, bars.length, effectiveHeight]);
 
   // Sync merged markers (A-share limit labels + near-term bar seq + external markers)
   useEffect(() => {
@@ -557,72 +805,123 @@ export function KlineChart({
       ? activeBar.pct_chg >= 0
       : activeBar.close >= activeBar.open
     : true;
+  const kronosIsPositive = hoveredKronos
+    ? hoveredKronos.bar.close >= hoveredKronos.bar.open
+    : true;
 
   return (
     <div className="relative w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)]">
-      {/* OHLCV crosshair HUD: dedicated top strip on <640px mobile (zero candle occlusion), floating on sm+ */}
-      {activeBar && (
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[11px] tabular-nums sm:pointer-events-none sm:absolute sm:top-2 sm:right-16 sm:left-3 sm:z-10 sm:gap-x-3 sm:rounded-lg sm:border-0 sm:bg-[var(--bg-panel)]/85 sm:py-1 sm:backdrop-blur-sm">
+      {/* OHLCV crosshair HUD: Kronos future bar readout when hovering predicted bars, else historical K-line HUD */}
+      {hoveredKronos ? (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-[11px] tabular-nums sm:pointer-events-none sm:absolute sm:top-2 sm:right-16 sm:left-3 sm:z-10 sm:gap-x-3 sm:rounded-lg sm:border sm:border-violet-500/35 sm:bg-[var(--bg-panel)]/92 sm:py-1 sm:backdrop-blur-sm">
           <span className="font-semibold text-[var(--text-primary)]">
             {symbol}
             {displayName ? ` ${displayName}` : ''}
           </span>
-          <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-            K{activeBar.seq}
+          <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300">
+            Kronos 预测 T+{hoveredKronos.step}
           </span>
           <span className="text-[var(--text-muted)]">
-            {formatBarTime(activeBar.time, timeframe)}
+            {formatBarTime(hoveredKronos.bar.time, timeframe)}
           </span>
           <span>
-            开 <strong className="font-medium">{formatPrice(activeBar.open)}</strong>
+            开 <strong className="font-medium">{formatPrice(hoveredKronos.bar.open)}</strong>
           </span>
           <span>
-            高 <strong className="font-medium">{formatPrice(activeBar.high)}</strong>
+            高 <strong className="font-medium">{formatPrice(hoveredKronos.bar.high)}</strong>
           </span>
           <span>
-            低 <strong className="font-medium">{formatPrice(activeBar.low)}</strong>
+            低 <strong className="font-medium">{formatPrice(hoveredKronos.bar.low)}</strong>
           </span>
           <span>
             收{' '}
             <strong
-              className={`font-semibold ${isPositive ? palette.upTextClass : palette.downTextClass}`}
+              className={`font-semibold ${kronosIsPositive ? palette.upTextClass : palette.downTextClass}`}
             >
-              {formatPrice(activeBar.close)}
+              {formatPrice(hoveredKronos.bar.close)}
             </strong>
           </span>
-          {activeBar.pct_chg !== null && (
-            <span
-              className={`font-semibold ${isPositive ? palette.upTextClass : palette.downTextClass}`}
-            >
-              {activeBar.pct_chg >= 0 ? '+' : ''}
-              {activeBar.pct_chg.toFixed(2)}%
-            </span>
+          {hoveredKronos.quantile && (
+            <>
+              <span className="text-sky-600 dark:text-sky-400">
+                P10 <strong>{formatPrice(hoveredKronos.quantile.p10)}</strong>
+              </span>
+              <span className="text-[var(--text-secondary)]">
+                P50 <strong>{formatPrice(hoveredKronos.quantile.p50)}</strong>
+              </span>
+              <span className="text-violet-600 dark:text-violet-300">
+                P90 <strong>{formatPrice(hoveredKronos.quantile.p90)}</strong>
+              </span>
+            </>
           )}
-          <span className="text-[var(--text-secondary)]">
-            量 {formatVolume(activeBar.volume)}
+          <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+            统计预测 · 非投资建议
           </span>
-          {showEma20 && activeBar.ema20 !== null && (
-            <span className="text-amber-600 dark:text-amber-400">
-              EMA20 {formatPrice(activeBar.ema20)}
-            </span>
-          )}
-          {activeBar.atr14 !== null && (
-            <span className="text-sky-600 dark:text-sky-400">
-              ATR14 {formatPrice(activeBar.atr14)}
-            </span>
-          )}
-          {activeBar.limit_label && (
-            <span
-              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                activeBar.limit_label.includes('涨停')
-                  ? palette.upBadgeClass
-                  : palette.downBadgeClass
-              }`}
-            >
-              {activeBar.limit_label}
-            </span>
-          )}
         </div>
+      ) : (
+        activeBar && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[11px] tabular-nums sm:pointer-events-none sm:absolute sm:top-2 sm:right-16 sm:left-3 sm:z-10 sm:gap-x-3 sm:rounded-lg sm:border-0 sm:bg-[var(--bg-panel)]/85 sm:py-1 sm:backdrop-blur-sm">
+            <span className="font-semibold text-[var(--text-primary)]">
+              {symbol}
+              {displayName ? ` ${displayName}` : ''}
+            </span>
+            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+              K{activeBar.seq}
+            </span>
+            <span className="text-[var(--text-muted)]">
+              {formatBarTime(activeBar.time, timeframe)}
+            </span>
+            <span>
+              开 <strong className="font-medium">{formatPrice(activeBar.open)}</strong>
+            </span>
+            <span>
+              高 <strong className="font-medium">{formatPrice(activeBar.high)}</strong>
+            </span>
+            <span>
+              低 <strong className="font-medium">{formatPrice(activeBar.low)}</strong>
+            </span>
+            <span>
+              收{' '}
+              <strong
+                className={`font-semibold ${isPositive ? palette.upTextClass : palette.downTextClass}`}
+              >
+                {formatPrice(activeBar.close)}
+              </strong>
+            </span>
+            {activeBar.pct_chg !== null && (
+              <span
+                className={`font-semibold ${isPositive ? palette.upTextClass : palette.downTextClass}`}
+              >
+                {activeBar.pct_chg >= 0 ? '+' : ''}
+                {activeBar.pct_chg.toFixed(2)}%
+              </span>
+            )}
+            <span className="text-[var(--text-secondary)]">
+              量 {formatVolume(activeBar.volume)}
+            </span>
+            {showEma20 && activeBar.ema20 !== null && (
+              <span className="text-amber-600 dark:text-amber-400">
+                EMA20 {formatPrice(activeBar.ema20)}
+              </span>
+            )}
+            {activeBar.atr14 !== null && (
+              <span className="text-sky-600 dark:text-sky-400">
+                ATR14 {formatPrice(activeBar.atr14)}
+              </span>
+            )}
+            {activeBar.limit_label && (
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  activeBar.limit_label.includes('涨停')
+                    ? palette.upBadgeClass
+                    : palette.downBadgeClass
+                }`}
+              >
+                {activeBar.limit_label}
+              </span>
+            )}
+          </div>
+        )
       )}
 
       <div
@@ -631,6 +930,29 @@ export function KlineChart({
         style={{ height: `${effectiveHeight}px` }}
         aria-label={`${symbol} ${timeframe} K-line chart`}
       />
+
+      {preparedKronos.barCount > 0 && kronosForecast && (
+        <div className="pointer-events-none flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 px-3 py-1 text-[10px] text-[var(--text-muted)]">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 font-medium text-violet-600 dark:text-violet-300">
+              <span className="inline-block h-2.5 w-2.5 rounded-xs border border-violet-500/80 bg-violet-500/30" />
+              <span>
+                右侧半透明 K 线：Kronos-{kronosForecast.model_size} 预测 (T+1~T+
+                {preparedKronos.barCount})
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-violet-600 dark:text-violet-300">
+              <span className="inline-block w-3 border-t border-dashed border-violet-500" />
+              <span>P90 上沿</span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
+              <span className="inline-block w-3 border-t border-dashed border-sky-500" />
+              <span>P10 下沿</span>
+            </span>
+          </div>
+          <span>{kronosForecast.disclaimer || 'Kronos 统计预测仅供参考, 不构成投资建议'}</span>
+        </div>
+      )}
     </div>
   );
 }

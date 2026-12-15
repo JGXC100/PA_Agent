@@ -226,6 +226,9 @@ class KronosService:
             exchange=exchange,
             timeframe=timeframe,
         )
+        target_lookback = int(lookback)
+        target_temp = round(float(temperature), 6)
+        target_top_p = round(float(top_p), 6)
         key: ExactCacheKey = (
             s_norm,
             sym_norm,
@@ -235,15 +238,34 @@ class KronosService:
             model_size,
             int(pred_len),
             int(sample_count),
-            int(lookback),
-            round(float(temperature), 6),
-            round(float(top_p), 6),
+            target_lookback,
+            target_temp,
+            target_top_p,
         )
         with self._cache_lock:
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
-            return hit
+                return hit
+            # Also match degraded short-history entries whose requested lookback equals target_lookback
+            for existing_key in reversed(list(self._cache.keys())):
+                if (
+                    existing_key[0] == key[0]
+                    and existing_key[1] == key[1]
+                    and existing_key[2] == key[2]
+                    and existing_key[3] == key[3]
+                    and existing_key[4] == key[4]
+                    and existing_key[5] == key[5]
+                    and existing_key[6] == key[6]
+                    and existing_key[7] == key[7]
+                    and existing_key[9] == key[9]
+                    and existing_key[10] == key[10]
+                ):
+                    entry = self._cache[existing_key]
+                    if entry.lookback_requested == target_lookback:
+                        self._cache.move_to_end(existing_key)
+                        return entry
+            return None
 
     def find_cached_forecast(
         self,

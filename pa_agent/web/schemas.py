@@ -6,7 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 AuthMode = Literal["local_open", "password", "lan_unauthenticated"]
-JobKind = Literal["analysis", "followup", "scanner", "backtest", "generic"]
+JobKind = Literal["analysis", "followup", "scanner", "backtest", "kronos", "generic"]
 JobStatus = Literal["queued", "running", "completed", "cancelled", "failed"]
 WebSourceKind = Literal[
     "ashare",

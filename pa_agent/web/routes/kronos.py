@@ -1,9 +1,10 @@
-"""Web REST endpoints for Kronos environment readiness and model lifecycle (``/api/kronos/*``)."""
+"""Web REST and SSE endpoints for Kronos readiness, lifecycle, and forecasting (``/api/kronos/*``)."""
 from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from pa_agent.config.settings import KronosDevice, KronosModelSize
@@ -13,7 +14,15 @@ from pa_agent.kronos import (
     KronosStatusSnapshot,
     KronosUnloadResult,
 )
-from pa_agent.web.kronos_service import KronosWebService
+from pa_agent.web.errors import collect_app_secrets
+from pa_agent.web.jobs import JobManager, parse_after_id
+from pa_agent.web.kronos_service import (
+    KronosForecastCancelResponse,
+    KronosForecastCreatedResponse,
+    KronosForecastJobResponse,
+    KronosForecastRequest,
+    KronosWebService,
+)
 from pa_agent.web.routes.settings import SettingsService
 
 router = APIRouter(prefix="/api/kronos", tags=["kronos"])
@@ -47,6 +56,7 @@ def _get_kronos_web_service(request: Request) -> KronosWebService:
         settings_service_getter=_resolve_settings_svc,
         market_service=getattr(request.app.state, "market_service", None),
         job_manager=getattr(request.app.state, "job_manager", None),
+        secrets_getter=lambda: collect_app_secrets(request.app),
     )
     request.app.state.kronos_service = created
     return created
@@ -78,3 +88,57 @@ async def kronos_preload_endpoint(
 async def kronos_unload_endpoint(request: Request) -> KronosUnloadResult:
     svc = _get_kronos_web_service(request)
     return await asyncio.to_thread(svc.unload)
+
+
+@router.post("/forecasts", response_model=KronosForecastCreatedResponse)
+async def kronos_create_forecast_endpoint(
+    request: Request,
+    payload: KronosForecastRequest,
+) -> KronosForecastCreatedResponse:
+    """Submit an async, cancelable Kronos forecast job (or return exact cache hit)."""
+    svc = _get_kronos_web_service(request)
+    return await asyncio.to_thread(svc.submit_forecast, payload)
+
+
+@router.get("/forecasts/{job_id}/stream")
+async def kronos_stream_forecast_endpoint(
+    request: Request,
+    job_id: str,
+    after_id: int | None = Query(default=None, ge=0),
+) -> StreamingResponse:
+    """Stream sticky lifecycle SSE events for a Kronos forecast job with reconnect replay."""
+    svc = _get_kronos_web_service(request)
+    svc.require_forecast_job(job_id)
+
+    cursor = parse_after_id(request.headers.get("last-event-id"), after_id)
+    job_manager: JobManager = request.app.state.job_manager
+
+    return StreamingResponse(
+        job_manager.iter_sse(job_id, after_id=cursor),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/forecasts/{job_id}", response_model=KronosForecastJobResponse)
+async def kronos_get_forecast_endpoint(
+    request: Request,
+    job_id: str,
+) -> KronosForecastJobResponse:
+    """Return status snapshot and completed Kronos forecast result (or sanitized error)."""
+    svc = _get_kronos_web_service(request)
+    return svc.get_forecast_job(job_id)
+
+
+@router.post("/forecasts/{job_id}/cancel", response_model=KronosForecastCancelResponse)
+async def kronos_cancel_forecast_endpoint(
+    request: Request,
+    job_id: str,
+) -> KronosForecastCancelResponse:
+    """Signal cooperative cancellation for a running or queued Kronos forecast job."""
+    svc = _get_kronos_web_service(request)
+    return svc.cancel_forecast_job(job_id)

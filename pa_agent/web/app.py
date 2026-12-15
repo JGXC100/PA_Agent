@@ -228,6 +228,7 @@ def create_app(
             ),
             market_service=resolved_market_service,
             job_manager=resolved_job_manager,
+            secrets_getter=lambda: collect_app_secrets(app),
         )
     if web_store is not None:
         app.state.web_store = web_store
