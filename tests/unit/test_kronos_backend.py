@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import numpy as np
 import pytest
@@ -14,10 +14,14 @@ from pa_agent.data.base import KlineBar
 from pa_agent.kronos import (
     KRONOS_INSTALL_HINT,
     KRONOS_REQUIRED_PACKAGES,
+    KronosCancelledError,
     KronosDependencyError,
     KronosDeviceError,
+    KronosError,
+    KronosErrorCode,
     KronosModelLoadError,
     KronosService,
+    KronosValidationError,
     PyTorchKronosBackend,
 )
 from pa_agent.util.threading import CancelToken
@@ -320,3 +324,54 @@ def test_embedded_kronos_model_retains_mit_attribution_and_eval_mode_guards() ->
         ".eval()",
     ):
         assert required_symbol in source, f"Missing upstream parity element in _model.py: {required_symbol}"
+
+
+def test_kronos_error_code_is_closed_literal_and_covers_all_error_subclasses() -> None:
+    expected_codes = {
+        "kronos_error",
+        "kronos_dependencies_missing",
+        "kronos_validation_error",
+        "kronos_device_unavailable",
+        "kronos_model_load_failed",
+        "kronos_cancelled",
+    }
+    literal_codes = set(get_args(KronosErrorCode))
+    assert literal_codes == expected_codes
+
+    instances: tuple[KronosError, ...] = (
+        KronosError("generic"),
+        KronosDependencyError(("torch",)),
+        KronosValidationError("bad input"),
+        KronosDeviceError("no gpu"),
+        KronosModelLoadError("load failed"),
+        KronosCancelledError("cancelled"),
+    )
+    assert {exc.code for exc in instances} == expected_codes
+
+
+def test_weight_source_canonicalization_matches_between_status_and_loaded_identity(
+    tmp_path: Path,
+) -> None:
+    local_root = tmp_path / "offline_kronos"
+    (local_root / "Kronos-small").mkdir(parents=True)
+    (local_root / "Kronos-small" / "config.json").write_text("{}", encoding="utf-8")
+    (local_root / "Kronos-Tokenizer-base").mkdir(parents=True)
+    (local_root / "Kronos-Tokenizer-base" / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "nested").mkdir()
+
+    # Relative parent segment should canonicalize identically in status and loaded backend identity
+    non_canonical_dir = str(tmp_path / "nested" / ".." / "offline_kronos")
+    cfg = KronosSettings(model_size="small", local_model_dir=non_canonical_dir)
+
+    rt = _FakeTorchRuntime()
+    svc = KronosService(backend=PyTorchKronosBackend(runtime=rt))
+
+    pre_status = svc.get_status(cfg)
+    preload_res = svc.preload(cfg)
+    post_status = svc.get_status(cfg)
+
+    expected_source = f"local:{local_root.resolve()}"
+    assert pre_status.effective_weight_source == expected_source
+    assert preload_res.weight_source == expected_source
+    assert post_status.effective_weight_source == expected_source
+    assert post_status.loaded_weight_source == expected_source

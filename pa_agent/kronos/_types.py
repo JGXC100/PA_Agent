@@ -1,7 +1,9 @@
 """Public types, model presets, errors, and backend protocol for Kronos forecasting."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Protocol
 
 import numpy as np
@@ -13,6 +15,14 @@ from pa_agent.util.threading import CancelToken
 KronosBias = Literal["bullish", "bearish", "neutral"]
 KronosAlignmentStatus = Literal["aligned", "divergent", "neutral"]
 MarketCalendar = Literal["ashare", "crypto", "external"]
+KronosErrorCode = Literal[
+    "kronos_error",
+    "kronos_dependencies_missing",
+    "kronos_validation_error",
+    "kronos_device_unavailable",
+    "kronos_model_load_failed",
+    "kronos_cancelled",
+]
 
 KRONOS_REQUIRED_PACKAGES: tuple[str, ...] = (
     "torch",
@@ -30,9 +40,9 @@ KRONOS_DISCLAIMER = "Kronos 统计预测仅供参考, 不构成投资建议"
 class KronosError(Exception):
     """Base error for Kronos forecasting and lifecycle operations."""
 
-    code: str = "kronos_error"
+    code: KronosErrorCode = "kronos_error"
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(self, message: str, *, code: KronosErrorCode | None = None) -> None:
         super().__init__(message)
         if code is not None:
             self.code = code
@@ -41,7 +51,7 @@ class KronosError(Exception):
 class KronosDependencyError(KronosError):
     """Raised when optional Kronos ML dependencies are missing."""
 
-    code = "kronos_dependencies_missing"
+    code: KronosErrorCode = "kronos_dependencies_missing"
 
     def __init__(
         self,
@@ -61,25 +71,52 @@ class KronosDependencyError(KronosError):
 class KronosValidationError(KronosError):
     """Raised on invalid Kronos input data, timeframe, or configuration."""
 
-    code = "kronos_validation_error"
+    code: KronosErrorCode = "kronos_validation_error"
 
 
 class KronosDeviceError(KronosError):
     """Raised when a manually requested compute device is unavailable."""
 
-    code = "kronos_device_unavailable"
+    code: KronosErrorCode = "kronos_device_unavailable"
 
 
 class KronosModelLoadError(KronosError):
     """Raised when tokenizer or model weights fail to download or load."""
 
-    code = "kronos_model_load_failed"
+    code: KronosErrorCode = "kronos_model_load_failed"
 
 
 class KronosCancelledError(KronosError):
     """Raised when cooperative cancellation stops Kronos preload or inference."""
 
-    code = "kronos_cancelled"
+    code: KronosErrorCode = "kronos_cancelled"
+
+
+@dataclass(frozen=True)
+class ResolvedWeightSource:
+    """Canonical resolved weight-loading source shared by service status and backend load cache."""
+
+    source_id: str
+    hf_endpoint: str | None = None
+    local_dir: Path | None = None
+
+
+def resolve_weight_source(hf_endpoint: str, local_model_dir: str) -> ResolvedWeightSource:
+    """Resolve canonical weight source precedence: local dir > hf_endpoint > HF_ENDPOINT > default Hub."""
+    local_raw = (local_model_dir or "").strip()
+    if local_raw:
+        resolved_dir = Path(local_raw).expanduser().resolve()
+        return ResolvedWeightSource(source_id=f"local:{resolved_dir}", local_dir=resolved_dir)
+
+    configured_ep = (hf_endpoint or "").strip().rstrip("/")
+    if configured_ep:
+        return ResolvedWeightSource(source_id=f"mirror:{configured_ep}", hf_endpoint=configured_ep)
+
+    env_ep = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if env_ep:
+        return ResolvedWeightSource(source_id=f"env:{env_ep}", hf_endpoint=env_ep)
+
+    return ResolvedWeightSource(source_id="huggingface:https://huggingface.co")
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,6 @@ from __future__ import annotations
 import gc
 import importlib.util
 import logging
-import os
 import threading
 import time
 from pathlib import Path
@@ -26,6 +25,7 @@ from pa_agent.kronos._types import (
     KronosModelLoadError,
     KronosPreloadResult,
     KronosUnloadResult,
+    resolve_weight_source,
 )
 from pa_agent.util.threading import CancelToken
 
@@ -206,24 +206,6 @@ def _resolve_local_repo_dir(base_dir: Path, repo_id: str) -> Path:
     )
 
 
-def _describe_weight_source(hf_endpoint: str, local_model_dir: str) -> tuple[str, str | None, Path | None]:
-    """Return ``(weight_source_id, resolved_hf_endpoint_or_none, resolved_local_dir_or_none)``."""
-    local_raw = (local_model_dir or "").strip()
-    if local_raw:
-        resolved_dir = Path(local_raw).expanduser().resolve()
-        return f"local:{resolved_dir}", None, resolved_dir
-
-    configured_ep = (hf_endpoint or "").strip().rstrip("/")
-    if configured_ep:
-        return f"mirror:{configured_ep}", configured_ep, None
-
-    env_ep = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-    if env_ep:
-        return f"env:{env_ep}", env_ep, None
-
-    return "huggingface:https://huggingface.co", None, None
-
-
 class PyTorchKronosBackend:
     """Default lazy PyTorch implementation of ``KronosInferenceBackend``."""
 
@@ -332,9 +314,10 @@ class PyTorchKronosBackend:
             cuda_available=cuda_ok,
             mps_available=mps_ok,
         )
-        weight_source, resolved_ep, resolved_local_dir = _describe_weight_source(
-            hf_endpoint, local_model_dir
-        )
+        resolved_weight = resolve_weight_source(hf_endpoint, local_model_dir)
+        weight_source = resolved_weight.source_id
+        resolved_ep = resolved_weight.hf_endpoint
+        resolved_local_dir = resolved_weight.local_dir
         target_key = (model_size, resolved_device, weight_source)
 
         if (
