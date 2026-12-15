@@ -344,3 +344,59 @@ def test_market_klines_uniform_error_envelopes_on_failures() -> None:
         )
         assert r_422.status_code == 422
         assert r_422.json()["error"]["code"] == "insufficient_bars"
+
+
+def test_market_fetch_closed_frame_supports_large_lookback_preserves_amount_and_degrades() -> None:
+    # 1. Large lookback (> 500 chart cap, e.g., Kronos-mini up to 2048) with forming head bar
+    #    Use "1h" so forming-bar exclusion is deterministic 24/7 regardless of CN daily market hours
+    bars_raw = _make_daily_bars_newest_first(760, include_forming_head=True)
+    fake_source = _FakeDataSource(bars=bars_raw, timeframes=["1d", "1h"])
+    svc = MarketService(source_factory=lambda _kind: fake_source)
+
+    snap = svc.fetch_closed_frame(
+        source="ashare",
+        symbol="600519",
+        timeframe="1h",
+        bars=750,
+        max_bars=2048,
+    )
+    assert snap.source == "ashare"
+    assert snap.symbol == "600519"
+    assert snap.timeframe == "1h"
+    assert snap.requested_bars == 750
+    assert len(snap.frame.bars) == 750
+    # Forming bar at index 0 excluded -> K1 equals bars_raw[1]
+    assert snap.frame.bars[0].seq == 1
+    assert snap.frame.bars[0].closed is True
+    assert snap.frame.bars[0].ts_open == bars_raw[1].ts_open
+    # Turnover amount preserved verbatim from raw source bars
+    assert snap.frame.bars[0].amount == bars_raw[1].amount
+    assert snap.frame.bars[0].amount > 0.0
+
+    # 2. Short-history graceful degradation (requests 400, only 45 closed + 1 forming available)
+    short_raw = _make_daily_bars_newest_first(45, include_forming_head=True)
+    short_source = _FakeDataSource(bars=short_raw, timeframes=["1h", "1d"])
+    svc_short = MarketService(source_factory=lambda _kind: short_source)
+
+    short_snap = svc_short.fetch_closed_frame(
+        source="ashare",
+        symbol="300725",
+        timeframe="1h",
+        bars=400,
+    )
+    assert len(short_snap.frame.bars) == 45
+    assert short_snap.frame.bars[0].ts_open == short_raw[1].ts_open
+
+    # 3. TradingView EXCHANGE:SYMBOL splitting
+    tv_source = _FakeDataSource(bars=short_raw, timeframes=["1h", "1d"])
+    svc_tv = MarketService(source_factory=lambda _kind: tv_source)
+    tv_snap = svc_tv.fetch_closed_frame(
+        source="tradingview",
+        symbol="BINANCE:BTCUSDT",
+        timeframe="1h",
+        bars=30,
+    )
+    assert tv_snap.exchange == "BINANCE"
+    assert tv_snap.symbol == "BTCUSDT"
+    assert tv_source.exchange == "BINANCE"
+    assert len(tv_snap.frame.bars) == 30

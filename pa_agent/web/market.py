@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pa_agent.ai.market_features import build_program_features_dict
@@ -71,9 +72,22 @@ __all__ = [
     "ALLOWED_WEB_SOURCES",
     "ASHARE_FAMILY_SOURCES",
     "VALID_LIMIT_LABELS",
+    "ClosedBarsSnapshot",
     "MarketService",
     "validate_web_source",
 ]
+
+
+@dataclass(frozen=True)
+class ClosedBarsSnapshot:
+    """Closed-bar KlineFrame with normalized source, symbol, exchange, and timeframe."""
+
+    source: WebSourceKind
+    symbol: str
+    exchange: str
+    timeframe: str
+    requested_bars: int
+    frame: KlineFrame
 
 ASHARE_BUILTIN_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("000001", "平安银行"),
@@ -404,16 +418,14 @@ class MarketService:
             )
         return items[:limit]
 
-    def fetch_klines(
+    def normalize_target(
         self,
         *,
         source: str,
         symbol: str,
-        timeframe: str = "1d",
-        bars: int = 120,
         exchange: str = "",
-    ) -> MarketKlinesResponse:
-        """Fetch strictly closed OHLCV bars, indicators, limit flags, and program features."""
+    ) -> tuple[WebSourceKind, str, str]:
+        """Validate and normalize ``(source, symbol, exchange)`` consistently across Web services."""
         kind = validate_web_source(source)
         raw_symbol = (symbol or "").strip()
         if not raw_symbol:
@@ -425,7 +437,6 @@ class MarketService:
             resolved_exchange = ex_part.strip().upper()
             raw_symbol = sym_part.strip()
 
-        requested_bars = max(10, min(int(bars), 500))
         norm_symbol = (
             normalize_ashare_symbol(raw_symbol)
             if kind in ASHARE_FAMILY_SOURCES
@@ -437,6 +448,79 @@ class MarketService:
                 "invalid_symbol",
                 f"Invalid symbol {symbol!r} for source {kind!r}.",
             )
+        return kind, norm_symbol, resolved_exchange
+
+    def fetch_closed_frame(
+        self,
+        *,
+        source: str,
+        symbol: str,
+        timeframe: str = "1d",
+        bars: int = 400,
+        exchange: str = "",
+        max_bars: int = 2048,
+    ) -> ClosedBarsSnapshot:
+        """Fetch an independent closed-bar lookback window (up to *max_bars*) without chart clamping."""
+        kind, norm_symbol, resolved_exchange = self.normalize_target(
+            source=source,
+            symbol=symbol,
+            exchange=exchange,
+        )
+        cap = max(10, int(max_bars))
+        requested_bars = max(10, min(int(bars), cap))
+
+        ds = self._source_factory(kind)
+        supported_tfs = ds.supported_timeframes()
+        if timeframe not in supported_tfs:
+            raise WebAPIError(
+                400,
+                "invalid_timeframe",
+                f"Unsupported timeframe {timeframe!r} for source {kind!r}.",
+                detail={"timeframe": timeframe, "supported": supported_tfs},
+            )
+
+        fetch_n = requested_bars + 2
+        lock = self._lock_for_source(kind)
+        with lock:
+            bars_raw = self._load_raw_bars(
+                ds,
+                symbol=norm_symbol,
+                timeframe=timeframe,
+                fetch_n=fetch_n,
+                exchange=resolved_exchange,
+            )
+
+        frame = self._build_closed_frame(
+            bars_raw,
+            requested_bars=requested_bars,
+            symbol=norm_symbol,
+            timeframe=timeframe,
+        )
+        return ClosedBarsSnapshot(
+            source=kind,
+            symbol=norm_symbol,
+            exchange=resolved_exchange,
+            timeframe=timeframe,
+            requested_bars=requested_bars,
+            frame=frame,
+        )
+
+    def fetch_klines(
+        self,
+        *,
+        source: str,
+        symbol: str,
+        timeframe: str = "1d",
+        bars: int = 120,
+        exchange: str = "",
+    ) -> MarketKlinesResponse:
+        """Fetch strictly closed OHLCV bars, indicators, limit flags, and program features."""
+        kind, norm_symbol, resolved_exchange = self.normalize_target(
+            source=source,
+            symbol=symbol,
+            exchange=exchange,
+        )
+        requested_bars = max(10, min(int(bars), 500))
 
         ds = self._source_factory(kind)
         supported_tfs = ds.supported_timeframes()
