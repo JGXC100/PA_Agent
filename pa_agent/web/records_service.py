@@ -287,6 +287,8 @@ class RecordDetailResponse(BaseModel):
     bars: list[MarketKlineBar] = Field(default_factory=list)
     program_features: dict[str, Any] = Field(default_factory=dict)
     analysis: dict[str, Any]
+    kronos_forecast: dict[str, Any] | None = None
+    kronos_alignment: dict[str, Any] | None = None
     followups: list[FollowupTurnItem] = Field(default_factory=list)
 
 
@@ -503,6 +505,9 @@ class RecordsService:
         suggested_source: WebSourceKind = "ashare" if is_ashare_symbol(symbol) else "tradingview"
         is_partial = bool(partial_reason) or (record.exception is not None)
 
+        kronos_forecast = projected.get("kronos_forecast")
+        kronos_alignment = projected.get("kronos_alignment")
+
         return RecordDetailResponse(
             record_id=safe_id,
             symbol=symbol,
@@ -518,6 +523,8 @@ class RecordsService:
             bars=asc_bars,
             program_features=program_features,
             analysis=projected,
+            kronos_forecast=kronos_forecast if isinstance(kronos_forecast, dict) else None,
+            kronos_alignment=kronos_alignment if isinstance(kronos_alignment, dict) else None,
             followups=followup_items,
         )
 

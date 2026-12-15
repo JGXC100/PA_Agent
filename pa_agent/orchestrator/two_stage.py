@@ -21,6 +21,7 @@ mutations of immutable thesis fields across retries.
 """
 from __future__ import annotations
 
+import copy
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -112,6 +113,7 @@ class TwoStageOrchestrator:
         previous_record: AnalysisRecord | None = None,
         incremental_new_bar_count: int | None = None,
         kronos_summary_text: str | None = None,
+        kronos_forecast: dict[str, Any] | None = None,
     ) -> AnalysisRecord:
         """Run the two-stage analysis pipeline and return an AnalysisRecord.
 
@@ -136,6 +138,10 @@ class TwoStageOrchestrator:
         """
         # ── Step 1: Build partial record & monotonic usage ledger ─────────────
         record = build_initial_record(frame, self._settings)
+        if kronos_forecast is not None:
+            record = record.model_copy(
+                update={"kronos_forecast": copy.deepcopy(dict(kronos_forecast))}
+            )
         usage_calls: list[Any] = []
 
         # ── Step 2: Pre-Stage-1 cancel check ─────────────────────────────────
@@ -394,6 +400,8 @@ class TwoStageOrchestrator:
         self,
         frame: KlineFrame,
         exc: Exception,
+        *,
+        kronos_forecast: dict[str, Any] | None = None,
     ) -> AnalysisRecord | None:
         """Persist a minimal partial record when an unexpected error escapes ``submit()``.
 
@@ -406,15 +414,16 @@ class TwoStageOrchestrator:
             api_key = str(getattr(getattr(self._settings, "provider", None), "api_key", "") or "")
             if api_key:
                 message = message.replace(api_key, mask_secret(api_key))
-            record = record.model_copy(
-                update={
-                    "exception": {
-                        "type": "program_error",
-                        "stage": "unknown",
-                        "message": message,
-                    }
+            update_fields: dict[str, Any] = {
+                "exception": {
+                    "type": "program_error",
+                    "stage": "unknown",
+                    "message": message,
                 }
-            )
+            }
+            if kronos_forecast is not None:
+                update_fields["kronos_forecast"] = copy.deepcopy(dict(kronos_forecast))
+            record = record.model_copy(update=update_fields)
             self._pending_writer.save_partial(record, "program_error")
             return record
         except Exception as save_exc:  # noqa: BLE001
