@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,7 +14,6 @@ from fastapi.testclient import TestClient
 
 from pa_agent.config.settings import (
     AIProviderSettings,
-    KronosModelSize,
     KronosSettings,
     Settings,
     save_settings,
@@ -24,19 +22,18 @@ from pa_agent.data.base import DataSource, KlineBar
 from pa_agent.kronos import (
     KRONOS_REQUIRED_PACKAGES,
     KronosBackendPredictRequest,
-    KronosBackendPredictResponse,
-    KronosBackendStatus,
     KronosCancelledError,
-    KronosDependencyError,
-    KronosPreloadResult,
     KronosService,
-    KronosUnloadResult,
 )
 from pa_agent.util.threading import CancelToken
 from pa_agent.web.app import create_app
 from pa_agent.web.auth import resolve_auth_config
 from pa_agent.web.market import MarketService
 from pa_agent.web.routes.settings import SettingsService
+from tests.unit._kronos_test_helpers import (
+    FakeKronosBackend as _FakeForecastBackend,
+)
+from tests.unit._kronos_test_helpers import parse_sse as _parse_sse
 
 _CN_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -137,138 +134,6 @@ class _FakeDataSource(DataSource):
         if self._fail_with is not None:
             raise self._fail_with
         return list(self._bars[:n])
-
-
-class _FakeForecastBackend:
-    """Controllable KronosInferenceBackend double for Web forecast tests."""
-
-    def __init__(
-        self,
-        *,
-        available: bool = True,
-        resolved_device: str = "cpu",
-        preload_error: Exception | None = None,
-        predict_hook: Callable[[KronosBackendPredictRequest, CancelToken | None], np.ndarray]
-        | None = None,
-    ) -> None:
-        self.available = available
-        self.resolved_device = resolved_device
-        self.preload_error = preload_error
-        self.predict_hook = predict_hook
-        self.loaded_model: KronosModelSize | None = None
-        self.loaded_device: str | None = None
-        self.preload_calls: list[KronosModelSize] = []
-        self.predict_calls: list[KronosBackendPredictRequest] = []
-
-    def probe_status(self, settings: KronosSettings) -> KronosBackendStatus:
-        return KronosBackendStatus(
-            available=self.available,
-            missing_packages=() if self.available else KRONOS_REQUIRED_PACKAGES,
-            resolved_device=self.resolved_device if self.available else "cpu",
-            cuda_available=False,
-            mps_available=(self.resolved_device == "mps" and self.available),
-            loaded=self.loaded_model is not None,
-            loaded_model_size=self.loaded_model,
-            loaded_device=self.loaded_device,
-            loaded_weight_source="huggingface:https://huggingface.co"
-            if self.loaded_model
-            else None,
-        )
-
-    def preload(
-        self,
-        settings: KronosSettings,
-        *,
-        model_size: KronosModelSize | None = None,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosPreloadResult:
-        if cancel_token is not None and cancel_token.is_set():
-            raise KronosCancelledError("preload cancelled")
-        if self.preload_error is not None:
-            raise self.preload_error
-        if not self.available:
-            raise KronosDependencyError(KRONOS_REQUIRED_PACKAGES)
-        target = model_size or settings.model_size
-        self.preload_calls.append(target)
-        already = self.loaded_model == target and self.loaded_device == self.resolved_device
-        self.loaded_model = target
-        self.loaded_device = self.resolved_device
-        return KronosPreloadResult(
-            ok=True,
-            model_size=target,
-            resolved_device=self.resolved_device,
-            weight_source="huggingface:https://huggingface.co",
-            already_loaded=already,
-            load_time_ms=0 if already else 15,
-            message=f"Kronos-{target} ready on {self.resolved_device}",
-        )
-
-    def unload(self) -> KronosUnloadResult:
-        prev = self.loaded_model
-        self.loaded_model = None
-        self.loaded_device = None
-        return KronosUnloadResult(
-            ok=True,
-            unloaded=prev is not None,
-            previous_model_size=prev,
-            previous_device=self.resolved_device if prev else None,
-            message="unloaded",
-        )
-
-    def predict_trajectories(
-        self,
-        request: KronosBackendPredictRequest,
-        *,
-        cancel_token: CancelToken | None = None,
-    ) -> KronosBackendPredictResponse:
-        if cancel_token is not None and cancel_token.is_set():
-            raise KronosCancelledError("predict cancelled")
-        if not self.available:
-            raise KronosDependencyError(KRONOS_REQUIRED_PACKAGES)
-        self.predict_calls.append(request)
-        if self.predict_hook is not None:
-            trajectories = self.predict_hook(request, cancel_token)
-        else:
-            last_close = float(request.ohlcv_history[-1, 3])
-            trajectories = np.zeros(
-                (request.sample_count, request.pred_len, 6), dtype=np.float64
-            )
-            for s in range(request.sample_count):
-                drift = 0.004 * (s - request.sample_count / 3.0)
-                prev = last_close
-                for t in range(request.pred_len):
-                    o = prev
-                    c = max(0.01, o * (1.0 + drift + 0.002))
-                    h = max(o, c) * 1.006
-                    lo = min(o, c) * 0.994
-                    trajectories[s, t] = [o, h, lo, c, 10_000.0, c * 10_000.0]
-                    prev = c
-        return KronosBackendPredictResponse(
-            trajectories=trajectories,
-            resolved_device=self.resolved_device,
-            weight_source="huggingface:https://huggingface.co",
-        )
-
-
-def _parse_sse(body: str) -> list[tuple[int, str, dict[str, Any]]]:
-    frames: list[tuple[int, str, dict[str, Any]]] = []
-    for raw_block in body.split("\n\n"):
-        block = raw_block.strip()
-        if not block or block.startswith(":"):
-            continue
-        eid = 0
-        event_name = ""
-        data_lines: list[str] = []
-        for line in block.splitlines():
-            if line.startswith("id:"):
-                eid = int(line.split(":", 1)[1].strip())
-            elif line.startswith("event:"):
-                event_name = line.split(":", 1)[1].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line.split(":", 1)[1].strip())
-        if data_lines:
-            frames.append((eid, event_name, json.loads("\n".join(data_lines))))
-    return frames
 
 
 def _wait_for_terminal(
