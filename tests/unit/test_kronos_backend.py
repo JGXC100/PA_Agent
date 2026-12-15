@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, get_args
 
@@ -43,10 +44,18 @@ class _FakeTorchRuntime:
         missing_packages: tuple[str, ...] = (),
         cuda_available: bool = False,
         mps_available: bool = False,
+        download_started: threading.Event | None = None,
+        download_release: threading.Event | None = None,
+        inference_started: threading.Event | None = None,
+        inference_release: threading.Event | None = None,
     ) -> None:
         self._missing = missing_packages
         self.cuda_available = cuda_available
         self.mps_available = mps_available
+        self._download_started = download_started
+        self._download_release = download_release
+        self._inference_started = inference_started
+        self._inference_release = inference_release
         self.snapshot_downloads: list[tuple[str, str | None]] = []
         self.local_loads: list[tuple[str, str, str]] = []  # (kind, path, device)
         self.released_devices: list[str] = []
@@ -60,6 +69,10 @@ class _FakeTorchRuntime:
 
     def snapshot_download(self, repo_id: str, *, endpoint: str | None) -> str:
         self.snapshot_downloads.append((repo_id, endpoint))
+        if self._download_started is not None:
+            self._download_started.set()
+        if self._download_release is not None:
+            self._download_release.wait(timeout=5.0)
         return f"/fake-cache/{repo_id.replace('/', '--')}"
 
     def load_from_local_dir(
@@ -96,6 +109,10 @@ class _FakeTorchRuntime:
         device: str,
         cancel_token: CancelToken | None = None,
     ) -> np.ndarray:
+        if self._inference_started is not None:
+            self._inference_started.set()
+        if self._inference_release is not None:
+            self._inference_release.wait(timeout=5.0)
         self.inference_calls.append(
             {
                 "tokenizer": tokenizer,
@@ -375,3 +392,84 @@ def test_weight_source_canonicalization_matches_between_status_and_loaded_identi
     assert preload_res.weight_source == expected_source
     assert post_status.effective_weight_source == expected_source
     assert post_status.loaded_weight_source == expected_source
+
+
+def test_probe_status_does_not_block_during_concurrent_download_or_inference() -> None:
+    download_started = threading.Event()
+    download_release = threading.Event()
+    inference_started = threading.Event()
+    inference_release = threading.Event()
+
+    rt = _FakeTorchRuntime(
+        mps_available=True,
+        download_started=download_started,
+        download_release=download_release,
+        inference_started=inference_started,
+        inference_release=inference_release,
+    )
+    svc = KronosService(backend=PyTorchKronosBackend(runtime=rt))
+    cfg = KronosSettings(model_size="small", device="auto", lookback=15, pred_len=3, sample_count=2)
+
+    def _probe_nonblocking(label: str):
+        box: dict[str, Any] = {}
+
+        def _run_probe() -> None:
+            box["status"] = svc.get_status(cfg)
+
+        probe_thread = threading.Thread(target=_run_probe, daemon=True)
+        probe_thread.start()
+        probe_thread.join(timeout=0.5)
+        assert not probe_thread.is_alive(), f"get_status() blocked while {label} was in progress"
+        return box["status"]
+
+    # 1. Status probe responds immediately during active snapshot_download
+    preload_errors: list[BaseException] = []
+
+    def _run_preload() -> None:
+        try:
+            svc.preload(cfg)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            preload_errors.append(exc)
+
+    preload_thread = threading.Thread(target=_run_preload, daemon=True)
+    preload_thread.start()
+    try:
+        assert download_started.wait(timeout=2.0)
+        status_during_dl = _probe_nonblocking("snapshot_download")
+        assert status_during_dl.available is True
+        assert status_during_dl.loaded is False
+    finally:
+        download_release.set()
+        preload_thread.join(timeout=2.0)
+    assert not preload_errors
+
+    # 2. Status probe responds immediately during active autoregressive inference
+    forecast_box: dict[str, Any] = {}
+    forecast_errors: list[BaseException] = []
+
+    def _run_forecast() -> None:
+        try:
+            forecast_box["result"] = svc.forecast(
+                _sample_bars(15),
+                source="ashare",
+                symbol="000001",
+                timeframe="1d",
+                settings=cfg,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            forecast_errors.append(exc)
+
+    forecast_thread = threading.Thread(target=_run_forecast, daemon=True)
+    forecast_thread.start()
+    try:
+        assert inference_started.wait(timeout=2.0)
+        status_during_infer = _probe_nonblocking("predict_trajectories")
+        assert status_during_infer.available is True
+        assert status_during_infer.loaded is True
+        assert status_during_infer.loaded_model_size == "small"
+        assert status_during_infer.loaded_device == "mps"
+    finally:
+        inference_release.set()
+        forecast_thread.join(timeout=2.0)
+    assert not forecast_errors
+    assert len(forecast_box["result"].predicted_bars) == 3

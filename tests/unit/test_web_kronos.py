@@ -1,6 +1,7 @@
 """Integration tests for Web Settings Kronos config and /api/kronos lifecycle endpoints."""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from pa_agent.kronos import (
     KronosPreloadResult,
     KronosService,
     KronosUnloadResult,
+    PyTorchKronosBackend,
 )
 from pa_agent.util.threading import CancelToken
 from pa_agent.web.app import create_app
@@ -368,3 +370,66 @@ def test_kronos_routes_enforce_adaptive_auth_middleware(tmp_path: Path) -> None:
         assert client.get("/api/kronos/status").status_code == 200
         assert client.post("/api/kronos/preload").status_code == 200
         assert client.post("/api/kronos/unload").status_code == 200
+
+
+def test_kronos_status_endpoint_responds_immediately_while_preload_downloads(
+    tmp_path: Path,
+) -> None:
+    download_started = threading.Event()
+    download_release = threading.Event()
+
+    class _SlowDownloadRuntime:
+        def missing_packages(self) -> tuple[str, ...]:
+            return ()
+
+        def probe_devices(self) -> tuple[bool, bool]:
+            return False, False
+
+        def snapshot_download(self, repo_id: str, *, endpoint: str | None) -> str:
+            _ = (repo_id, endpoint)
+            download_started.set()
+            download_release.wait(timeout=5.0)
+            return "/fake-cache/model"
+
+        def load_from_local_dir(
+            self, *, tokenizer_dir: str, model_dir: str, device: str
+        ) -> tuple[Any, Any]:
+            return (tokenizer_dir, device), (model_dir, device)
+
+        def release_device_cache(self, device: str) -> None:
+            _ = device
+
+        def run_autoregressive_trajectories(self, **_kwargs: Any) -> Any:
+            raise AssertionError("not expected")
+
+    core_service = KronosService(backend=PyTorchKronosBackend(runtime=_SlowDownloadRuntime()))
+    app, _ = _make_app(tmp_path, kronos_service=core_service)
+
+    preload_errors: list[BaseException] = []
+
+    def _run_preload() -> None:
+        try:
+            core_service.preload(KronosSettings())
+        except BaseException as exc:  # pragma: no cover
+            preload_errors.append(exc)
+
+    with TestClient(app) as client:
+        bg = threading.Thread(target=_run_preload, daemon=True)
+        bg.start()
+        try:
+            assert download_started.wait(timeout=2.0)
+            box: dict[str, Any] = {}
+
+            def _hit_status() -> None:
+                box["resp"] = client.get("/api/kronos/status")
+
+            probe = threading.Thread(target=_hit_status, daemon=True)
+            probe.start()
+            probe.join(timeout=0.5)
+            assert not probe.is_alive(), "GET /api/kronos/status blocked while preload download ran"
+            assert box["resp"].status_code == 200
+            assert box["resp"].json()["available"] is True
+        finally:
+            download_release.set()
+            bg.join(timeout=2.0)
+    assert not preload_errors
