@@ -1226,6 +1226,10 @@ class AnalysisService:
             if chunk:
                 ctx.emit(event_name, {"delta": chunk}, sticky=False)
 
+        kronos_forecast_dict = (
+            kronos_forecast.model_dump(mode="json") if kronos_forecast is not None else None
+        )
+
         try:
             submit_kwargs: dict[str, Any] = {
                 "on_stage1_reasoning": lambda tok: _emit_delta("stage1_reasoning", tok),
@@ -1240,6 +1244,10 @@ class AnalysisService:
                 orchestrator.submit, "kronos_summary_text"
             ):
                 submit_kwargs["kronos_summary_text"] = kronos_summary_text
+            if kronos_forecast_dict is not None and _accepts_kwarg(
+                orchestrator.submit, "kronos_forecast"
+            ):
+                submit_kwargs["kronos_forecast"] = kronos_forecast_dict
 
             record: AnalysisRecord = orchestrator.submit(
                 frame,
@@ -1253,7 +1261,14 @@ class AnalysisService:
                 self._emit_stage(ctx, "cancelled", mode="two_stage", message="用户已取消分析")
                 raise JobCancelledError("Analysis cancelled") from exc
             if isinstance(exc, Exception) and hasattr(orchestrator, "persist_program_error"):
-                orchestrator.persist_program_error(frame, exc)
+                if kronos_forecast_dict is not None and _accepts_kwarg(
+                    orchestrator.persist_program_error, "kronos_forecast"
+                ):
+                    orchestrator.persist_program_error(
+                        frame, exc, kronos_forecast=kronos_forecast_dict
+                    )
+                else:
+                    orchestrator.persist_program_error(frame, exc)
             self._sync_records_index()
             clean_msg = sanitize_error_text(str(exc), secrets=secrets)
             err_obj = {

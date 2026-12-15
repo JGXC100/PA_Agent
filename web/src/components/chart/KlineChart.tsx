@@ -225,15 +225,21 @@ export function KlineChart({
       firstBarTime: null as number | null,
       barCount: 0,
     };
-    if (!showKronosOverlay || !kronosForecast || kronosForecast.predicted_bars.length === 0) {
+    if (
+      !showKronosOverlay ||
+      !kronosForecast ||
+      !Array.isArray(kronosForecast.predicted_bars) ||
+      kronosForecast.predicted_bars.length === 0
+    ) {
       return empty;
     }
 
     const lastHistBar = bars.length > 0 ? bars[bars.length - 1] ?? null : null;
     const lastHistTime = lastHistBar ? lastHistBar.time : Number.NEGATIVE_INFINITY;
+    const rawQuantiles = Array.isArray(kronosForecast.quantiles) ? kronosForecast.quantiles : [];
 
     const quantilesByTime = new Map<number, KronosQuantilePoint>();
-    for (const q of kronosForecast.quantiles) {
+    for (const q of rawQuantiles) {
       if (q.time > lastHistTime) {
         quantilesByTime.set(q.time, q);
       }
@@ -270,7 +276,7 @@ export function KlineChart({
       });
     }
 
-    const sortedQuantiles = [...kronosForecast.quantiles]
+    const sortedQuantiles = [...rawQuantiles]
       .filter(
         (q) =>
           q.time > lastHistTime &&
@@ -565,7 +571,8 @@ export function KlineChart({
     volumeSeries.setData(volumes);
     emaSeries.setData(emaPoints);
 
-    const fitKey = `${symbol}|${timeframe}|${bars.length}`;
+    const lastBarTime = bars.length > 0 ? bars[bars.length - 1]?.time ?? 0 : 0;
+    const fitKey = `${symbol}|${timeframe}|${bars.length}|${lastBarTime}`;
     if (bars.length > 0 && lastFitKeyRef.current !== fitKey) {
       chart.timeScale().fitContent();
       lastFitKeyRef.current = fitKey;
@@ -595,7 +602,7 @@ export function KlineChart({
           text: 'Kronos 预测起点',
         },
       ]);
-      const kFitKey = `${symbol}|${timeframe}|${kronosForecast?.generated_at_ms ?? 0}|${preparedKronos.barCount}`;
+      const kFitKey = `${symbol}|${timeframe}|${kronosForecast?.generated_at_ms ?? 0}|${preparedKronos.firstBarTime}|${preparedKronos.barCount}`;
       if (lastKronosFitKeyRef.current !== kFitKey) {
         chart.timeScale().fitContent();
         lastKronosFitKeyRef.current = kFitKey;

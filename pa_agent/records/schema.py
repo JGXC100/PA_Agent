@@ -5,7 +5,7 @@ alarm payloads, and experience entries.
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -42,6 +42,7 @@ class AnalysisRecord(BaseModel):
     experience_loaded: list[dict]
     exception: Optional[dict]           # If error occurred: category + debug info
     usage_total: dict                   # Cumulative usage for audit
+    kronos_forecast: dict[str, Any] | None = None  # Optional Kronos forecast snapshot
 
     @property
     def record_id(self) -> str:

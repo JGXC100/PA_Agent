@@ -22,7 +22,6 @@ from hypothesis import strategies as st
 
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 
-
 # ── Strategies ────────────────────────────────────────────────────────────────
 
 # Safe floats: avoid NaN, infinity, and values that lose precision in JSON
@@ -118,6 +117,52 @@ _experience_entry_st = st.fixed_dictionaries(
     }
 )
 
+# Optional serialized KronosForecastResult snapshot
+_kronos_bar_st = st.fixed_dictionaries(
+    {
+        "step": st.integers(min_value=1, max_value=120),
+        "time": st.integers(min_value=0, max_value=2**35),
+        "ts_open_ms": st.integers(min_value=0, max_value=2**53),
+        "open": _safe_float,
+        "high": _safe_float,
+        "low": _safe_float,
+        "close": _safe_float,
+        "volume": _safe_float,
+    }
+)
+
+_kronos_quantile_st = st.fixed_dictionaries(
+    {
+        "step": st.integers(min_value=1, max_value=120),
+        "time": st.integers(min_value=0, max_value=2**35),
+        "ts_open_ms": st.integers(min_value=0, max_value=2**53),
+        "p10": _safe_float,
+        "p50": _safe_float,
+        "p90": _safe_float,
+    }
+)
+
+_kronos_forecast_st = st.none() | st.fixed_dictionaries(
+    {
+        "source": st.sampled_from(["ashare", "tradingview"]),
+        "symbol": st.text(min_size=1, max_size=20),
+        "timeframe": st.sampled_from(["15m", "1h", "4h", "1d"]),
+        "model_size": st.sampled_from(["mini", "small", "base"]),
+        "device": st.sampled_from(["cpu", "mps", "cuda"]),
+        "pred_len": st.integers(min_value=1, max_value=120),
+        "sample_count": st.integers(min_value=1, max_value=30),
+        "predicted_bars": st.lists(_kronos_bar_st, min_size=1, max_size=5),
+        "quantiles": st.lists(_kronos_quantile_st, min_size=1, max_size=5),
+        "summary": st.fixed_dictionaries(
+            {
+                "bullish_probability_pct": _safe_float,
+                "expected_return_pct": _safe_float,
+                "bias": st.sampled_from(["bullish", "bearish", "neutral"]),
+            }
+        ),
+    }
+)
+
 
 @st.composite
 def analysis_record_st(draw: st.DrawFn) -> AnalysisRecord:
@@ -145,6 +190,7 @@ def analysis_record_st(draw: st.DrawFn) -> AnalysisRecord:
         experience_loaded=draw(st.lists(_experience_entry_st, max_size=5)),
         exception=draw(_exception_dict_st),
         usage_total=draw(_usage_total_st),
+        kronos_forecast=draw(_kronos_forecast_st),
     )
 
 
